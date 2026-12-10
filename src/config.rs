@@ -70,6 +70,35 @@ impl ReplayStorage {
     }
 }
 
+/// How a clip's audio is laid out, as the overlay offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackLayout {
+    /// One track with the game, other apps and the mic mixed together.
+    One,
+    /// The game on track 1 and the mic on track 2, for editing. Players
+    /// play only the first; editors (and Clipster's exports) mix both.
+    Two,
+}
+
+impl AudioConfig {
+    /// The layout these tracks match, or `None` for another combination
+    /// (set by hand in rewind.toml).
+    pub fn layout(&self) -> Option<TrackLayout> {
+        match (self.mix_track, self.game_track, self.mic_track) {
+            (true, false, false) => Some(TrackLayout::One),
+            (false, true, true) => Some(TrackLayout::Two),
+            _ => None,
+        }
+    }
+
+    pub fn set_layout(&mut self, layout: TrackLayout) {
+        let two = layout == TrackLayout::Two;
+        self.mix_track = !two;
+        self.game_track = two;
+        self.mic_track = two;
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
@@ -133,9 +162,10 @@ impl Default for ReplayConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            // One mixed track: plays the same in any player.
             mix_track: true,
-            game_track: true,
-            mic_track: true,
+            game_track: false,
+            mic_track: false,
             mic_device: String::new(),
             mic_device_name: String::new(),
             system_device: String::new(),
@@ -450,6 +480,8 @@ mod tests {
         assert!(cfg.audio.mic_device.is_empty() && cfg.audio.system_device.is_empty());
         // Settings files from before device selection still load.
         let old = Config::from_toml("[audio]\nmix_track = false\nmic_device = \"\"\n").unwrap();
+        // Mix off with nothing else on matches neither layout.
+        assert_eq!(old.audio.layout(), None);
         assert!(!old.audio.mix_track && old.audio.system_device.is_empty());
         // A chosen device round-trips, endpoint ID and name both.
         let mut cfg = Config::default();
@@ -499,5 +531,20 @@ mod tests {
         assert_eq!(Hotkey::parse("PrtSc").unwrap().key, Key::PrintScreen);
         assert!(Hotkey::parse("Alt+F10+F11").is_err());
         assert!(Hotkey::parse("Alt+F25").is_err());
+    }
+
+    #[test]
+    fn track_layouts_round_trip() {
+        let mut a = Config::default().audio;
+        assert_eq!(a.layout(), Some(TrackLayout::One));
+        a.set_layout(TrackLayout::Two);
+        assert_eq!((a.mix_track, a.game_track, a.mic_track), (false, true, true));
+        assert_eq!(a.layout(), Some(TrackLayout::Two));
+        a.set_layout(TrackLayout::One);
+        assert_eq!((a.mix_track, a.game_track, a.mic_track), (true, false, false));
+        // The old three-track default is a custom combination now.
+        a.game_track = true;
+        a.mic_track = true;
+        assert_eq!(a.layout(), None);
     }
 }

@@ -16,11 +16,11 @@
 use std::path::PathBuf;
 
 use super::format;
-use super::panel::{DeviceKind, FPS_CHOICES, HotkeyField, Id, LENGTH_PRESETS, Panel, Status, Tab, Track};
+use super::panel::{DeviceKind, FPS_CHOICES, HotkeyField, Id, LENGTH_PRESETS, Panel, Status, Tab};
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
-use crate::config::ReplayStorage;
+use crate::config::{ReplayStorage, TrackLayout};
 use crate::update::Tone;
 
 pub struct Item {
@@ -653,30 +653,42 @@ impl Panel {
         }
         y += 6.0;
 
-        // Audio tracks.
+        // Audio tracks: one mixed track, or the game and the mic apart.
         row_label(b, y, ROW_H, "Audio tracks");
-        let mut x = cx;
-        for track in Track::ALL {
-            let tw = TOGGLE_W + GRID + text.measure(track.label(), Font::Control);
-            b.push(
-                Rect::new(x, y + GRID, tw, CONTROL_H),
-                Some(Id::Track(track)),
-                true,
-                Kind::Toggle { label: track.label().into(), on: track.get(cfg) },
-            );
-            x += tw + 2.0 * GRID;
-        }
+        let layout = cfg.audio.layout();
+        let choices = [(TrackLayout::One, "One track"), (TrackLayout::Two, "Two tracks")]
+            .into_iter()
+            .map(|(l, label)| (Id::Tracks(l), label.to_string(), layout == Some(l)))
+            .collect();
+        let seg_w = segmented(b, text, cx, y + GRID, choices);
+        let help_x = cx + seg_w + 2.0 * GRID;
+        let help = match layout {
+            Some(TrackLayout::One) => "Game, other apps and your mic, mixed together.",
+            Some(TrackLayout::Two) => "The game on track 1, your mic on track 2.",
+            None => "Custom tracks from rewind.toml.",
+        };
+        b.label(Rect::new(help_x, y, (w - PAD - help_x).max(0.0), ROW_H), help, Font::Caption, Align::Leading, TEXT_TERTIARY);
         y += ROW_H - 6.0;
-        // Players pick one track; people who turn Mix off and lose the mic
-        // in their player need to know why.
-        line(b, &mut y, "Video players play the first track only. Editors and Clipster see every track.".into(), TEXT_TERTIARY);
-        if !cfg.audio.mix_track {
-            let first = Track::ALL.into_iter().find(|t| t.get(cfg));
-            let note = match first {
-                Some(t) => format!("With Mix off, players play only the {} track.", t.label()),
-                None => "With every track off, clips have no sound.".to_string(),
-            };
-            line(b, &mut y, note, AMBER);
+        match layout {
+            Some(TrackLayout::One) => line(b, &mut y, "Plays the same in any player.".into(), TEXT_TERTIARY),
+            Some(TrackLayout::Two) => line(
+                b,
+                &mut y,
+                "Players play only the game track; editors mix both. Discord and music aren't recorded.".into(),
+                TEXT_TERTIARY,
+            ),
+            None => {
+                let names: Vec<&str> = [(cfg.audio.mix_track, "Mix"), (cfg.audio.game_track, "Game"), (cfg.audio.mic_track, "Mic")]
+                    .into_iter()
+                    .filter_map(|(on, n)| on.then_some(n))
+                    .collect();
+                let s = if names.is_empty() {
+                    "No audio tracks: clips have no sound. Pick one or two tracks.".to_string()
+                } else {
+                    format!("Tracks: {}. Pick one or two tracks to replace this.", names.join(", "))
+                };
+                line(b, &mut y, s, AMBER);
+            }
         }
         y += 6.0;
 

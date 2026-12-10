@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, Hotkey, ReplayStorage};
+use crate::config::{Config, Hotkey, ReplayStorage, TrackLayout};
 
 use super::format::{self, Mods};
 use super::render::Text;
@@ -102,42 +102,6 @@ impl HotkeyField {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Track {
-    Mix,
-    Game,
-    Mic,
-}
-
-impl Track {
-    pub const ALL: [Track; 3] = [Track::Mix, Track::Game, Track::Mic];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Track::Mix => "Mix",
-            Track::Game => "Game",
-            Track::Mic => "Mic",
-        }
-    }
-
-    pub fn get(self, cfg: &Config) -> bool {
-        match self {
-            Track::Mix => cfg.audio.mix_track,
-            Track::Game => cfg.audio.game_track,
-            Track::Mic => cfg.audio.mic_track,
-        }
-    }
-
-    fn toggle(self, cfg: &mut Config) {
-        let v = match self {
-            Track::Mix => &mut cfg.audio.mix_track,
-            Track::Game => &mut cfg.audio.game_track,
-            Track::Mic => &mut cfg.audio.mic_track,
-        };
-        *v = !*v;
-    }
-}
-
 /// The two audio device pickers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -216,7 +180,7 @@ pub enum Id {
     /// "SSD" or "Memory" for the replay buffer.
     Storage(ReplayStorage),
     TenBit,
-    Track(Track),
+    Tracks(TrackLayout),
     /// A device picker's button.
     Device(DeviceKind),
     /// A row in the open device picker's list.
@@ -873,7 +837,7 @@ impl Panel {
             }
             Id::Storage(storage) => self.edit(|c| c.replay.storage = storage.as_str().into()),
             Id::TenBit => self.edit(|c| c.video.ten_bit = !c.video.ten_bit),
-            Id::Track(t) => self.edit(|c| t.toggle(c)),
+            Id::Tracks(layout) => self.edit(|c| c.audio.set_layout(layout)),
             Id::Device(kind) => {
                 if self.dropdown.is_some_and(|d| d.kind == kind) {
                     self.close_dropdown();
