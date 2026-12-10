@@ -22,6 +22,9 @@ use super::{Action, Model};
 /// How long "Click again to delete" stays armed.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
+/// How long "Up to date" shows after a check.
+const UP_TO_DATE_FOR: Duration = Duration::from_secs(4);
+
 /// Scroll distance for one wheel notch, in DIPs (six grid units).
 const WHEEL_STEP: f32 = 48.0;
 
@@ -148,10 +151,50 @@ pub struct DeviceOption {
     pub label: String,
 }
 
-/// An open device picker.
+/// A pick-one setting shown as a dropdown button with a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Select {
+    Fps,
+    /// The length presets, then "Custom...", which opens the length field.
+    Length,
+    /// SSD or Memory for the replay buffer.
+    Storage,
+    Tracks,
+    Device(DeviceKind),
+}
+
+/// The replay buffer and audio track choices, in list order.
+const STORAGE_CHOICES: [(ReplayStorage, &str, &str); 2] = [
+    (ReplayStorage::Disk, "SSD", "a few MB of RAM"),
+    (ReplayStorage::Memory, "Memory", "nothing written to the SSD"),
+];
+const TRACK_CHOICES: [(TrackLayout, &str, &str); 2] = [
+    (TrackLayout::One, "One track", "game, apps and mic mixed"),
+    (TrackLayout::Two, "Two tracks", "mic on its own track"),
+];
+
+/// One row in a dropdown's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub label: String,
+    /// A few words in tertiary text at the right of the row.
+    pub detail: Option<String>,
+}
+
+impl Choice {
+    fn new(label: impl Into<String>) -> Self {
+        Self { label: label.into(), detail: None }
+    }
+
+    fn detailed<T>(&(_, label, detail): &(T, &str, &str)) -> Self {
+        Self { label: label.into(), detail: Some(detail.into()) }
+    }
+}
+
+/// An open dropdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dropdown {
-    pub kind: DeviceKind,
+    pub select: Select,
     /// The row arrow keys and Enter act on; follows the pointer too.
     pub highlight: usize,
     /// The first row shown, when the list is taller than the panel.
@@ -172,19 +215,15 @@ pub enum Id {
     Card(usize),
     Reveal(usize),
     Delete(usize),
-    Fps(u32),
     BitrateDown,
     BitrateUp,
-    Length(u32),
+    /// The custom replay length field.
     LengthCustom,
-    /// "SSD" or "Memory" for the replay buffer.
-    Storage(ReplayStorage),
     TenBit,
-    Tracks(TrackLayout),
-    /// A device picker's button.
-    Device(DeviceKind),
-    /// A row in the open device picker's list.
-    DeviceOption(DeviceKind, usize),
+    /// A dropdown's button.
+    Select(Select),
+    /// A row in the open dropdown's list.
+    Choice(Select, usize),
     Hotkey(HotkeyField),
     HotkeyReset(HotkeyField),
     ChangeFolder,
@@ -251,10 +290,13 @@ pub struct Panel {
     pub length_error: Option<String>,
     /// Shown next to Apply.
     pub status: Option<Status>,
-    /// The open device picker, if any.
+    /// The open dropdown, if any.
     pub dropdown: Option<Dropdown>,
-    /// Rows the open picker shows at once; set by layout.
+    /// Rows the open dropdown shows at once; set by layout.
     pub dropdown_rows: usize,
+    /// When an update check last finished while the panel was open. "Up
+    /// to date" shows for a few seconds after it, then goes away.
+    check_finished: Option<Instant>,
 }
 
 impl Panel {
@@ -281,6 +323,7 @@ impl Panel {
             status: None,
             dropdown: None,
             dropdown_rows: usize::MAX,
+            check_finished: None,
         }
     }
 
@@ -324,17 +367,83 @@ impl Panel {
         options.iter().position(|o| o.id == id).unwrap_or(0)
     }
 
-    fn open_dropdown(&mut self, kind: DeviceKind) {
-        let options = self.device_options(kind);
-        let highlight = self.device_selected(kind, &options);
-        self.dropdown = Some(Dropdown { kind, highlight, first: 0 });
-        self.focus = Some(Id::Device(kind));
+    /// The rows of a dropdown's list.
+    pub fn choices(&self, select: Select) -> Vec<Choice> {
+        match select {
+            Select::Fps => FPS_CHOICES.iter().map(|fps| Choice::new(format!("{fps} fps"))).collect(),
+            Select::Length => LENGTH_PRESETS
+                .iter()
+                .map(|&p| Choice::new(format::short_length(p as u64)))
+                .chain([Choice::new("Custom...")])
+                .collect(),
+            Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
+            Select::Tracks => TRACK_CHOICES.iter().map(Choice::detailed).collect(),
+            Select::Device(kind) => self.device_options(kind).into_iter().map(|o| Choice::new(o.label)).collect(),
+        }
+    }
+
+    /// The row of `choices` that holds the current value, if one does.
+    pub fn chosen(&self, select: Select) -> Option<usize> {
+        let cfg = self.settings();
+        match select {
+            Select::Fps => FPS_CHOICES.iter().position(|&f| f == cfg.video.fps),
+            Select::Length if self.length_field_shown() => Some(LENGTH_PRESETS.len()),
+            Select::Length => LENGTH_PRESETS.iter().position(|&p| p == cfg.replay.seconds),
+            Select::Storage => {
+                let storage = cfg.storage().unwrap_or(ReplayStorage::Disk);
+                STORAGE_CHOICES.iter().position(|c| c.0 == storage)
+            }
+            Select::Tracks => {
+                let layout = cfg.audio.layout()?;
+                TRACK_CHOICES.iter().position(|c| c.0 == layout)
+            }
+            Select::Device(kind) => Some(self.device_selected(kind, &self.device_options(kind))),
+        }
+    }
+
+    /// What a dropdown's button reads.
+    pub fn select_label(&self, select: Select) -> String {
+        let cfg = self.settings();
+        match select {
+            Select::Length if self.custom_length() => format!("{} (custom)", format::clock_secs(cfg.replay.seconds as u64)),
+            Select::Length if self.length_edit.is_some() => "Custom".into(),
+            // Tracks set by hand in rewind.toml; picking a layout replaces them.
+            Select::Tracks if cfg.audio.layout().is_none() => "Custom".into(),
+            Select::Fps if self.chosen(select).is_none() => format!("{} fps", cfg.video.fps),
+            _ => {
+                let i = self.chosen(select).unwrap_or(0);
+                self.choices(select).into_iter().nth(i).map(|c| c.label).unwrap_or_default()
+            }
+        }
+    }
+
+    /// The saved replay length isn't one of the presets.
+    pub fn custom_length(&self) -> bool {
+        !LENGTH_PRESETS.contains(&self.settings().replay.seconds)
+    }
+
+    /// The custom length field is on screen: being typed into, or holding a
+    /// length that isn't a preset.
+    pub fn length_field_shown(&self) -> bool {
+        self.length_edit.is_some() || self.custom_length()
+    }
+
+    /// Whether "Up to date" (the one quiet update status) should still
+    /// show: only for a few seconds after a check finished.
+    pub fn show_up_to_date(&self) -> bool {
+        self.check_finished.is_some_and(|at| at.elapsed() < UP_TO_DATE_FOR)
+    }
+
+    fn open_dropdown(&mut self, select: Select) {
+        let highlight = self.chosen(select).unwrap_or(0);
+        self.dropdown = Some(Dropdown { select, highlight, first: 0 });
+        self.focus = Some(Id::Select(select));
         self.scroll_dropdown_to_highlight();
     }
 
     fn close_dropdown(&mut self) {
         if let Some(d) = self.dropdown.take() {
-            self.focus = Some(Id::Device(d.kind));
+            self.focus = Some(Id::Select(d.select));
         }
     }
 
@@ -350,25 +459,59 @@ impl Panel {
         }
     }
 
-    fn choose_device(&mut self, kind: DeviceKind, index: usize) {
-        if let Some(o) = self.device_options(kind).into_iter().nth(index) {
-            let (id, _) = kind.get(self.settings());
-            if o.id != id {
-                self.edit(|c| kind.set(c, o.id, o.name));
+    /// Pick row `index` of a dropdown's list and close it.
+    fn choose(&mut self, select: Select, index: usize) {
+        self.close_dropdown();
+        match select {
+            Select::Fps => {
+                if let Some(&fps) = FPS_CHOICES.get(index) {
+                    self.edit(|c| c.video.fps = fps);
+                }
+            }
+            Select::Length => match LENGTH_PRESETS.get(index) {
+                Some(&secs) => {
+                    self.length_edit = None;
+                    self.length_error = None;
+                    self.edit(|c| c.replay.seconds = secs);
+                }
+                // "Custom...": type a length into the field beside the list.
+                None => {
+                    if self.length_edit.is_none() {
+                        self.length_edit = Some(String::new());
+                    }
+                    self.focus = Some(Id::LengthCustom);
+                }
+            },
+            Select::Storage => {
+                if let Some(&(storage, ..)) = STORAGE_CHOICES.get(index) {
+                    self.edit(|c| c.replay.storage = storage.as_str().into());
+                }
+            }
+            Select::Tracks => {
+                if let Some(&(layout, ..)) = TRACK_CHOICES.get(index) {
+                    self.edit(|c| c.audio.set_layout(layout));
+                }
+            }
+            Select::Device(kind) => {
+                if let Some(o) = self.device_options(kind).into_iter().nth(index) {
+                    let (id, _) = kind.get(self.settings());
+                    if o.id != id {
+                        self.edit(|c| kind.set(c, o.id, o.name));
+                    }
+                }
             }
         }
-        self.close_dropdown();
     }
 
-    /// Keys while a device picker is open: it takes them all, so Esc
-    /// closes the list rather than the panel.
+    /// Keys while a dropdown is open: it takes them all, so Esc closes
+    /// the list rather than the panel.
     fn dropdown_key(&mut self, d: Dropdown, vk: u16, mods: Mods) {
-        let count = self.device_options(d.kind).len();
+        let count = self.choices(d.select).len();
         let last = count.saturating_sub(1);
         let page = self.dropdown_rows.clamp(1, count.max(1));
         let highlight = match vk {
             VK_ESCAPE => return self.close_dropdown(),
-            VK_RETURN | VK_SPACE => return self.choose_device(d.kind, d.highlight),
+            VK_RETURN | VK_SPACE => return self.choose(d.select, d.highlight),
             VK_TAB => {
                 self.close_dropdown();
                 return self.move_focus(!mods.shift);
@@ -395,10 +538,13 @@ impl Panel {
     }
 
     pub fn set_model(&mut self, model: Model) {
+        if self.model.update.checking && !model.update.checking {
+            self.check_finished = Some(Instant::now());
+        }
         self.model = model;
         // The device list can change while a picker is open.
         if let Some(d) = self.dropdown {
-            let count = self.device_options(d.kind).len();
+            let count = self.choices(d.select).len();
             if let Some(open) = &mut self.dropdown {
                 open.highlight = d.highlight.min(count.saturating_sub(1));
                 open.first = d.first.min(open.highlight);
@@ -500,11 +646,12 @@ impl Panel {
             .rev()
             .filter(|i| i.enabled && i.rect.contains(x, y) && i.clip.is_none_or(|c| c.contains(x, y)))
             .find_map(|i| i.id);
-        // An open picker is modal: only its rows and its own button respond.
+        // An open dropdown is modal: only its rows and its own button
+        // respond.
         match (self.dropdown, id) {
             (None, id) => id,
-            (Some(d), Some(Id::DeviceOption(k, i))) if k == d.kind => Some(Id::DeviceOption(k, i)),
-            (Some(d), Some(Id::Device(k))) if k == d.kind => Some(Id::Device(k)),
+            (Some(d), Some(Id::Choice(s, i))) if s == d.select => Some(Id::Choice(s, i)),
+            (Some(d), Some(Id::Select(s))) if s == d.select => Some(Id::Select(s)),
             (Some(_), _) => None,
         }
     }
@@ -516,7 +663,7 @@ impl Panel {
         let changed = hover != self.hover;
         self.hover = hover;
         // The pointer drives the picker's highlight, as in a menu.
-        if let (Some(Id::DeviceOption(_, i)), Some(d)) = (hover, &mut self.dropdown)
+        if let (Some(Id::Choice(_, i)), Some(d)) = (hover, &mut self.dropdown)
             && d.highlight != i
         {
             d.highlight = i;
@@ -550,7 +697,7 @@ impl Panel {
         }
         self.pressed = id;
         // Rows of the list don't take focus; the picker's button keeps it.
-        if !matches!(id, Some(Id::DeviceOption(..))) {
+        if !matches!(id, Some(Id::Choice(..))) {
             self.focus = id;
         }
         self.focus_visible = false;
@@ -581,7 +728,7 @@ impl Panel {
     pub fn wheel(&mut self, notches: f32) {
         // While a picker is open the wheel scrolls its list, a row a notch.
         if let Some(d) = self.dropdown {
-            let count = self.device_options(d.kind).len();
+            let count = self.choices(d.select).len();
             let max_first = count.saturating_sub(self.dropdown_rows.max(1));
             let rows = (notches.abs().round() as usize).max(1);
             let first = if notches > 0.0 { d.first.saturating_sub(rows) } else { (d.first + rows).min(max_first) };
@@ -630,6 +777,11 @@ impl Panel {
                 // Typed characters arrive as WM_CHAR; see `char_input`.
                 _ => {}
             }
+            // A preset was set or the edit cancelled, and the field went
+            // away: focus its dropdown instead.
+            if self.focus == Some(Id::LengthCustom) && !self.length_field_shown() {
+                self.focus = Some(Id::Select(Select::Length));
+            }
             return Some(out);
         }
         match vk {
@@ -640,12 +792,12 @@ impl Panel {
                 self.switch_tab(next, &mut out);
             }
             VK_TAB => self.move_focus(!mods.shift),
-            // Down (or Alt+Down) on a focused picker opens it, like a
+            // Down (or Alt+Down) on a focused dropdown opens it, like a
             // Windows combo box.
-            VK_DOWN | VK_UP if matches!(self.focus, Some(Id::Device(_))) => {
-                if let Some(Id::Device(kind)) = self.focus {
+            VK_DOWN | VK_UP if matches!(self.focus, Some(Id::Select(_))) => {
+                if let Some(Id::Select(select)) = self.focus {
                     self.focus_visible = true;
-                    self.open_dropdown(kind);
+                    self.open_dropdown(select);
                 }
             }
             VK_RETURN | VK_SPACE => {
@@ -761,7 +913,7 @@ impl Panel {
         for item in &self.items {
             if let Some(id) = item.id
                 && item.enabled
-                && !matches!(id, Id::DeviceOption(..))
+                && !matches!(id, Id::Choice(..))
                 && !order.contains(&id)
             {
                 order.push(id);
@@ -822,30 +974,22 @@ impl Panel {
                     }
                 }
             }
-            Id::Fps(v) => self.edit(|c| c.video.fps = v),
             Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
             Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
-            Id::Length(secs) => {
-                self.length_edit = None;
-                self.length_error = None;
-                self.edit(|c| c.replay.seconds = secs);
-            }
             Id::LengthCustom => {
                 if self.length_edit.is_none() {
                     self.length_edit = Some(String::new());
                 }
             }
-            Id::Storage(storage) => self.edit(|c| c.replay.storage = storage.as_str().into()),
             Id::TenBit => self.edit(|c| c.video.ten_bit = !c.video.ten_bit),
-            Id::Tracks(layout) => self.edit(|c| c.audio.set_layout(layout)),
-            Id::Device(kind) => {
-                if self.dropdown.is_some_and(|d| d.kind == kind) {
+            Id::Select(select) => {
+                if self.dropdown.is_some_and(|d| d.select == select) {
                     self.close_dropdown();
                 } else {
-                    self.open_dropdown(kind);
+                    self.open_dropdown(select);
                 }
             }
-            Id::DeviceOption(kind, i) => self.choose_device(kind, i),
+            Id::Choice(select, i) => self.choose(select, i),
             Id::Hotkey(field) => {
                 let next = if self.capture == Some(field) { None } else { Some(field) };
                 self.hotkey_error = None;
@@ -961,5 +1105,148 @@ fn sentence(s: &str) -> String {
     match c.next() {
         Some(first) => first.to_uppercase().chain(c).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{AudioDevices, StorageInfo};
+
+    fn panel(cfg: Config) -> Panel {
+        let model = Model {
+            replay_on: true,
+            buffered: Duration::ZERO,
+            buffer_max: Duration::from_secs(120),
+            buffer_bytes: 0,
+            recording: None,
+            capture_label: String::new(),
+            game: None,
+            clips: Vec::new(),
+            settings: cfg,
+            notice: None,
+            system_ram_mb: 32_768,
+            storage: StorageInfo::default(),
+            audio_devices: AudioDevices::default(),
+            update: Default::default(),
+        };
+        let mut p = Panel::new(model, (920.0, 944.0));
+        p.tab = Tab::Settings;
+        p
+    }
+
+    fn with_length(secs: u32) -> Config {
+        let mut cfg = Config::default();
+        cfg.replay.seconds = secs;
+        cfg
+    }
+
+    const CUSTOM: usize = LENGTH_PRESETS.len();
+
+    #[test]
+    fn length_presets_then_custom() {
+        let mut p = panel(with_length(120));
+        let labels: Vec<String> = p.choices(Select::Length).into_iter().map(|c| c.label).collect();
+        assert_eq!(labels.last().map(String::as_str), Some("Custom..."));
+        assert_eq!(p.select_label(Select::Length), "2 min");
+        assert!(!p.length_field_shown());
+
+        p.activate(Id::Choice(Select::Length, 3));
+        assert_eq!(p.settings().replay.seconds, 300);
+        assert!(p.dropdown.is_none());
+    }
+
+    #[test]
+    fn choosing_custom_opens_and_focuses_the_field() {
+        let mut p = panel(with_length(120));
+        p.activate(Id::Select(Select::Length));
+        assert!(p.dropdown.is_some());
+        p.activate(Id::Choice(Select::Length, CUSTOM));
+        assert!(p.dropdown.is_none());
+        assert_eq!(p.length_edit.as_deref(), Some(""));
+        assert_eq!(p.focus, Some(Id::LengthCustom));
+        assert_eq!(p.chosen(Select::Length), Some(CUSTOM));
+
+        for c in "3:30".chars() {
+            p.char_input(c);
+        }
+        p.key_down(VK_RETURN, Mods::default());
+        assert_eq!(p.settings().replay.seconds, 210);
+        assert_eq!(p.select_label(Select::Length), "3:30 (custom)");
+        assert!(p.length_field_shown());
+    }
+
+    #[test]
+    fn cancelling_custom_hands_focus_back_to_the_dropdown() {
+        let mut p = panel(with_length(120));
+        p.activate(Id::Choice(Select::Length, CUSTOM));
+        p.key_down(VK_ESCAPE, Mods::default());
+        assert!(p.length_edit.is_none());
+        assert!(!p.length_field_shown());
+        assert_eq!(p.focus, Some(Id::Select(Select::Length)));
+        assert_eq!(p.settings().replay.seconds, 120);
+    }
+
+    #[test]
+    fn a_bad_custom_length_keeps_the_field_with_an_error() {
+        let mut p = panel(with_length(120));
+        p.activate(Id::Choice(Select::Length, CUSTOM));
+        p.char_input('9');
+        p.char_input('9');
+        p.char_input('h');
+        p.key_down(VK_RETURN, Mods::default());
+        assert!(p.length_error.is_some());
+        assert_eq!(p.length_edit.as_deref(), Some("99h"));
+        assert_eq!(p.settings().replay.seconds, 120);
+    }
+
+    #[test]
+    fn hand_set_tracks_read_custom_until_a_layout_is_picked() {
+        let mut cfg = Config::default();
+        cfg.audio.mix_track = true;
+        cfg.audio.mic_track = true;
+        cfg.audio.system_track = false;
+        cfg.audio.game_track = false;
+        let mut p = panel(cfg);
+        assert_eq!(p.select_label(Select::Tracks), "Custom");
+        assert_eq!(p.chosen(Select::Tracks), None);
+        p.activate(Id::Choice(Select::Tracks, 1));
+        assert_eq!(p.settings().audio.layout(), Some(TrackLayout::Two));
+        assert_eq!(p.select_label(Select::Tracks), "Two tracks");
+    }
+
+    #[test]
+    fn storage_and_fps_dropdowns() {
+        let mut p = panel(Config::default());
+        let storage = p.choices(Select::Storage);
+        assert_eq!(storage[0].detail.as_deref(), Some("a few MB of RAM"));
+        p.activate(Id::Choice(Select::Storage, 1));
+        assert_eq!(p.settings().storage().unwrap(), ReplayStorage::Memory);
+
+        p.activate(Id::Choice(Select::Fps, 2));
+        assert_eq!(p.settings().video.fps, FPS_CHOICES[2]);
+        assert_eq!(p.select_label(Select::Fps), format!("{} fps", FPS_CHOICES[2]));
+    }
+
+    #[test]
+    fn arrow_keys_and_enter_pick_from_the_list() {
+        let mut p = panel(with_length(120));
+        p.focus = Some(Id::Select(Select::Length));
+        p.key_down(VK_DOWN, Mods::default());
+        assert_eq!(p.dropdown.map(|d| d.highlight), Some(2));
+        p.key_down(VK_DOWN, Mods::default());
+        p.key_down(VK_RETURN, Mods::default());
+        assert_eq!(p.settings().replay.seconds, 300);
+        assert_eq!(p.focus, Some(Id::Select(Select::Length)));
+    }
+
+    #[test]
+    fn a_missing_device_keeps_its_not_connected_label() {
+        let mut cfg = Config::default();
+        cfg.audio.mic_device = "{gone}".into();
+        cfg.audio.mic_device_name = "Headset".into();
+        let p = panel(cfg);
+        assert_eq!(p.select_label(Select::Device(DeviceKind::Mic)), "Headset (not connected)");
+        assert_eq!(p.choices(Select::Device(DeviceKind::Mic))[0].label, "Windows default");
     }
 }

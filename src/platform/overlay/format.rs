@@ -112,11 +112,6 @@ pub fn parse_length(input: &str) -> Option<u32> {
     u32::try_from(total).ok()
 }
 
-/// Installed RAM, rounded to whole gigabytes the way it is sold: "32 GB".
-pub fn installed_ram(mb: u64) -> String {
-    format!("{} GB", (mb + 512) / 1024)
-}
-
 /// "1.2 GB", "340 MB", "12 KB", in decimal units.
 pub fn bytes(n: u64) -> String {
     const KB: f64 = 1_000.0;
