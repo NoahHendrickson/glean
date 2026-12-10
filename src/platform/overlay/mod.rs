@@ -1,0 +1,102 @@
+//! The Alt+P overlay: a centered panel over the game or desktop.
+//!
+//! Per ANTICHEAT.md this is an ordinary focused popup window, created when
+//! the user opens it and destroyed when it closes:
+//! - not topmost, not click-through, no layered tricks;
+//! - it uses the real Windows cursor and never touches the game's input;
+//! - on close it returns focus to the window that had it.
+//!
+//! Interface: the app supplies a fresh `Model` on demand and receives
+//! `Action`s. The overlay owns no state beyond its UI.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::config::Config;
+
+mod dialogs;
+mod format;
+mod panel;
+mod render;
+mod theme;
+mod thumbnails;
+mod ui;
+mod view;
+
+pub use super::audio::AudioDevices;
+pub use ui::{Overlay, ensure_com};
+
+/// A saved clip or recording, newest first in `Model::clips`.
+#[derive(Clone, Debug)]
+pub struct ClipEntry {
+    pub path: PathBuf,
+    /// JPEG thumbnail, if one was saved with the clip.
+    pub thumbnail: Option<PathBuf>,
+    /// File name without extension, e.g. "Destiny2 2026-12-10 21-03-05".
+    pub title: String,
+    /// Local time the file was written, preformatted ("Today 21:03", "Dec 9 18:40").
+    pub when: String,
+    pub size_bytes: u64,
+    pub is_recording: bool,
+    /// Length of the video, read from the file. None while a recording is
+    /// still being written, or if the file couldn't be read.
+    pub duration: Option<Duration>,
+}
+
+/// Everything the overlay displays. Cheap to build; requested about four
+/// times a second while the overlay is open.
+#[derive(Clone, Debug)]
+pub struct Model {
+    /// Replay buffer running (not paused).
+    pub replay_on: bool,
+    /// Seconds of history currently buffered, and the configured maximum.
+    pub buffered: Duration,
+    pub buffer_max: Duration,
+    /// Approximate RAM held by the buffer.
+    pub buffer_bytes: u64,
+    /// Elapsed time of the full recording in progress, if any.
+    pub recording: Option<Duration>,
+    /// Resolution, frame rate and codec being captured, e.g.
+    /// "2560 x 1440 at 120 fps · AV1".
+    pub capture_label: String,
+    /// The game rewind detected, if any.
+    pub game: Option<String>,
+    /// Up to 12 most recent clips and recordings.
+    pub clips: Vec<ClipEntry>,
+    /// Current settings (the Settings tab edits a copy).
+    pub settings: Config,
+    /// Things worth showing (e.g. a hotkey taken by another app, or a
+    /// replay length that doesn't fit in RAM), one per line, joined with
+    /// `\n`.
+    pub notice: Option<String>,
+    /// Installed RAM in MB, for the Settings tab's buffer RAM estimate.
+    pub system_ram_mb: u64,
+    /// Active playback and recording devices, for the Settings tab's
+    /// "System audio" and "Microphone" pickers. Listed when the overlay
+    /// opens and refreshed every few seconds, not on every model.
+    pub audio_devices: AudioDevices,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    SaveClip,
+    ToggleRecording,
+    ToggleReplay,
+    /// Open with the default video player.
+    PlayClip(PathBuf),
+    /// Show in Explorer.
+    RevealClip(PathBuf),
+    /// Move to the Recycle Bin (the UI asks for confirmation first).
+    DeleteClip(PathBuf),
+    OpenClipsFolder,
+    /// Validated settings to save and apply (restarts capture).
+    ApplySettings(Box<Config>),
+    /// True while a hotkey field is listening for a combination, so the
+    /// global hotkeys (registered with `RegisterHotKey`, which sees keys
+    /// before any window) don't fire instead of being captured. Always
+    /// followed by a `false`, at the latest when the overlay closes.
+    SuspendHotkeys(bool),
+    /// The window was destroyed (closed itself or was closed). The app
+    /// drops its handle; ignore it if a newer overlay is already open.
+    Closed,
+}

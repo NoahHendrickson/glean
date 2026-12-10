@@ -1,0 +1,101 @@
+//! Where rewind keeps its files, and small helpers around them.
+//!
+//! - Settings: `%APPDATA%\rewind\rewind.toml` (created with defaults on first run)
+//! - Log: `%LOCALAPPDATA%\rewind\rewind.log`
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::core::HSTRING;
+
+use crate::config::Config;
+
+pub struct Dirs {
+    pub config_file: PathBuf,
+    pub log_file: PathBuf,
+    /// Gallery thumbnails, one JPEG per clip.
+    pub thumbs: PathBuf,
+}
+
+impl Dirs {
+    pub fn resolve() -> Result<Self> {
+        let roaming = PathBuf::from(expand("%APPDATA%")).join("rewind");
+        let local = PathBuf::from(expand("%LOCALAPPDATA%")).join("rewind");
+        std::fs::create_dir_all(&roaming).context("creating settings folder")?;
+        std::fs::create_dir_all(&local).context("creating log folder")?;
+        Ok(Self {
+            config_file: roaming.join("rewind.toml"),
+            log_file: local.join("rewind.log"),
+            thumbs: local.join("thumbs"),
+        })
+    }
+}
+
+pub fn expand(s: &str) -> String {
+    let src = HSTRING::from(s);
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { ExpandEnvironmentStringsW(&src, Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return s.to_string();
+    }
+    String::from_utf16_lossy(&buf[..n.saturating_sub(1)])
+}
+
+const HEADER: &str = "\
+# rewind settings. Change them here or in the overlay (Alt+P > Settings).
+# Edits made in this file apply the next time rewind starts.
+#
+# video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
+# video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
+# video.bitrate_mbps   target bitrate; RAM used is about bitrate x replay.seconds / 8
+# video.ten_bit        10-bit encode (AV1 Main 10-bit, HEVC Main10)
+# video.monitor        0 = primary, 1.. = other monitors
+# replay.seconds       how much history the buffer keeps
+# audio.*_track        mix = everything, game = foreground game only, mic = mic only
+# audio.mic_device     mic endpoint ID (pick it in the overlay); empty = Windows default
+# audio.system_device  output to record, as an endpoint ID; empty = Windows default
+# hotkeys.*           save_clip / record / overlay, e.g. \"Alt+F10\", \"Ctrl+Shift+S\"
+# output.folder        where clips are saved
+
+";
+
+pub fn load_or_create_config(path: &Path) -> Result<Config> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Config::from_toml(&text).with_context(|| format!("in {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let cfg = Config::default();
+            std::fs::write(path, format!("{HEADER}{}", cfg.to_toml()))
+                .with_context(|| format!("writing {}", path.display()))?;
+            log::info!("wrote default settings to {}", path.display());
+            Ok(cfg)
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Write settings (with the explanatory header), replacing the file
+/// atomically so a crash mid-write can't leave it half-written.
+pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, format!("{HEADER}{}", cfg.to_toml())).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// Local time as "2026-12-10 21-03-05", for file names: Windows forbids
+/// colons in them.
+pub fn timestamp() -> String {
+    stamp('-')
+}
+
+/// Local time as "2026-12-10 21:03:05", for the log.
+pub fn log_timestamp() -> String {
+    stamp(':')
+}
+
+fn stamp(sep: char) -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{:04}-{:02}-{:02} {:02}{sep}{:02}{sep}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}

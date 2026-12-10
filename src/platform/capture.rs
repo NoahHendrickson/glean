@@ -1,0 +1,125 @@
+//! Monitor capture through Windows.Graphics.Capture, the same OS API that
+//! Discord screen share and OBS Display Capture use. It reads the composed
+//! screen image from the desktop compositor, never the game process.
+//! Protected content (DRM video, capture-excluded windows) comes through as
+//! black, and capture keeps running.
+
+use anyhow::{Context, Result};
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+};
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::core::{BOOL, Interface, factory};
+
+pub struct Capture {
+    _item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    winrt_device: IDirect3DDevice,
+    size: SizeInt32,
+}
+
+pub struct Frame {
+    pub texture: ID3D11Texture2D,
+    pub width: u32,
+    pub height: u32,
+    // Keeps the pool buffer alive until the copy is issued.
+    _frame: Direct3D11CaptureFrame,
+}
+
+/// The monitor at `index` in enumeration order, with 0 meaning the primary.
+pub fn monitor(index: u32) -> HMONITOR {
+    if index == 0 {
+        return unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    }
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        list.push(m);
+        true.into()
+    }
+    let mut list: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut list as *mut _ as isize));
+    }
+    list.get(index as usize)
+        .copied()
+        .unwrap_or_else(|| unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })
+}
+
+impl Capture {
+    pub fn new(device: &ID3D11Device, monitor: HMONITOR) -> Result<Self> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem =
+            unsafe { interop.CreateForMonitor(monitor) }.context("creating capture item for monitor")?;
+        let dxgi: IDXGIDevice = device.cast()?;
+        let winrt_device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
+        let size = item.Size()?;
+        // Free-threaded: frames are pulled from the video thread, no
+        // dispatcher queue needed.
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )?;
+        let session = pool.CreateCaptureSession(&item)?;
+
+        // Windows 11: no yellow capture border. Unpackaged desktop apps are
+        // allowed this without a prompt; if Windows refuses (older builds),
+        // capture still works, just with the border.
+        if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+            let _ = op.join();
+        }
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        // The item closes if the monitor disappears; the video thread sees
+        // frames stop and restarts capture.
+        let _ = item.Closed(&TypedEventHandler::new(|_, _| {
+            log::warn!("capture item closed (monitor removed or mode change)");
+            Ok(())
+        }));
+        session.StartCapture()?;
+        Ok(Self { _item: item, pool, session, winrt_device, size })
+    }
+
+    /// The newest frame captured since the last call, if any. Older queued
+    /// frames are dropped (we only ever need the latest image).
+    pub fn latest(&mut self) -> Result<Option<Frame>> {
+        let mut newest: Option<Direct3D11CaptureFrame> = None;
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            newest = Some(frame);
+        }
+        let Some(frame) = newest else { return Ok(None) };
+        let content = frame.ContentSize()?;
+        if content.Width != self.size.Width || content.Height != self.size.Height {
+            // Resolution changed: resize the pool; the caller restarts the
+            // encoder when it sees a different frame size.
+            self.size = content;
+            self.pool.Recreate(&self.winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
+        }
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+        let mut desc = Default::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, _frame: frame }))
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}

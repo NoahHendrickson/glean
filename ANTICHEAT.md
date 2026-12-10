@@ -1,0 +1,40 @@
+# Anti-cheat safety rules
+
+rewind is used next to games protected by kernel anti-cheat (BattlEye, and possibly EAC, Vanguard or FACEIT). A false flag can get the user's account banned, so **these rules outrank every feature**. If a feature can only be built by breaking one, the feature isn't built.
+
+Nobody outside an anti-cheat vendor can guarantee how its closed detection behaves. The strategy is therefore to do only what widely used, legitimate software already does in those games every day: Discord screen share, OBS Display Capture, the Windows Snipping Tool, the Xbox Game Bar and NVIDIA's own overlay.
+
+## Never
+
+1. **Never open a handle to a game process.** No `OpenProcess`, `DuplicateHandle` or `NtOpenProcess` against any process except rewind's own, not even with `PROCESS_QUERY_LIMITED_INFORMATION`.
+   - Get process IDs from `GetWindowThreadProcessId`.
+   - Get executable names from a `CreateToolhelp32Snapshot` process list. Neither opens the target.
+2. **Never inject, hook or patch.** No DLL injection, no `SetWindowsHookEx` of any kind (including low-level keyboard and mouse hooks), no detours, no IAT or vtable hooks, no `Present` hooks, and no graphics-hook DLLs. That rules out OBS-style Game Capture.
+3. **Never read or write another process's memory.** No `ReadProcessMemory` or `WriteProcessMemory`, and no shared-memory tricks with the game.
+4. **Never simulate input.** No `SendInput`, `keybd_event` or `mouse_event`.
+5. **Never draw into or permanently over the game.** No in-game overlay (that needs injection), and no always-on-top (`WS_EX_TOPMOST`), click-through (`WS_EX_TRANSPARENT`) or invisible windows lying over the game. Those are how cheat overlays (ESP) work, and anti-cheats scan for them.
+   - The rewind overlay (Alt+P) is an ordinary window. It is only created when the user presses the hotkey, takes focus the way alt-tabbing to Discord does, accepts mouse and keyboard input, and is destroyed when closed.
+   - It uses the real Windows cursor and never touches the game's input. On close it hands focus back to the window that had it.
+   - Over a borderless game it looks like an overlay because the game stays visible behind it.
+6. **Never elevate.** rewind runs as a normal user. No admin manifest, no `SeDebugPrivilege`, no services, no drivers and no kernel code.
+7. **Never disguise the binary.** No packers (such as UPX), no obfuscation, no randomized names and no hiding from the process list. The .exe is a plain release build named `rewind.exe`.
+8. **Never touch the game's files or settings** (configs, caches, install folder).
+
+## Allowed, because common legitimate software does the same
+
+| What rewind does | How | Who else does it |
+|---|---|---|
+| Capture the monitor | `Windows.Graphics.Capture` (`CreateForMonitor`), with DXGI Desktop Duplication as the fallback | Discord, OBS Display Capture, Snipping Tool, Teams |
+| Encode video | NVENC through `nvEncodeAPI64.dll` from the installed driver, on rewind's own D3D11 device | OBS, Discord, Sunshine, NVIDIA App |
+| Capture game-only audio | WASAPI process loopback (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) by PID. The capture runs inside the Windows audio service, not in the game | OBS Application Audio Capture, Discord app audio |
+| Capture the system mix and the mic | WASAPI loopback and capture | Every recorder and voice chat app |
+| Save hotkey | `RegisterHotKey` | Discord, Spotify, ShareX, Game Bar |
+| Detect that a game is running | `GetForegroundWindow` and `GetWindowRect` compared to the monitor, plus a Toolhelp32 snapshot for the .exe name | Discord game activity, Game Bar |
+| Start at login | A per-user `HKCU\...\Run` entry | Most tray apps |
+| Overlay panel (Alt+P) | A normal, opaque focused popup window, created on demand and destroyed on close | Discord, Spotify, Steam's own windows, any app you alt-tab to |
+
+## Review checklist for every change
+
+- [ ] No new Win32 call from the "Never" list. Grep for `OpenProcess`, `SetWindowsHookEx`, `ReadProcessMemory`, `WriteProcessMemory`, `SendInput`, `CreateRemoteThread`, `VirtualAllocEx`, `SeDebugPrivilege`, `WS_EX_TOPMOST`, `WS_EX_TRANSPARENT`, `ClipCursor` and `SetCursorPos`.
+- [ ] No new dependency that does any of those things internally. Check the crates added to `Cargo.toml`.
+- [ ] Still runs as a normal user with no manifest elevation.

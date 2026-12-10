@@ -1,0 +1,613 @@
+//! The audio thread: three captures on one clock, three AAC tracks.
+//!
+//! - System loopback: everything the PC plays, on the output chosen in
+//!   Settings (`audio.system_device`) or the Windows default.
+//! - Game: WASAPI process loopback for the foreground game's process tree
+//!   (Windows 11). Windows' audio service does this capture; rewind never
+//!   opens the game process.
+//! - Mic: the recording device chosen in Settings (`audio.mic_device`) or
+//!   the Windows default.
+//!
+//! A chosen device that is missing or fails to open falls back to the
+//! Windows default with a notice, and is retried every few seconds so
+//! plugging it back in works.
+//!
+//! Track 0 = system + mic (what normal players hear), track 1 = game only,
+//! track 2 = mic only.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, EDataFlow, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
+    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
+};
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::core::{HSTRING, IUnknown, Interface, PWSTR, implement};
+
+use super::aac::{AacEncoder, CHANNELS, SAMPLE_RATE, startup};
+use super::clock::now_hns;
+use super::game::{self, Game};
+use super::video::Shared;
+use crate::audio_timeline::{FRAME, Timeline, mix_into};
+use crate::config::Config;
+use crate::media::{HNS_PER_SECOND, Packet, StreamId};
+
+/// Timelines are advanced to now minus this, so buffers that arrive a bit
+/// late still land in place.
+const MARGIN_HNS: i64 = 150 * HNS_PER_SECOND / 1000;
+const FRAME_HNS: i64 = FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
+
+fn format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: CHANNELS,
+        nSamplesPerSec: SAMPLE_RATE,
+        nAvgBytesPerSec: SAMPLE_RATE * CHANNELS as u32 * 2,
+        nBlockAlign: CHANNELS * 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    }
+}
+
+struct Source {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    /// The endpoint's ID, for noticing a change of Windows default.
+    device_id: Option<String>,
+    /// Opened as the Windows default (rather than a chosen device), so it
+    /// is reopened when the default changes.
+    follows_default: bool,
+    /// What the log calls it: the device's friendly name.
+    name: Option<String>,
+}
+
+impl Source {
+    /// Capture from an endpoint: loopback for an output, capture for a mic.
+    fn endpoint(device: &IMMDevice, render: bool, follows_default: bool) -> Result<Self> {
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if render {
+                flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
+            let fmt = format();
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            Ok(Self { client, capture, device_id: device_id(device), follows_default, name: friendly_name(device) })
+        }
+    }
+
+    fn process_loopback(pid: u32) -> Result<Self> {
+        unsafe {
+            let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                        TargetProcessId: pid,
+                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    },
+                },
+            };
+            // A VT_BLOB PROPVARIANT pointing at the params, laid out by hand
+            // (x64: vt + 3 reserved u16, then BLOB { cbSize, pBlobData }).
+            #[repr(C)]
+            struct BlobVariant {
+                vt: u16,
+                r: [u16; 3],
+                size: u32,
+                ptr: *const u8,
+            }
+            const VT_BLOB: u16 = 65;
+            let var = BlobVariant {
+                vt: VT_BLOB,
+                r: [0; 3],
+                size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                ptr: &params as *const _ as *const u8,
+            };
+            let done = CreateEventW(None, false, false, None)?;
+            let handler: IActivateAudioInterfaceCompletionHandler = Completion { done: done.0 as isize }.into();
+            let op = ActivateAudioInterfaceAsync(
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                &IAudioClient::IID,
+                Some(&var as *const _ as *const _),
+                &handler,
+            )?;
+            let waited = WaitForSingleObject(done, 5000);
+            let _ = CloseHandle(done);
+            if waited != WAIT_OBJECT_0 {
+                return Err(anyhow!("process loopback activation timed out"));
+            }
+            let mut hr = windows::core::HRESULT(0);
+            let mut unknown: Option<IUnknown> = None;
+            op.GetActivateResult(&mut hr, &mut unknown)?;
+            hr.ok().context("process loopback activation")?;
+            let client: IAudioClient = unknown.context("no audio client")?.cast()?;
+            let fmt = format();
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, &fmt, None)?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            Ok(Self { client, capture, device_id: None, follows_default: false, name: None })
+        }
+    }
+
+    /// Move everything WASAPI has buffered into the timeline.
+    fn drain(&self, timeline: &mut Timeline) -> Result<()> {
+        unsafe {
+            loop {
+                if self.capture.GetNextPacketSize()? == 0 {
+                    return Ok(());
+                }
+                let mut data = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                let mut qpc = 0u64;
+                self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+                let n = frames as usize * CHANNELS as usize;
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    timeline.push(qpc as i64, &vec![0i16; n]);
+                } else {
+                    timeline.push(qpc as i64, std::slice::from_raw_parts(data as *const i16, n));
+                }
+                self.capture.ReleaseBuffer(frames)?;
+            }
+        }
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Completion {
+    // Event handle as an integer so the handler is Send + Sync.
+    done: isize,
+}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
+    fn ActivateCompleted(
+        &self,
+        _op: windows_core::Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows_core::Result<()> {
+        unsafe { SetEvent(HANDLE(self.done as _)) }
+    }
+}
+
+/// One capture plus its timeline, reopened automatically after errors
+/// (device unplugged, default device changed).
+struct Input {
+    source: Option<Source>,
+    timeline: Timeline,
+    retry_at: Instant,
+    label: &'static str,
+}
+
+impl Input {
+    fn new(label: &'static str) -> Self {
+        Self { source: None, timeline: Timeline::new(SAMPLE_RATE, CHANNELS), retry_at: Instant::now(), label }
+    }
+
+    fn poll(&mut self, open: impl FnOnce() -> Result<Source>) {
+        if self.source.is_none() && Instant::now() >= self.retry_at {
+            match open() {
+                Ok(s) => {
+                    match &s.name {
+                        Some(name) if s.follows_default => {
+                            log::info!("audio: {} = {name} (the Windows default)", self.label)
+                        }
+                        Some(name) => log::info!("audio: {} = {name}", self.label),
+                        None => log::info!("audio: {} capture started", self.label),
+                    }
+                    self.source = Some(s);
+                }
+                Err(e) => {
+                    log::warn!("audio: {} capture unavailable: {e:#}", self.label);
+                    self.retry_at = Instant::now() + Duration::from_secs(3);
+                }
+            }
+        }
+        if let Some(s) = &self.source {
+            if let Err(e) = s.drain(&mut self.timeline) {
+                log::warn!("audio: {} capture lost: {e:#}", self.label);
+                self.source = None;
+                self.retry_at = Instant::now() + Duration::from_millis(500);
+            }
+        }
+    }
+
+    /// Frame `k` from this input, or silence if it has none.
+    fn frame(&mut self, k: i64) -> Vec<i16> {
+        self.timeline.discard_before(k);
+        if self.timeline.next_index() == Some(k) {
+            if let Some(f) = self.timeline.pop() {
+                return f.samples;
+            }
+        }
+        vec![0; FRAME as usize * CHANNELS as usize]
+    }
+}
+
+/// An audio endpoint, as the overlay's device pickers list it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    /// Endpoint ID, as stored in `audio.mic_device` / `audio.system_device`.
+    pub id: String,
+    /// Friendly name, e.g. "Wave Link MicrophoneFX (Elgato Wave:XLR)".
+    pub name: String,
+    /// The Windows default for its direction.
+    pub is_default: bool,
+}
+
+/// The active endpoints, by direction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioDevices {
+    /// Playback devices (recorded by loopback as system audio).
+    pub outputs: Vec<AudioDevice>,
+    /// Recording devices (mics).
+    pub inputs: Vec<AudioDevice>,
+}
+
+/// Lists the active playback and recording endpoints. Needs COM on the
+/// calling thread. Only reads the endpoint list and names, like the
+/// Windows sound settings do.
+pub fn list_devices() -> Result<AudioDevices> {
+    let e = enumerator()?;
+    Ok(AudioDevices { outputs: list(&e, true)?, inputs: list(&e, false)? })
+}
+
+fn list(e: &IMMDeviceEnumerator, render: bool) -> Result<Vec<AudioDevice>> {
+    unsafe {
+        let default = e.GetDefaultAudioEndpoint(flow(render), eConsole).ok().and_then(|d| device_id(&d));
+        let all = e.EnumAudioEndpoints(flow(render), DEVICE_STATE_ACTIVE)?;
+        let mut out = Vec::new();
+        for i in 0..all.GetCount()? {
+            let Ok(d) = all.Item(i) else { continue };
+            let Some(id) = device_id(&d) else { continue };
+            let name = friendly_name(&d).unwrap_or_else(|| "Unnamed device".into());
+            out.push(AudioDevice { is_default: default.as_ref() == Some(&id), id, name });
+        }
+        out.sort_by_cached_key(|d| d.name.to_lowercase());
+        Ok(out)
+    }
+}
+
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    Ok(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }?)
+}
+
+fn flow(render: bool) -> EDataFlow {
+    if render { eRender } else { eCapture }
+}
+
+/// Takes ownership of a COM-allocated string.
+fn take_pwstr(p: PWSTR) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    unsafe {
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+fn device_id(device: &IMMDevice) -> Option<String> {
+    unsafe { device.GetId() }.ok().and_then(take_pwstr)
+}
+
+/// The name Windows shows for the device (PKEY_Device_FriendlyName).
+fn friendly_name(device: &IMMDevice) -> Option<String> {
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let mut value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let inner = &value.Anonymous.Anonymous;
+        let name = if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+            inner.Anonymous.pwszVal.to_string().ok()
+        } else {
+            None
+        };
+        let _ = PropVariantClear(&mut value);
+        name.filter(|n| !n.is_empty())
+    }
+}
+
+fn default_device_id(render: bool) -> Option<String> {
+    let device = unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(flow(render), eConsole) }.ok()?;
+    device_id(&device)
+}
+
+/// The chosen device, if it is present and active.
+fn chosen_device(e: &IMMDeviceEnumerator, id: &str) -> Result<IMMDevice> {
+    unsafe {
+        let device = e.GetDevice(&HSTRING::from(id))?;
+        let state = device.GetState()?;
+        if state != DEVICE_STATE_ACTIVE {
+            let name = friendly_name(&device).unwrap_or_default();
+            bail!("{name} is disconnected or disabled (state {})", state.0);
+        }
+        Ok(device)
+    }
+}
+
+/// How often a chosen device that couldn't be opened is tried again.
+const CHOSEN_RETRY: Duration = Duration::from_secs(5);
+/// How long a new Windows default must hold before capture follows it.
+const DEFAULT_SETTLE: Duration = Duration::from_secs(1);
+/// How often the device checks run (default changes, a chosen device
+/// coming back).
+const DEVICE_CHECK: Duration = Duration::from_millis(500);
+
+/// Which device a system or mic input captures, and whether it had to fall
+/// back to the Windows default.
+struct Choice {
+    render: bool,
+    /// Endpoint ID; empty follows the Windows default.
+    id: String,
+    /// The name saved with the choice, for messages while it is missing.
+    saved_name: String,
+    /// The chosen device couldn't be opened, so the default is in use.
+    fallback: bool,
+    next_retry: Instant,
+    /// A new Windows default seen while following the default, and since
+    /// when, until it has held long enough to switch to.
+    pending_default: Option<(String, Instant)>,
+}
+
+impl Choice {
+    fn new(render: bool, id: &str, saved_name: &str) -> Self {
+        Self {
+            render,
+            id: id.trim().to_string(),
+            saved_name: saved_name.trim().to_string(),
+            fallback: false,
+            next_retry: Instant::now(),
+            pending_default: None,
+        }
+    }
+
+    fn what(&self) -> &'static str {
+        if self.render { "Output" } else { "Mic" }
+    }
+
+    /// Opens the chosen device, or the Windows default when none is chosen
+    /// or the chosen one fails. Updates the notice for this input.
+    fn open(&mut self, notice: &Mutex<Option<String>>) -> Result<Source> {
+        let e = enumerator()?;
+        if !self.id.is_empty() {
+            let opened = chosen_device(&e, &self.id).and_then(|d| Source::endpoint(&d, self.render, false));
+            match opened {
+                Ok(s) => {
+                    self.fallback = false;
+                    *notice.lock().unwrap() = None;
+                    return Ok(s);
+                }
+                Err(err) => {
+                    let name = match self.saved_name.as_str() {
+                        "" => "the chosen device".to_string(),
+                        n => format!("'{n}'"),
+                    };
+                    if !self.fallback {
+                        log::warn!(
+                            "audio: {} {name} unavailable, using the Windows default: {err:#}",
+                            self.what().to_lowercase()
+                        );
+                    }
+                    *notice.lock().unwrap() = Some(format!("{} {name} not found, using the Windows default.", self.what()));
+                    self.fallback = true;
+                    self.next_retry = Instant::now() + CHOSEN_RETRY;
+                }
+            }
+        }
+        let device = unsafe { e.GetDefaultAudioEndpoint(flow(self.render), eConsole) }?;
+        Source::endpoint(&device, self.render, true)
+    }
+
+    /// Whether `source` should be closed and reopened: the Windows default
+    /// it follows changed, or the chosen device it stood in for is back.
+    ///
+    /// A pinned device ignores default changes entirely, even while it
+    /// stands in with the default: headsets and Wave Link flip the default
+    /// often, and every reopen can leave a short gap in the audio. Following
+    /// the default, a change counts once the new default has held for
+    /// `DEFAULT_SETTLE`.
+    fn should_reopen(&mut self, source: &Source, label: &str) -> bool {
+        if !source.follows_default {
+            return false;
+        }
+        if !self.id.is_empty() {
+            if self.fallback && Instant::now() >= self.next_retry {
+                self.next_retry = Instant::now() + CHOSEN_RETRY;
+                if enumerator().and_then(|e| chosen_device(&e, &self.id)).is_ok() {
+                    log::info!("audio: the chosen {label} device is back");
+                    return true;
+                }
+            }
+            return false;
+        }
+        let Some(current) = &source.device_id else { return false };
+        let default = default_device_id(self.render);
+        match default {
+            Some(new) if new != *current => match &self.pending_default {
+                Some((id, since)) if *id == new => {
+                    if since.elapsed() >= DEFAULT_SETTLE {
+                        self.pending_default = None;
+                        log::info!("audio: default {label} device changed");
+                        return true;
+                    }
+                }
+                _ => self.pending_default = Some((new, Instant::now())),
+            },
+            // Back to the device in use (a flip that undid itself), or no
+            // default at all right now: nothing to do.
+            _ => self.pending_default = None,
+        }
+        false
+    }
+}
+
+/// Problems with the chosen devices, shown in the overlay's notice.
+#[derive(Default)]
+pub struct AudioNotices {
+    pub system: Mutex<Option<String>>,
+    pub mic: Mutex<Option<String>>,
+}
+
+impl AudioNotices {
+    pub fn lines(&self) -> Vec<String> {
+        [&self.system, &self.mic].into_iter().filter_map(|m| m.lock().unwrap().clone()).collect()
+    }
+}
+
+pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game>>>, notices: Arc<AudioNotices>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    if let Err(e) = startup() {
+        log::error!("audio disabled: {e:#}");
+        return;
+    }
+    let make = || -> Result<[AacEncoder; 3]> { Ok([AacEncoder::new()?, AacEncoder::new()?, AacEncoder::new()?]) };
+    let mut encoders = match make() {
+        Ok(e) => e,
+        Err(e) => {
+            log::error!("audio disabled: {e:#}");
+            return;
+        }
+    };
+
+    let mut system = Input::new("system");
+    let mut mic = Input::new("mic");
+    let mut system_choice = Choice::new(true, &cfg.audio.system_device, &cfg.audio.system_device_name);
+    let mut mic_choice = Choice::new(false, &cfg.audio.mic_device, &cfg.audio.mic_device_name);
+    let mut game_in = Input::new("game");
+    let mut game: Option<Game> = None;
+    let mut last_game_check = Instant::now() - Duration::from_secs(10);
+    let mut last_device_check = Instant::now();
+    let mut next_k: Option<i64> = None;
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(10));
+
+        // Follow the foreground game once a second.
+        if last_game_check.elapsed() >= Duration::from_secs(1) {
+            last_game_check = Instant::now();
+            let fg = game::foreground_game();
+            let switch = match (&fg, &game) {
+                (Some(new), Some(old)) => new.pid != old.pid,
+                (Some(_), None) => true,
+                // Alt-tabbed away: keep the game's audio while it still runs.
+                (None, Some(old)) => !game::is_running(old.pid),
+                (None, None) => false,
+            };
+            if switch {
+                if let Some(g) = &fg {
+                    log::info!("game: {} (pid {})", g.name, g.pid);
+                }
+                game = fg.clone();
+                game_in.source = None;
+                game_in.retry_at = Instant::now();
+                *current_game.lock().unwrap() = game.clone();
+            }
+        }
+
+        // Reopen loopback/mic when the Windows default they follow changes,
+        // or when a chosen device they stood in for comes back.
+        if last_device_check.elapsed() >= DEVICE_CHECK {
+            last_device_check = Instant::now();
+            for (input, choice) in [(&mut system, &mut system_choice), (&mut mic, &mut mic_choice)] {
+                if let Some(s) = &input.source
+                    && choice.should_reopen(s, input.label)
+                {
+                    input.source = None;
+                    input.retry_at = Instant::now();
+                }
+            }
+        }
+
+        // Only captures some track uses are opened: system audio feeds Mix
+        // alone, the mic feeds Mix and Mic. An input never opened stays
+        // silent.
+        if cfg.audio.mix_track {
+            system.poll(|| system_choice.open(&notices.system));
+        }
+        if cfg.audio.mix_track || cfg.audio.mic_track {
+            mic.poll(|| mic_choice.open(&notices.mic));
+        }
+        if cfg.audio.game_track {
+            if let Some(g) = &game {
+                let pid = g.pid;
+                game_in.poll(|| Source::process_loopback(pid));
+            }
+        }
+
+        let until = now_hns() - MARGIN_HNS;
+        for input in [&mut system, &mut mic, &mut game_in] {
+            input.timeline.advance_to(until);
+        }
+        let target = (until as i128 * SAMPLE_RATE as i128 / HNS_PER_SECOND as i128) as i64 / FRAME;
+        let start = *next_k.get_or_insert(target);
+        if !shared.active() {
+            // Nothing is being kept: drop captured audio so it can't pile up.
+            for input in [&mut system, &mut mic, &mut game_in] {
+                input.timeline.discard_before(target);
+            }
+            next_k = Some(target);
+            continue;
+        }
+
+        for k in start..target {
+            let sys = system.frame(k);
+            let mic_pcm = mic.frame(k);
+            let game_pcm = game_in.frame(k);
+            let mut mix = sys;
+            mix_into(&mut mix, &mic_pcm);
+            let pts = k * FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
+
+            let tracks: [(u8, bool, &[i16]); 3] = [
+                (0, cfg.audio.mix_track, &mix),
+                (1, cfg.audio.game_track, &game_pcm),
+                (2, cfg.audio.mic_track, &mic_pcm),
+            ];
+            for (i, (track, enabled, pcm)) in tracks.into_iter().enumerate() {
+                if !enabled {
+                    continue;
+                }
+                match encoders[i].encode(pcm, pts, FRAME_HNS) {
+                    Ok(frames) => {
+                        for f in frames {
+                            shared.push(Packet {
+                                stream: StreamId::Audio(track),
+                                pts: f.pts,
+                                duration: FRAME_HNS,
+                                keyframe: true,
+                                data: Arc::from(f.data),
+                            });
+                        }
+                    }
+                    Err(e) => log::warn!("audio: encode failed on track {track}: {e:#}"),
+                }
+            }
+        }
+        next_k = Some(target.max(start));
+    }
+}

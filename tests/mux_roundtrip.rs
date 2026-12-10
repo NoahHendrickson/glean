@@ -1,0 +1,674 @@
+//! End-to-end check of the MP4 writer against ffmpeg: encode a real HEVC or
+//! AV1 + AAC source with ffmpeg, feed its packets through the replay ring
+//! and the muxer, then verify ffmpeg decodes our file to the exact same
+//! frames and samples. The streaming recorder is held to the same bar.
+//! Every check runs for both codecs. Skipped (passes with a note) if
+//! ffmpeg/ffprobe aren't installed; the AV1 checks also need ffmpeg built
+//! with libsvtav1 (encode) and an AV1 decoder.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use rewind::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
+use rewind::mux::aac::split_adts;
+use rewind::mux::av1::{is_sync_sample, split_temporal_units, tu_to_sample};
+use rewind::mux::hevc::{annexb_to_sample, split_access_units};
+use rewind::mux::{Clip, Mp4Recorder, write_mp4};
+use rewind::ring::ReplayRing;
+
+/// Pretend the clip was captured an arbitrary time after boot, like QPC.
+const CLOCK_OFFSET: i64 = 123_456_789_012;
+
+/// How far live audio runs behind video: an audio packet arrives alongside
+/// video whose pts is this much later.
+const AUDIO_LAG: i64 = HNS_PER_SECOND * 150 / 1000;
+
+fn have_ffmpeg() -> bool {
+    ["ffmpeg", "ffprobe"]
+        .iter()
+        .all(|t| Command::new(t).arg("-version").output().is_ok_and(|o| o.status.success()))
+}
+
+/// Whether this machine can run the round trip for `codec`; prints why not.
+fn can_test(codec: VideoCodec) -> bool {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return false;
+    }
+    if codec == VideoCodec::Av1 {
+        let encoders = Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output().unwrap();
+        if !String::from_utf8_lossy(&encoders.stdout).contains("libsvtav1") {
+            eprintln!("ffmpeg lacks libsvtav1; skipping");
+            return false;
+        }
+    }
+    true
+}
+
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().expect("spawn");
+    assert!(
+        out.status.success(),
+        "{cmd:?} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+fn ffmpeg() -> Command {
+    let mut c = Command::new("ffmpeg");
+    c.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    c
+}
+
+struct Fixture {
+    dir: PathBuf,
+    src: PathBuf,
+    packets: Vec<Packet>,
+}
+
+fn tag(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::Av1 => "av1",
+        _ => "hevc",
+    }
+}
+
+fn fixture(name: &str, codec: VideoCodec) -> Fixture {
+    let dir = std::env::temp_dir().join(format!("rewind-test-{name}-{}-{}", tag(codec), std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.mp4");
+    let video_args: &[&str] = match codec {
+        VideoCodec::Av1 => &[
+            "-c:v", "libsvtav1", "-preset", "10", "-pix_fmt", "yuv420p",
+            // Key frames (closed GOPs, irefresh-type=2) every 60 frames and
+            // the default random-access structure: 16-frame mini-GOPs with
+            // hidden ALTREFs shown later by show_existing_frame, the shape
+            // NVENC's AV1 B-frames take. BT.709 limited range, as NVENC
+            // is told to write. lp=1: SVT-AV1 4.2's default threading
+            // deadlocks when several tests encode at once.
+            "-svtav1-params",
+            "lp=1:keyint=60:irefresh-type=2:scd=0:color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709:color-range=studio",
+        ],
+        _ => &[
+            "-c:v", "libx265", "-pix_fmt", "yuv420p",
+            // Closed GOPs (IDR keyframes), like NVENC produces.
+            "-x265-params", "bframes=3:b-pyramid=1:keyint=60:min-keyint=60:scenecut=0:open-gop=0:log-level=error",
+        ],
+    };
+    run(ffmpeg()
+        .args([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=120",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000",
+            "-t", "4",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+        ])
+        .args(video_args)
+        .args(["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-video_track_timescale", "120000"])
+        .arg(&src));
+
+    let aus = match codec {
+        VideoCodec::Av1 => {
+            // A raw low-overhead OBU stream, one temporal unit per packet,
+            // each starting with a temporal delimiter (as NVENC emits).
+            let raw_v = dir.join("v.obu");
+            run(ffmpeg().arg("-i").arg(&src).args(["-map", "0:v", "-c", "copy", "-f", "obu"]).arg(&raw_v));
+            split_temporal_units(&std::fs::read(&raw_v).unwrap()).unwrap()
+        }
+        _ => {
+            let raw_v = dir.join("v.hevc");
+            run(ffmpeg().arg("-i").arg(&src).args(["-map", "0:v", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc"]).arg(&raw_v));
+            split_access_units(&std::fs::read(&raw_v).unwrap())
+        }
+    };
+    let vinfo = probe_packets(&src, "v:0");
+    assert_eq!(aus.len(), vinfo.len(), "access unit split must match ffprobe's packet count");
+    if codec == VideoCodec::Av1 {
+        // Our sync-sample test agrees with the encoder's key flags, and
+        // temporal units are in presentation order.
+        let ours: Vec<bool> = aus.iter().map(|tu| is_sync_sample(tu)).collect();
+        let theirs: Vec<bool> = vinfo.iter().map(|&(_, key)| key).collect();
+        assert_eq!(ours, theirs, "AV1 key frames");
+        assert_eq!(ours.iter().filter(|&&k| k).count(), 8, "a key frame every 60 frames");
+        assert!(vinfo.is_sorted_by_key(|&(pts, _)| pts), "AV1 packets are in presentation order");
+    }
+
+    let mut video: Vec<Packet> = aus
+        .into_iter()
+        .zip(vinfo)
+        .map(|(au, (pts, key))| Packet {
+            stream: StreamId::Video,
+            pts: pts + CLOCK_OFFSET,
+            duration: HNS_PER_SECOND / 120,
+            keyframe: key,
+            data: Arc::from(au),
+        })
+        .collect();
+
+    let mut audio: Vec<Packet> = Vec::new();
+    for (track, sel) in [(0u8, "a:0"), (2u8, "a:1")] {
+        let raw = dir.join(format!("a{track}.aac"));
+        run(ffmpeg().arg("-i").arg(&src).args(["-map", &format!("0:{sel}"), "-c", "copy", "-f", "adts"]).arg(&raw));
+        let bytes = std::fs::read(&raw).unwrap();
+        let frames = split_adts(&bytes).unwrap();
+        let info = probe_packets(&src, sel);
+        assert_eq!(frames.len(), info.len());
+        for (frame, (pts, _)) in frames.into_iter().zip(info) {
+            audio.push(Packet {
+                stream: StreamId::Audio(track),
+                pts: pts + CLOCK_OFFSET,
+                duration: 1024 * HNS_PER_SECOND / 48_000,
+                keyframe: true,
+                data: Arc::from(frame),
+            });
+        }
+    }
+
+    // Interleave the way live capture would deliver them: by timestamp.
+    // Video stays in decode order relative to itself.
+    let mut packets = Vec::new();
+    let mut a = 0;
+    audio.sort_by_key(|p| p.pts);
+    for v in video.drain(..) {
+        while a < audio.len() && audio[a].pts <= v.pts {
+            packets.push(audio[a].clone());
+            a += 1;
+        }
+        packets.push(v);
+    }
+    packets.extend(audio.drain(a..));
+    Fixture { dir, src, packets }
+}
+
+/// Reorder fixture packets the way the live app delivers them to the
+/// recorder: video in decode order, audio arriving `AUDIO_LAG` behind it,
+/// and every seventh pair of a track's audio packets swapped, so audio is
+/// slightly out of pts order.
+fn live_order(packets: &[Packet]) -> Vec<Packet> {
+    let video: Vec<&Packet> = packets.iter().filter(|p| p.stream == StreamId::Video).collect();
+    let mut audio: Vec<Packet> = packets.iter().filter(|p| p.stream != StreamId::Video).cloned().collect();
+    audio.sort_by_key(|p| p.pts);
+    for track in [StreamId::Audio(0), StreamId::Audio(2)] {
+        let idx: Vec<usize> = (0..audio.len()).filter(|&i| audio[i].stream == track).collect();
+        for pair in idx.as_chunks::<2>().0.iter().skip(3).step_by(7) {
+            audio.swap(pair[0], pair[1]);
+        }
+    }
+    let mut out = Vec::with_capacity(packets.len());
+    let mut a = 0;
+    for v in video {
+        while a < audio.len() && audio[a].pts + AUDIO_LAG <= v.pts {
+            out.push(audio[a].clone());
+            a += 1;
+        }
+        out.push(v.clone());
+    }
+    out.extend(audio.drain(a..));
+    out
+}
+
+fn record(packets: &[Packet], out: &Path, codec: VideoCodec) -> std::time::Duration {
+    let mut rec = Mp4Recorder::new(std::fs::File::create(out).unwrap(), params(codec), tracks()).unwrap();
+    for p in packets {
+        rec.push(p).unwrap();
+    }
+    let duration = rec.duration();
+    rec.finish().unwrap();
+    duration
+}
+
+/// ffmpeg's error output from decoding every stream; empty when clean.
+fn decode_errors(file: &Path) -> String {
+    let out = ffmpeg().args(["-v", "error", "-i"]).arg(file).args(["-map", "0", "-f", "null", "-"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// (start_time, duration) in seconds for each stream.
+fn stream_times(file: &Path) -> Vec<(f64, f64)> {
+    run(Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=start_time,duration", "-of", "csv=p=0"])
+        .arg(file))
+    .lines()
+    .map(|l| {
+        let mut it = l.split(',').map(|v| v.parse::<f64>().unwrap());
+        (it.next().unwrap(), it.next().unwrap())
+    })
+    .collect()
+}
+
+/// Every packet's timing as ffprobe reports it, per stream and in pts order,
+/// so files with different mdat layouts compare equal when timing matches.
+fn packet_timing(file: &Path) -> Vec<String> {
+    let out = run(Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "packet=stream_index,pts,dts,duration,flags", "-of", "csv=p=0"])
+        .arg(file));
+    let mut rows: Vec<String> = out.lines().map(str::to_string).collect();
+    rows.sort_by_key(|r| {
+        let mut it = r.split(',');
+        let stream: i64 = it.next().unwrap().parse().unwrap();
+        (stream, it.next().unwrap().parse::<i64>().unwrap())
+    });
+    rows
+}
+
+/// (type, size) of each top-level box, checking the sizes cover the file.
+fn top_level_boxes(file: &Path) -> Vec<(String, u64)> {
+    let bytes = std::fs::read(file).unwrap();
+    let mut boxes = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let size32 = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let kind = String::from_utf8_lossy(&bytes[pos + 4..pos + 8]).into_owned();
+        let size = match size32 {
+            1 => u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap()),
+            0 => (bytes.len() - pos) as u64,
+            n => n as u64,
+        };
+        assert!(size >= 8, "bad size {size} for {kind} at {pos}");
+        boxes.push((kind, size));
+        pos += size as usize;
+    }
+    assert_eq!(pos, bytes.len(), "boxes must end exactly at the end of the file: {boxes:?}");
+    boxes
+}
+
+/// (pts in HNS, keyframe) for each packet of a stream, in file (decode) order.
+fn probe_packets(file: &Path, sel: &str) -> Vec<(i64, bool)> {
+    let out = run(Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", sel, "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"])
+        .arg(file));
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let mut parts = l.split(',');
+            let pts: f64 = parts.next().unwrap().parse().unwrap();
+            let flags = parts.next().unwrap_or("");
+            ((pts * HNS_PER_SECOND as f64).round() as i64, flags.contains('K'))
+        })
+        .collect()
+}
+
+fn video_frame_hashes(file: &Path) -> Vec<String> {
+    let out = run(ffmpeg().arg("-i").arg(file).args(["-map", "0:v", "-f", "framemd5", "-"]));
+    out.lines().filter(|l| !l.starts_with('#')).map(|l| l.rsplit(',').next().unwrap().trim().to_string()).collect()
+}
+
+fn audio_md5(file: &Path, sel: &str) -> String {
+    run(ffmpeg().arg("-i").arg(file).args(["-map", &format!("0:{sel}"), "-f", "md5", "-"]))
+}
+
+fn tracks() -> Vec<(u8, AudioParams)> {
+    vec![
+        (0, AudioParams { sample_rate: 48_000, channels: 2, name: "Mix".into() }),
+        (1, AudioParams { sample_rate: 48_000, channels: 2, name: "Game".into() }), // no packets: skipped
+        (2, AudioParams { sample_rate: 48_000, channels: 2, name: "Mic".into() }),
+    ]
+}
+
+fn params(codec: VideoCodec) -> VideoParams {
+    VideoParams { codec, width: 320, height: 180, fps: 120 }
+}
+
+/// One `#[test]` per codec for each check.
+macro_rules! both_codecs {
+    ($check:ident: $hevc:ident, $av1:ident) => {
+        #[test]
+        fn $hevc() {
+            $check(VideoCodec::Hevc);
+        }
+        #[test]
+        fn $av1() {
+            $check(VideoCodec::Av1);
+        }
+    };
+}
+
+both_codecs!(full_clip_decodes_identically: full_clip_decodes_identically_hevc, full_clip_decodes_identically_av1);
+both_codecs!(ring_snapshot_clip_is_clean: ring_snapshot_clip_is_clean_hevc, ring_snapshot_clip_is_clean_av1);
+both_codecs!(recorder_full_source_decodes_identically: recorder_full_source_decodes_identically_hevc, recorder_full_source_decodes_identically_av1);
+both_codecs!(recorder_started_mid_stream_is_clean: recorder_started_mid_stream_is_clean_hevc, recorder_started_mid_stream_is_clean_av1);
+both_codecs!(recorder_writes_moov_after_mdat: recorder_writes_moov_after_mdat_hevc, recorder_writes_moov_after_mdat_av1);
+both_codecs!(clip_ends_with_its_audio: clip_ends_with_its_audio_hevc, clip_ends_with_its_audio_av1);
+
+fn full_clip_decodes_identically(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("full", codec);
+    let out = fx.dir.join("out.mp4");
+    let audio = tracks();
+    let video = params(codec);
+    write_mp4(
+        std::io::BufWriter::new(std::fs::File::create(&out).unwrap()),
+        &Clip { video: &video, audio: &audio, packets: &fx.packets },
+    )
+    .unwrap();
+
+    let bytes = std::fs::read(&out).unwrap();
+    let has = |fourcc: &[u8]| bytes.windows(4).any(|w| w == fourcc);
+    assert!(has(b"colr"));
+    if codec == VideoCodec::Av1 {
+        assert!(has(b"av1C") && has(b"av01"));
+        // Temporal units are in presentation order: no composition offsets.
+        assert!(!has(b"ctts"));
+        // The source really has hidden frames shown later, like NVENC's
+        // AV1 B-frames: some temporal units hold two frames (a hidden one
+        // and a shown one), others only a show_existing_frame header.
+        let units: Vec<&Packet> = fx.packets.iter().filter(|p| p.stream == StreamId::Video).collect();
+        let frames = |p: &Packet| {
+            rewind::mux::av1::parse_obus(&p.data)
+                .unwrap()
+                .iter()
+                .filter(|o| matches!(o.obu_type, rewind::mux::av1::OBU_FRAME | rewind::mux::av1::OBU_FRAME_HEADER))
+                .count()
+        };
+        assert!(units.iter().any(|p| frames(p) >= 2), "no hidden frames in the fixture");
+        assert!(units.iter().any(|p| p.data.len() < 16 && frames(p) == 1), "no show_existing_frame units");
+    }
+
+    let src_frames = video_frame_hashes(&fx.src);
+    let out_frames = video_frame_hashes(&out);
+    assert_eq!(src_frames.len(), 480);
+    assert_eq!(out_frames, src_frames, "every decoded video frame must match");
+    assert_eq!(audio_md5(&out, "a:0"), audio_md5(&fx.src, "a:0"), "mix track samples");
+    assert_eq!(audio_md5(&out, "a:1"), audio_md5(&fx.src, "a:1"), "mic track samples");
+
+    let streams = run(Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_name,codec_tag_string,width,height,avg_frame_rate,color_range,color_space,color_transfer,color_primaries:stream_tags=handler_name:stream_disposition=default", "-of", "compact"])
+        .arg(&out));
+    match codec {
+        VideoCodec::Av1 => {
+            assert!(streams.contains("codec_name=av1") && streams.contains("codec_tag_string=av01"), "{streams}")
+        }
+        _ => assert!(streams.contains("codec_name=hevc") && streams.contains("codec_tag_string=hvc1"), "{streams}"),
+    }
+    // The colr box: BT.709, limited range.
+    for want in ["color_range=tv", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"] {
+        assert!(streams.contains(want), "{want} in {streams}");
+    }
+    assert!(streams.contains("width=320") && streams.contains("height=180"), "{streams}");
+    assert!(streams.contains("avg_frame_rate=120/1"), "{streams}");
+    assert!(streams.contains("handler_name=Mix") && streams.contains("handler_name=Mic"), "{streams}");
+    assert_eq!(streams.matches("codec_name=aac").count(), 2, "{streams}");
+
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn ring_snapshot_clip_is_clean(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("ring", codec);
+    // A 3 s ring over a 4 s stream, then ask for the last 1.5 s.
+    let mut ring = ReplayRing::new(3 * HNS_PER_SECOND, usize::MAX);
+    for p in &fx.packets {
+        ring.push(p.clone());
+    }
+    let clip_packets = ring.snapshot(HNS_PER_SECOND * 3 / 2);
+    let n_video = clip_packets.iter().filter(|p| p.stream == StreamId::Video).count();
+    let out = fx.dir.join("clip.mp4");
+    let audio = tracks();
+    let video = params(codec);
+    write_mp4(
+        std::fs::File::create(&out).unwrap(),
+        &Clip { video: &video, audio: &audio, packets: &clip_packets },
+    )
+    .unwrap();
+
+    // Decodes with no errors at all.
+    let errs = ffmpeg().args(["-v", "error", "-i"]).arg(&out).args(["-map", "0", "-f", "null", "-"]).output().unwrap();
+    assert!(errs.status.success() && errs.stderr.is_empty(), "{}", String::from_utf8_lossy(&errs.stderr));
+
+    // Every buffered frame is presented, and the clip's video frames are
+    // exactly the source's frames from the keyframe onward.
+    let src_frames = video_frame_hashes(&fx.src);
+    let out_frames = video_frame_hashes(&out);
+    assert_eq!(out_frames.len(), n_video);
+    assert_eq!(out_frames[..], src_frames[src_frames.len() - n_video..]);
+
+    // Audio and video line up: both start at 0 and durations agree.
+    let durs = run(Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=start_time,duration", "-of", "csv=p=0"])
+        .arg(&out));
+    let rows: Vec<(f64, f64)> = durs
+        .lines()
+        .map(|l| {
+            let mut it = l.split(',').map(|v| v.parse::<f64>().unwrap());
+            (it.next().unwrap(), it.next().unwrap())
+        })
+        .collect();
+    assert_eq!(rows.len(), 3, "{durs}");
+    for (start, dur) in &rows {
+        assert!(start.abs() < 0.001, "stream start {start} in {durs}");
+        assert!((dur - rows[0].1).abs() < 0.03, "durations differ: {durs}");
+    }
+    assert!(rows[0].1 >= 1.5 && rows[0].1 < 1.5 + 0.5 + 0.01, "{durs}");
+
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn recorder_full_source_decodes_identically(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("recorder", codec);
+    let out = fx.dir.join("recording.mp4");
+    let duration = record(&live_order(&fx.packets), &out, codec);
+    // 480 frames at 120 fps; the fixture's pts are rounded to microseconds.
+    assert!((duration.as_secs_f64() - 4.0).abs() < 0.001, "{duration:?}");
+
+    let src_frames = video_frame_hashes(&fx.src);
+    assert_eq!(src_frames.len(), 480);
+    assert_eq!(video_frame_hashes(&out), src_frames, "every decoded video frame must match");
+    assert_eq!(audio_md5(&out, "a:0"), audio_md5(&fx.src, "a:0"), "mix track samples");
+    assert_eq!(audio_md5(&out, "a:1"), audio_md5(&fx.src, "a:1"), "mic track samples");
+
+    // Same timing, track ids and dispositions as `write_mp4` gives the same
+    // packets; only the byte layout differs.
+    let clip = fx.dir.join("clip.mp4");
+    let audio = tracks();
+    let video = params(codec);
+    write_mp4(
+        std::fs::File::create(&clip).unwrap(),
+        &Clip { video: &video, audio: &audio, packets: &fx.packets },
+    )
+    .unwrap();
+    assert_eq!(packet_timing(&out), packet_timing(&clip));
+    let streams = |f: &Path| {
+        run(Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=index,id,start_time,duration,nb_frames:stream_tags=handler_name:stream_disposition=default", "-of", "compact"])
+            .arg(f))
+    };
+    assert_eq!(streams(&out), streams(&clip));
+
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn recorder_started_mid_stream_is_clean(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("recorder-mid", codec);
+    let packets = live_order(&fx.packets);
+    // Start at the 100th video packet, which is mid-GOP (keyint is 60).
+    let video_pos: Vec<usize> = (0..packets.len()).filter(|&i| packets[i].stream == StreamId::Video).collect();
+    let start = video_pos[100];
+    assert!(!packets[start].keyframe);
+    let first_key = video_pos[100..].iter().map(|&i| &packets[i]).find(|p| p.keyframe).unwrap();
+    let n_video = packets[start..].iter().filter(|p| p.stream == StreamId::Video).skip_while(|p| !p.keyframe).count();
+
+    let out = fx.dir.join("recording.mp4");
+    record(&packets[start..], &out, codec);
+
+    let errs = decode_errors(&out);
+    assert!(errs.is_empty(), "{errs}");
+
+    // Frames before the first keyframe are dropped; the rest are exactly the
+    // source's frames from that keyframe on.
+    let src_frames = video_frame_hashes(&fx.src);
+    let skipped = fx.packets.iter().filter(|p| p.stream == StreamId::Video && p.pts < first_key.pts).count();
+    let out_frames = video_frame_hashes(&out);
+    assert_eq!(out_frames.len(), n_video);
+    assert_eq!(out_frames[..], src_frames[skipped..]);
+
+    let rows = stream_times(&out);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (start, dur) in &rows {
+        assert!(start.abs() < 0.001, "stream start {start} in {rows:?}");
+        assert!((dur - rows[0].1).abs() < 0.03, "durations differ: {rows:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn recorder_writes_moov_after_mdat(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("recorder-layout", codec);
+    let out = fx.dir.join("recording.mp4");
+    record(&live_order(&fx.packets), &out, codec);
+
+    // The overlay's duration reader finds moov after mdat and agrees with
+    // ffprobe (which reports the same mvhd value, rounded to microseconds).
+    let read = rewind::mux::mp4_duration(&out).expect("duration").as_secs_f64();
+    let probed: f64 = run(Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(&out))
+    .trim()
+    .parse()
+    .unwrap();
+    assert!((read - probed).abs() < 0.001, "{read} vs ffprobe {probed}");
+
+    let boxes = top_level_boxes(&out);
+    let kinds: Vec<&str> = boxes.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["ftyp", "mdat", "moov"], "{boxes:?}");
+    // The mdat size was patched: it holds every sample byte and nothing else.
+    let payload: u64 = fx
+        .packets
+        .iter()
+        .filter(|p| p.stream != StreamId::Audio(1))
+        .map(|p| match p.stream {
+            StreamId::Video => match codec {
+                VideoCodec::Av1 => tu_to_sample(&p.data, &mut None).unwrap().len() as u64,
+                _ => annexb_to_sample(&p.data, &mut Default::default()).len() as u64,
+            },
+            StreamId::Audio(_) => p.size() as u64,
+        })
+        .sum();
+    assert_eq!(boxes[1].1, 16 + payload, "{boxes:?}");
+
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// Live audio runs ~150 ms behind the video, so a clip's newest audio ends
+/// before its newest video. The video's edit list then ends with the audio:
+/// every sample stays in the file (B-frames past the cut still decode as
+/// references), and only the frames presented before the last audio sample
+/// are shown. A gap too big to be lag (the audio stalled) is left alone.
+fn clip_ends_with_its_audio(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("audio-end", codec);
+    let video_end = fx.packets.iter().filter(|p| p.stream == StreamId::Video).map(|p| p.pts + p.duration).max().unwrap();
+    let clip_start = fx.packets.iter().filter(|p| p.stream == StreamId::Video).map(|p| p.pts).min().unwrap();
+    let src_frames = video_frame_hashes(&fx.src);
+    let audio = tracks();
+    let video = params(codec);
+
+    for (lag, trimmed) in [(AUDIO_LAG, true), (HNS_PER_SECOND * 3 / 2, false)] {
+        // The audio a live capture wouldn't have delivered yet.
+        let packets: Vec<Packet> = fx
+            .packets
+            .iter()
+            .filter(|p| p.stream == StreamId::Video || p.pts + p.duration <= video_end - lag)
+            .cloned()
+            .collect();
+        let audio_end = packets.iter().filter(|p| p.stream != StreamId::Video).map(|p| p.pts + p.duration).max().unwrap();
+        let out = fx.dir.join(format!("lag-{lag}.mp4"));
+        write_mp4(std::fs::File::create(&out).unwrap(), &Clip { video: &video, audio: &audio, packets: &packets })
+            .unwrap();
+
+        let errs = decode_errors(&out);
+        assert!(errs.is_empty(), "{errs}");
+        // Every sample is still in the file.
+        let n_video = packets.iter().filter(|p| p.stream == StreamId::Video).count();
+        assert_eq!(probe_packets(&out, "v:0").len(), n_video);
+
+        let out_frames = video_frame_hashes(&out);
+        assert_eq!(out_frames[..], src_frames[..out_frames.len()], "presented frames are the source's, in order");
+        let rows = stream_times(&out);
+        if trimmed {
+            // The frames that start before the audio ends (to the movie's
+            // 1 ms precision).
+            let end_ms = ((audio_end - clip_start) as f64 / 10_000.0).round();
+            let expected = packets
+                .iter()
+                .filter(|p| p.stream == StreamId::Video && (((p.pts - clip_start) as f64) / 10_000.0) < end_ms)
+                .count();
+            assert_eq!(out_frames.len(), expected);
+            assert!(out_frames.len() < n_video, "nothing was cut");
+            for (_, dur) in &rows {
+                assert!((dur - rows[0].1).abs() < 0.01, "video and audio must end together: {rows:?}");
+            }
+        } else {
+            assert_eq!(out_frames.len(), n_video, "a stalled audio track must not cut the video");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// The regrouping the NVENC wrapper applies to AV1 output, on a real
+/// stream with hidden frames: however the encoder splits or batches its
+/// buffers (one coded frame per buffer, or several units per buffer), the
+/// same temporal units come back, in order.
+#[test]
+fn av1_regrouping_restores_temporal_units() {
+    if !can_test(VideoCodec::Av1) {
+        return;
+    }
+    use rewind::mux::av1::{OBU_FRAME, OBU_FRAME_HEADER, TemporalUnits, parse_obus};
+    let fx = fixture("regroup", VideoCodec::Av1);
+    let units: Vec<Vec<u8>> =
+        fx.packets.iter().filter(|p| p.stream == StreamId::Video).map(|p| p.data.to_vec()).collect();
+
+    // One buffer per coded frame: split each unit before every frame after
+    // its first, so a hidden ALTREF arrives alone.
+    let mut per_frame: Vec<Vec<u8>> = Vec::new();
+    for unit in &units {
+        let mut cut = 0;
+        let mut seen_frame = false;
+        for obu in parse_obus(unit).unwrap() {
+            if matches!(obu.obu_type, OBU_FRAME | OBU_FRAME_HEADER) {
+                if seen_frame {
+                    per_frame.push(unit[cut..obu.offset].to_vec());
+                    cut = obu.offset;
+                }
+                seen_frame = true;
+            }
+        }
+        per_frame.push(unit[cut..].to_vec());
+    }
+    assert!(per_frame.len() > units.len());
+    // Three units per buffer.
+    let batched: Vec<Vec<u8>> = units.chunks(3).map(|c| c.concat()).collect();
+
+    for buffers in [per_frame, batched] {
+        let mut tus = TemporalUnits::default();
+        let mut out = Vec::new();
+        for b in &buffers {
+            out.extend(tus.push(b).unwrap());
+        }
+        assert_eq!(tus.pending(), 0);
+        assert_eq!(out.len(), units.len());
+        assert!(out == units, "regrouped units differ");
+        let keys = out.iter().filter(|u| is_sync_sample(u)).count();
+        assert_eq!(keys, 8);
+    }
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}

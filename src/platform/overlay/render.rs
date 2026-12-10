@@ -1,0 +1,573 @@
+//! Direct2D drawing and DirectWrite text for the panel.
+//!
+//! The factories and text formats live as long as the overlay. The HWND
+//! render target is device-dependent: it is created lazily on the first
+//! paint and dropped (with every bitmap made from it) when `EndDraw`
+//! reports `D2DERR_RECREATE_TARGET`, which happens after a driver update,
+//! a GPU reset or a remote-desktop switch.
+
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteFontCollection1, IDWriteTextFormat,
+    IDWriteTextLayout, IDWriteTypography,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::core::{BOOL, HSTRING, IUnknown, Interface, w};
+
+use super::theme::{Align, Color, Font, HALO, PANEL, Rect, Weight};
+
+/// A point, typed as Direct2D wants it (see `ellipse`).
+macro_rules! pt {
+    ($x:expr, $y:expr) => {
+        ellipse($x, $y, 0.0).point
+    };
+}
+
+/// The panel's typeface, Cinnabar Interface (a modified Geist, OFL; see
+/// `third_party/fonts/OFL.txt`), embedded in the binary. Only the weights
+/// the panel uses are included.
+const EMBEDDED_FAMILY: &str = "Cinnabar Interface";
+const EMBEDDED_FONTS: [&[u8]; 3] = [
+    include_bytes!("../../../third_party/fonts/CinnabarInterface-Regular.ttf"),
+    include_bytes!("../../../third_party/fonts/CinnabarInterface-Medium.ttf"),
+    include_bytes!("../../../third_party/fonts/CinnabarInterface-SemiBold.ttf"),
+];
+/// Used if the embedded font can't be loaded (before Windows 10 1703, or
+/// on any failure).
+const SYSTEM_FAMILY: &str = "Segoe UI Variable Text";
+const SYSTEM_FALLBACK_FAMILY: &str = "Segoe UI";
+
+thread_local! {
+    /// The embedded font collection, loaded once per UI thread and kept for
+    /// the life of the app: its in-memory loader stays registered with the
+    /// shared DirectWrite factory, so reopening the panel costs nothing.
+    static EMBEDDED: OnceCell<Option<IDWriteFontCollection>> = const { OnceCell::new() };
+}
+
+/// Text formats and measurement. Device-independent, so layout can measure
+/// text without a render target.
+pub struct Text {
+    factory: IDWriteFactory,
+    formats: HashMap<(Font, Align), IDWriteTextFormat>,
+    /// Tabular figures, applied to every layout so clocks, sizes and
+    /// counts keep their width as they change.
+    typography: Option<IDWriteTypography>,
+}
+
+impl Text {
+    pub fn new() -> Result<Self> {
+        let factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.context("creating the DirectWrite factory")?;
+        let embedded = EMBEDDED.with(|cell| {
+            cell.get_or_init(|| match load_embedded(&factory) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::warn!("overlay: embedded font unavailable, using Segoe UI: {e:#}");
+                    None
+                }
+            })
+            .clone()
+        });
+        let (family, collection) = match embedded {
+            Some(c) => (EMBEDDED_FAMILY, Some(c)),
+            // DirectWrite silently substitutes a default face for a missing
+            // family, so check explicitly: Segoe UI Variable ships with
+            // Windows 11 only.
+            None if has_family(&factory, SYSTEM_FAMILY) => (SYSTEM_FAMILY, None),
+            None => (SYSTEM_FALLBACK_FAMILY, None),
+        };
+        let family = HSTRING::from(family);
+        let mut formats = HashMap::new();
+        for font in Font::ALL {
+            for align in Align::ALL {
+                let format = unsafe {
+                    factory.CreateTextFormat(
+                        &family,
+                        collection.as_ref(),
+                        dwrite_weight(font.weight()),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        font.size(),
+                        w!("en-us"),
+                    )
+                }
+                .context("creating a text format")?;
+                configure_format(&factory, &format, align);
+                formats.insert((font, align), format);
+            }
+        }
+        let typography = unsafe { factory.CreateTypography() }.ok().filter(|t| {
+            let feature = DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 };
+            unsafe { t.AddFontFeature(feature) }.is_ok()
+        });
+        Ok(Self { factory, formats, typography })
+    }
+
+    /// A one-line layout of `s` in a `w` x `h` box.
+    fn layout(&self, s: &str, font: Font, align: Align, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        let format = self.formats.get(&(font, align))?;
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let layout = unsafe { self.factory.CreateTextLayout(&wide, format, w.max(0.0), h.max(0.0)) }.ok()?;
+        if let Some(t) = &self.typography {
+            let all = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
+            unsafe {
+                let _ = layout.SetTypography(t, all);
+            }
+        }
+        Some(layout)
+    }
+
+    /// Width of a single line of text in DIPs.
+    pub fn measure(&self, s: &str, font: Font) -> f32 {
+        let Some(layout) = self.layout(s, font, Align::Leading, 10_000.0, 100.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut m) }.is_err() {
+            return 0.0;
+        }
+        m.widthIncludingTrailingWhitespace.ceil()
+    }
+}
+
+fn dwrite_weight(w: Weight) -> DWRITE_FONT_WEIGHT {
+    match w {
+        Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+        Weight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+        Weight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    }
+}
+
+/// Builds a font collection from the TTFs embedded in the binary, through
+/// an in-memory font file loader (`IDWriteFactory5`, Windows 10 1703+).
+/// Nothing is written to disk or installed.
+fn load_embedded(factory: &IDWriteFactory) -> Result<IDWriteFontCollection> {
+    unsafe {
+        let factory5: IDWriteFactory5 = factory.cast().context("IDWriteFactory5 (needs Windows 10 1703)")?;
+        let loader = factory5.CreateInMemoryFontFileLoader().context("CreateInMemoryFontFileLoader")?;
+        factory5.RegisterFontFileLoader(&loader).context("RegisterFontFileLoader")?;
+        let builder = factory5.CreateFontSetBuilder().context("CreateFontSetBuilder")?;
+        for data in EMBEDDED_FONTS {
+            // No owner object: the loader keeps its own copy of the bytes.
+            let file = loader
+                .CreateInMemoryFontFileReference(factory, data.as_ptr().cast(), data.len() as u32, None::<&IUnknown>)
+                .context("CreateInMemoryFontFileReference")?;
+            builder.AddFontFile(&file).context("AddFontFile")?;
+        }
+        let set = builder.CreateFontSet().context("CreateFontSet")?;
+        let collection: IDWriteFontCollection1 =
+            factory5.CreateFontCollectionFromFontSet(&set).context("CreateFontCollectionFromFontSet")?;
+        let collection: IDWriteFontCollection = collection.cast()?;
+        if !collection_has(&collection, EMBEDDED_FAMILY) {
+            bail!("the embedded font has no family named {EMBEDDED_FAMILY:?}");
+        }
+        Ok(collection)
+    }
+}
+
+fn collection_has(collection: &IDWriteFontCollection, name: &str) -> bool {
+    let (mut index, mut exists) = (0u32, BOOL(0));
+    let name = HSTRING::from(name);
+    unsafe { collection.FindFamilyName(&name, &mut index, &mut exists) }.is_ok() && exists.as_bool()
+}
+
+fn has_family(factory: &IDWriteFactory, name: &str) -> bool {
+    let mut collection: Option<IDWriteFontCollection> = None;
+    if unsafe { factory.GetSystemFontCollection(&mut collection, false) }.is_err() {
+        return false;
+    }
+    collection.is_some_and(|c| collection_has(&c, name))
+}
+
+/// Every format draws one line, vertically centred in its rectangle, and
+/// ends in an ellipsis when it doesn't fit. Failures here only cost
+/// cosmetics, so they are ignored.
+fn configure_format(factory: &IDWriteFactory, format: &IDWriteTextFormat, align: Align) {
+    unsafe {
+        let _ = format.SetTextAlignment(match align {
+            Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+            Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        });
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if let Ok(sign) = factory.CreateEllipsisTrimmingSign(format) {
+            let trimming =
+                DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let _ = format.SetTrimming(&trimming, &sign);
+        }
+    }
+}
+
+/// What `Renderer::end` asks the caller to do.
+pub enum EndResult {
+    Ok,
+    /// The device was lost; the target and its bitmaps were dropped and the
+    /// window should be repainted, which recreates them.
+    Recreated,
+}
+
+/// The render target and the brushes and shapes everything is drawn with.
+pub struct Target {
+    pub rt: ID2D1HwndRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    /// The dark fade at the bottom of a clip thumbnail, positioned per use.
+    fade: Option<ID2D1LinearGradientBrush>,
+    /// Round caps and joins, for icons.
+    round: Option<ID2D1StrokeStyle>,
+    /// The folder icon, in a 24 x 24 box.
+    folder: Option<ID2D1PathGeometry>,
+}
+
+pub struct Renderer {
+    factory: ID2D1Factory,
+    pub text: Text,
+    target: Option<Target>,
+    dpi: f32,
+}
+
+impl Renderer {
+    pub fn new(dpi: u32) -> Result<Self> {
+        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+            .context("creating the Direct2D factory")?;
+        Ok(Self { factory, text: Text::new()?, target: None, dpi: dpi as f32 })
+    }
+
+    /// The window moved to a monitor with a different scale.
+    pub fn set_dpi(&mut self, dpi: u32) {
+        self.dpi = dpi as f32;
+        if let Some(t) = &self.target {
+            unsafe { t.rt.SetDpi(self.dpi, self.dpi) };
+        }
+    }
+
+    /// The client area changed size (in pixels).
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if let Some(t) = &self.target {
+            let size = D2D_SIZE_U { width, height };
+            if unsafe { t.rt.Resize(&size) }.is_err() {
+                // Resize failures are rare; recreating at the new size is
+                // always valid.
+                self.target = None;
+            }
+        }
+    }
+
+    /// Starts a frame, creating the target if needed. Returns None if
+    /// there is no target (creation failed; logged), otherwise whether the
+    /// target is new, in which case cached device bitmaps (thumbnails) must
+    /// be remade.
+    pub fn begin(&mut self, hwnd: HWND) -> Option<bool> {
+        let mut fresh = false;
+        if self.target.is_none() {
+            match self.create_target(hwnd) {
+                Ok(t) => {
+                    self.target = Some(t);
+                    fresh = true;
+                }
+                Err(e) => {
+                    log::warn!("overlay: render target: {e:#}");
+                    return None;
+                }
+            }
+        }
+        let t = self.target.as_ref()?;
+        unsafe {
+            t.rt.BeginDraw();
+            // Grayscale rather than ClearType: no colour fringes on the
+            // dark panel, and text over thumbnails and fills looks the same.
+            t.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            t.rt.Clear(Some(&color(PANEL)));
+        }
+        Some(fresh)
+    }
+
+    /// The target, between `begin` and `end`.
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
+    }
+
+    pub fn end(&mut self) -> EndResult {
+        let Some(t) = &self.target else { return EndResult::Ok };
+        match unsafe { t.rt.EndDraw(None, None) } {
+            Ok(()) => EndResult::Ok,
+            Err(e) if e.code() == D2DERR_RECREATE_TARGET => {
+                self.target = None;
+                EndResult::Recreated
+            }
+            Err(e) => {
+                log::warn!("overlay: EndDraw: {e}");
+                EndResult::Ok
+            }
+        }
+    }
+
+    fn create_target(&self, hwnd: HWND) -> Result<Target> {
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rc) }?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            // The panel is opaque: alpha is ignored.
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: (rc.right - rc.left).max(1) as u32,
+                height: (rc.bottom - rc.top).max(1) as u32,
+            },
+            // Never wait for vblank: this runs on the tray's UI thread.
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+        };
+        let rt = unsafe { self.factory.CreateHwndRenderTarget(&props, &hwnd_props) }
+            .context("CreateHwndRenderTarget")?;
+        let brush = unsafe { rt.CreateSolidColorBrush(&color(Color::white(1.0)), None) }
+            .context("CreateSolidColorBrush")?;
+        // The rest is decoration: the panel still works without it.
+        let fade = fade_brush(&rt).map_err(|e| log::debug!("overlay: fade brush: {e}")).ok();
+        let round = round_stroke(&self.factory).map_err(|e| log::debug!("overlay: stroke style: {e}")).ok();
+        let folder = folder_geometry(&self.factory).map_err(|e| log::debug!("overlay: folder icon: {e}")).ok();
+        Ok(Target { rt, brush, fade, round, folder })
+    }
+}
+
+/// Black at 88% at the start point, 60% at 55%, clear at the end point
+/// (Clipster's `.vinfo` gradient). Interpolated in sRGB, like CSS.
+fn fade_brush(rt: &ID2D1HwndRenderTarget) -> windows::core::Result<ID2D1LinearGradientBrush> {
+    let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP { position, color: color(Color::black(a)) };
+    let stops = [stop(0.0, 0.88), stop(0.55, 0.6), stop(1.0, 0.0)];
+    unsafe {
+        let collection = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt!(0.0, 1.0), endPoint: pt!(0.0, 0.0) };
+        rt.CreateLinearGradientBrush(&props, None, &collection)
+    }
+}
+
+fn round_stroke(factory: &ID2D1Factory) -> windows::core::Result<ID2D1StrokeStyle> {
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        dashCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        miterLimit: 10.0,
+        dashStyle: D2D1_DASH_STYLE_SOLID,
+        dashOffset: 0.0,
+    };
+    unsafe { factory.CreateStrokeStyle(&props, None) }
+}
+
+/// The folder outline from the mockups' SVG (`M3 6.5A1.5 1.5 0 0 1 4.5 5H9
+/// l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1
+/// 3 17.5z`), in its 24 x 24 box.
+fn folder_geometry(factory: &ID2D1Factory) -> windows::core::Result<ID2D1PathGeometry> {
+    let arc = |x: f32, y: f32| D2D1_ARC_SEGMENT {
+        point: pt!(x, y),
+        size: D2D_SIZE_F { width: 1.5, height: 1.5 },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+    unsafe {
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        sink.BeginFigure(pt!(3.0, 6.5), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&arc(4.5, 5.0));
+        sink.AddLine(pt!(9.0, 5.0));
+        sink.AddLine(pt!(11.0, 7.0));
+        sink.AddLine(pt!(19.5, 7.0));
+        sink.AddArc(&arc(21.0, 8.5));
+        sink.AddLine(pt!(21.0, 17.5));
+        sink.AddArc(&arc(19.5, 19.0));
+        sink.AddLine(pt!(4.5, 19.0));
+        sink.AddArc(&arc(3.0, 17.5));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geometry)
+    }
+}
+
+fn color(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+fn rect_f(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+}
+
+fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    D2D1_ROUNDED_RECT { rect: rect_f(r), radiusX: radius, radiusY: radius }
+}
+
+/// An ellipse centred at (x, y). Also how this module builds points: the
+/// `windows` crate types points as `windows_numerics::Vector2`, which is
+/// only nameable with an extra feature, but it can be reached through this
+/// struct's `point` field.
+fn ellipse(x: f32, y: f32, r: f32) -> D2D1_ELLIPSE {
+    let mut e = D2D1_ELLIPSE { radiusX: r, radiusY: r, ..Default::default() };
+    e.point.x = x;
+    e.point.y = y;
+    e
+}
+
+/// Drawing primitives, valid between `Renderer::begin` and `Renderer::end`.
+impl Target {
+    fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
+        unsafe { self.brush.SetColor(&color(c)) };
+        &self.brush
+    }
+
+    pub fn fill(&self, r: Rect, c: Color) {
+        unsafe { self.rt.FillRectangle(&rect_f(r), self.brush(c)) };
+    }
+
+    pub fn fill_round(&self, r: Rect, radius: f32, c: Color) {
+        unsafe { self.rt.FillRoundedRectangle(&rounded(r, radius), self.brush(c)) };
+    }
+
+    /// A stroke centred on the edge of `r`.
+    pub fn stroke_round(&self, r: Rect, radius: f32, width: f32, c: Color) {
+        unsafe { self.rt.DrawRoundedRectangle(&rounded(r, radius), self.brush(c), width, None) };
+    }
+
+    pub fn circle(&self, x: f32, y: f32, r: f32, c: Color) {
+        unsafe { self.rt.FillEllipse(&ellipse(x, y, r), self.brush(c)) };
+    }
+
+    /// An icon stroke: a line with round ends.
+    pub fn icon_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Color) {
+        unsafe { self.rt.DrawLine(pt!(x0, y0), pt!(x1, y1), self.brush(c), width, self.round.as_ref()) };
+    }
+
+    /// The 1px dark ring just outside a raised shape (Clipster's halo,
+    /// `0 0 1px 1px rgba(0,0,0,.32)`, without the blur).
+    pub fn halo(&self, r: Rect, radius: f32) {
+        self.stroke_round(r.outset(0.5), radius + 0.5, 1.0, HALO);
+    }
+
+    /// A 1px border just inside the edge of `r`.
+    pub fn border(&self, r: Rect, radius: f32, c: Color) {
+        self.stroke_round(r.outset(-0.5), (radius - 0.5).max(0.0), 1.0, c);
+    }
+
+    /// The dark fade over the bottom `height` DIPs of `r`, clipped to its
+    /// rounded corners.
+    pub fn bottom_fade(&self, r: Rect, radius: f32, height: f32) {
+        let Some(brush) = &self.fade else {
+            // Without the gradient, a flat scrim keeps the text readable.
+            let strip = Rect { y: r.bottom() - height, h: height, ..r };
+            self.fill_round(strip, radius, Color::black(0.7));
+            return;
+        };
+        unsafe {
+            brush.SetStartPoint(pt!(r.x, r.bottom()));
+            brush.SetEndPoint(pt!(r.x, r.bottom() - height));
+            self.rt.FillRoundedRectangle(&rounded(r, radius), brush);
+        }
+    }
+
+    /// The folder icon, `size` DIPs square, with its top-left at (x, y).
+    pub fn folder(&self, x: f32, y: f32, size: f32, c: Color) {
+        let Some(geometry) = &self.folder else { return };
+        // Scale the 24 x 24 path; the 2-unit stroke scales with it, as in
+        // the SVG. The matrix is reached through a brush-properties struct
+        // for the same reason `ellipse` builds points.
+        let k = size / 24.0;
+        let mut m = D2D1_BRUSH_PROPERTIES::default();
+        m.transform.m11 = k;
+        m.transform.m22 = k;
+        m.transform.m31 = x;
+        m.transform.m32 = y;
+        let mut identity = m.transform;
+        (identity.m11, identity.m22, identity.m31, identity.m32) = (1.0, 1.0, 0.0, 0.0);
+        unsafe {
+            self.rt.SetTransform(&m.transform);
+            self.rt.DrawGeometry(geometry, self.brush(c), 2.0, self.round.as_ref());
+            self.rt.SetTransform(&identity);
+        }
+    }
+
+    pub fn text(&self, text: &Text, s: &str, r: Rect, font: Font, align: Align, c: Color) {
+        self.draw_text(text, s, r, font, align, c, false);
+    }
+
+    /// Text with an underline, for hovered links.
+    pub fn underlined(&self, text: &Text, s: &str, r: Rect, font: Font, align: Align, c: Color) {
+        self.draw_text(text, s, r, font, align, c, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(&self, text: &Text, s: &str, r: Rect, font: Font, align: Align, c: Color, underline: bool) {
+        if s.is_empty() || r.w <= 0.0 {
+            return;
+        }
+        let Some(layout) = text.layout(s, font, align, r.w, r.h) else { return };
+        if underline {
+            let all = DWRITE_TEXT_RANGE { startPosition: 0, length: s.encode_utf16().count() as u32 };
+            unsafe {
+                let _ = layout.SetUnderline(true, all);
+            }
+        }
+        unsafe { self.rt.DrawTextLayout(pt!(r.x, r.y), &layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+    }
+
+    /// Draws `bitmap` to cover `r` (cropping to keep its aspect ratio),
+    /// with rounded corners. A bitmap brush is used because it clips to the
+    /// rounded shape without needing a layer.
+    pub fn image_round(&self, bitmap: &ID2D1Bitmap, r: Rect, radius: f32) {
+        let size = unsafe { bitmap.GetSize() };
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let scale = (r.w / size.width).max(r.h / size.height);
+        let dx = r.x + (r.w - size.width * scale) / 2.0;
+        let dy = r.y + (r.h - size.height * scale) / 2.0;
+        let bitmap_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        let mut brush_props = D2D1_BRUSH_PROPERTIES { opacity: 1.0, ..Default::default() };
+        brush_props.transform.m11 = scale;
+        brush_props.transform.m22 = scale;
+        brush_props.transform.m31 = dx;
+        brush_props.transform.m32 = dy;
+        if let Ok(brush) = unsafe { self.rt.CreateBitmapBrush(bitmap, Some(&bitmap_props), Some(&brush_props)) } {
+            unsafe { self.rt.FillRoundedRectangle(&rounded(r, radius), &brush) };
+        }
+    }
+
+    pub fn push_clip(&self, r: Rect) {
+        unsafe { self.rt.PushAxisAlignedClip(&rect_f(r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe { self.rt.PopAxisAlignedClip() };
+    }
+}

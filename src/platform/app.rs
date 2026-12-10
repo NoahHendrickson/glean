@@ -1,0 +1,624 @@
+//! The app's state and actions, owned by the UI thread: the running capture
+//! engine, the recording in progress, and everything the tray menu and the
+//! overlay can do.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW,
+    ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{HSTRING, PCWSTR, w};
+
+use super::audio::{AudioDevices, AudioNotices};
+use super::game::Game;
+use super::overlay::{ClipEntry, Model};
+use super::paths::{self, Dirs};
+use super::video::Shared;
+use super::{audio, video};
+use crate::config::Config;
+use crate::media::{AudioParams, HNS_PER_SECOND};
+use crate::mux::{Clip, Mp4Recorder, mp4_duration, write_mp4};
+use crate::ring::ReplayRing;
+
+/// The capture threads for one configuration. Settings changes stop it and
+/// start a new one.
+struct Engine {
+    shared: Arc<Shared>,
+    game: Arc<Mutex<Option<Game>>>,
+    /// A chosen audio device that couldn't be opened.
+    audio_notices: Arc<AudioNotices>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Engine {
+    fn start(cfg: &Config) -> Result<Self> {
+        let ram = system_ram_mb();
+        let limit_mb = cfg.buffer_ram_limit_mb(ram);
+        log::info!("replay buffer: {} s, RAM limit {limit_mb} MB of {ram} MB", cfg.replay.seconds);
+        let shared = Arc::new(Shared::new(ReplayRing::new(
+            // One extra GOP so a full-length clip can still start on a keyframe.
+            (cfg.replay.seconds as i64 + 2) * HNS_PER_SECOND,
+            limit_mb as usize * 1_000_000,
+        )));
+        let game = Arc::new(Mutex::new(None));
+        let audio_notices = Arc::new(AudioNotices::default());
+        let mut threads = Vec::new();
+        {
+            let (cfg, shared) = (cfg.clone(), shared.clone());
+            threads.push(std::thread::Builder::new().name("video".into()).spawn(move || video::run(cfg, shared))?);
+        }
+        {
+            let (cfg, shared, game, notices) = (cfg.clone(), shared.clone(), game.clone(), audio_notices.clone());
+            threads.push(
+                std::thread::Builder::new().name("audio".into()).spawn(move || audio::run(cfg, shared, game, notices))?,
+            );
+        }
+        Ok(Self { shared, game, audio_notices, threads })
+    }
+
+    fn stop(self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.tap.lock().unwrap().take();
+        for t in self.threads {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Recording {
+    started: Instant,
+    /// Ends with the saved path, or why the recording failed.
+    writer: JoinHandle<Result<PathBuf>>,
+}
+
+pub struct App {
+    pub cfg: Config,
+    dirs: Dirs,
+    output: PathBuf,
+    engine: Option<Engine>,
+    recording: Option<Recording>,
+    clip_cache: Option<(Instant, Vec<ClipEntry>)>,
+    /// Audio endpoints for the Settings tab's device pickers, and when they
+    /// were listed. Listed when the overlay opens, then at most every few
+    /// seconds while it stays open.
+    audio_devices: Option<(Instant, AudioDevices)>,
+    /// Clip durations by path, with the modification time they were read
+    /// at, so the clip list refresh doesn't reopen unchanged files.
+    durations: HashMap<PathBuf, (SystemTime, Option<Duration>)>,
+    /// Settings problems: a failed apply, or a replay too long for the RAM.
+    pub notice: Option<String>,
+    /// Hotkeys another app already owns.
+    pub hotkey_notice: Option<String>,
+}
+
+/// Result of a background save, delivered back to the UI thread.
+pub type SaveResult = Result<PathBuf, String>;
+
+impl App {
+    pub fn start(cfg: Config, dirs: Dirs) -> Result<Self> {
+        let output = PathBuf::from(paths::expand(&cfg.output.folder));
+        std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
+        let engine = Engine::start(&cfg)?;
+        let notice = replay_fit_notice(&cfg);
+        Ok(Self {
+            cfg,
+            dirs,
+            output,
+            engine: Some(engine),
+            recording: None,
+            clip_cache: None,
+            audio_devices: None,
+            durations: HashMap::new(),
+            notice,
+            hotkey_notice: None,
+        })
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop_recording();
+        if let Some(e) = self.engine.take() {
+            e.stop();
+        }
+        if let Some(r) = self.recording.take() {
+            let _ = r.writer.join();
+        }
+    }
+
+    fn shared(&self) -> &Arc<Shared> {
+        &self.engine.as_ref().expect("engine running").shared
+    }
+
+    fn game_name(&self) -> String {
+        let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap().clone());
+        game.map(|g| g.name).unwrap_or_else(|| "Desktop".into())
+    }
+
+    fn audio_tracks(&self) -> Vec<(u8, AudioParams)> {
+        let mut audio = Vec::new();
+        let track = |name: &str| AudioParams { sample_rate: 48_000, channels: 2, name: name.into() };
+        if self.cfg.audio.mix_track {
+            audio.push((0u8, track("Mix")));
+        }
+        if self.cfg.audio.game_track {
+            audio.push((1u8, track("Game")));
+        }
+        if self.cfg.audio.mic_track {
+            audio.push((2u8, track("Mic")));
+        }
+        audio
+    }
+
+    fn new_path(&self, suffix: &str) -> PathBuf {
+        let name = sanitize(&self.game_name());
+        self.output.join(format!("{name} {}{suffix}.mp4", paths::timestamp()))
+    }
+
+    pub fn thumbnail_path(&self, clip: &Path) -> PathBuf {
+        let stem = clip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.dirs.thumbs.join(format!("{stem}.jpg"))
+    }
+
+    /// Save the replay buffer. Snapshotting and writing happen on a worker
+    /// thread; `done` runs there when finished.
+    pub fn save_clip(&mut self, done: impl FnOnce(SaveResult) + Send + 'static) {
+        let shared = self.shared().clone();
+        let seconds = self.cfg.replay.seconds as i64;
+        let path = self.new_path("");
+        let audio = self.audio_tracks();
+        *shared.thumbnail.lock().unwrap() = Some(self.thumbnail_path(&path));
+        self.clip_cache = None;
+        std::thread::spawn(move || {
+            // Audio runs ~150 ms behind video (capture margin + encoder), so
+            // wait briefly before snapshotting so the clip's end has sound.
+            std::thread::sleep(Duration::from_millis(500));
+            let packets = shared.ring.lock().unwrap().snapshot(seconds * HNS_PER_SECOND);
+            let video = shared.video.lock().unwrap().clone();
+            let tmp = path.with_extension("mp4.part");
+            let result = (|| -> Result<PathBuf> {
+                let video = video.context("nothing recorded yet")?;
+                let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+                write_mp4(std::io::BufWriter::with_capacity(8 << 20, file), &Clip {
+                    video: &video,
+                    audio: &audio,
+                    packets: &packets,
+                })?;
+                std::fs::rename(&tmp, &path)?;
+                Ok(path)
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            match result {
+                Ok(p) => {
+                    log::info!("saved {}", p.display());
+                    done(Ok(p));
+                }
+                Err(e) => {
+                    log::error!("save failed: {e:#}");
+                    done(Err(format!("{e:#}")));
+                }
+            }
+        });
+    }
+
+    pub fn is_recording(&mut self) -> bool {
+        // The video thread ends a recording itself on a resolution change or
+        // encoder restart, and the writer ends it on a write error.
+        if self.recording.is_some() && !self.shared().recording() {
+            if let Some(Err(e)) = self.stop_recording() {
+                self.notice = Some(format!("Recording stopped: {e:#}"));
+            }
+        }
+        self.recording.is_some()
+    }
+
+    /// A recording is running, or ended on its own and hasn't been reaped.
+    pub fn has_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// Start or stop a full recording. Ok(true) means it started; Ok(false)
+    /// means it stopped and the file was saved.
+    pub fn toggle_recording(&mut self) -> Result<bool> {
+        // `recording`, not `is_recording()`: a recording that already ended on
+        // its own must be reaped here so its error reaches the caller, rather
+        // than starting a new one.
+        if self.has_recording() {
+            return match self.stop_recording() {
+                Some(Err(e)) => Err(e),
+                _ => Ok(false),
+            };
+        }
+        self.start_recording()?;
+        Ok(true)
+    }
+
+    fn start_recording(&mut self) -> Result<()> {
+        let shared = self.shared().clone();
+        let Some(video) = shared.video.lock().unwrap().clone() else {
+            bail!("capture hasn't started yet");
+        };
+        let path = self.new_path(" recording");
+        let thumb = self.thumbnail_path(&path);
+        let tmp = path.with_extension("mp4.part");
+        let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let mut recorder = Mp4Recorder::new(std::io::BufWriter::with_capacity(8 << 20, file), video, self.audio_tracks())?;
+        let (tx, rx) = channel();
+        let writer = std::thread::Builder::new().name("recording".into()).spawn(move || {
+            // On a write error this returns early and drops `rx`, so the next
+            // send fails and the video thread ends the recording.
+            let result = (|| -> Result<PathBuf> {
+                for packet in &rx {
+                    recorder.push(&packet)?;
+                }
+                recorder.finish()?;
+                std::fs::rename(&tmp, &path)?;
+                Ok(path)
+            })();
+            match &result {
+                Ok(p) => log::info!("recording saved {}", p.display()),
+                Err(e) => log::error!("recording failed: {e:#} (partial file kept at {})", tmp.display()),
+            }
+            result
+        })?;
+        *shared.thumbnail.lock().unwrap() = Some(thumb);
+        // Tap first, then the keyframe request, so the forced keyframe can't
+        // be encoded before the recording receives packets.
+        *shared.tap.lock().unwrap() = Some(tx);
+        shared.force_keyframe.store(true, Ordering::Release);
+        self.recording = Some(Recording { started: Instant::now(), writer });
+        self.clip_cache = None;
+        log::info!("recording started");
+        Ok(())
+    }
+
+    /// Returns the writer's result, or None if nothing was recording.
+    fn stop_recording(&mut self) -> Option<Result<PathBuf>> {
+        if let Some(e) = &self.engine {
+            // Dropping the sender ends the writer's loop; it finishes the file.
+            e.shared.tap.lock().unwrap().take();
+        }
+        let r = self.recording.take()?;
+        // Finishing writes the moov table; this takes well under a second
+        // even for long recordings, so joining here is fine.
+        self.clip_cache = None;
+        Some(r.writer.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recording writer crashed"))))
+    }
+
+    pub fn paused(&self) -> bool {
+        self.shared().paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        let shared = self.shared();
+        shared.paused.store(paused, Ordering::Relaxed);
+        if paused {
+            shared.ring.lock().unwrap().clear();
+        }
+        log::info!("replay {}", if paused { "paused" } else { "resumed" });
+    }
+
+    /// Save new settings to disk and restart capture with them.
+    pub fn apply_settings(&mut self, cfg: Config) -> Result<()> {
+        cfg.validate()?;
+        let output = PathBuf::from(paths::expand(&cfg.output.folder));
+        std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
+        self.stop_recording();
+        if let Some(e) = self.engine.take() {
+            e.stop();
+        }
+        match Engine::start(&cfg) {
+            Ok(engine) => self.engine = Some(engine),
+            Err(e) => {
+                // Keep capturing with the old settings rather than not at all.
+                self.engine = Some(Engine::start(&self.cfg)?);
+                return Err(e);
+            }
+        }
+        // Saved only once the new settings are running, so a failure above
+        // never leaves settings on disk that can't start.
+        self.notice = match paths::save_config(&self.dirs.config_file, &cfg) {
+            Ok(()) => replay_fit_notice(&cfg),
+            Err(e) => {
+                log::error!("saving settings: {e:#}");
+                Some(format!("Settings are in use but couldn't be saved, so they'll reset next launch: {e:#}"))
+            }
+        };
+        self.cfg = cfg;
+        self.output = output;
+        self.clip_cache = None;
+        log::info!("settings applied");
+        Ok(())
+    }
+
+    // Paths for shell actions. The tray runs the shell calls itself, after
+    // releasing its state borrow: shell APIs can pump window messages.
+
+    pub fn output_dir(&self) -> PathBuf {
+        self.output.clone()
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.dirs.config_file.clone()
+    }
+
+    pub fn log_file(&self) -> PathBuf {
+        self.dirs.log_file.clone()
+    }
+
+    /// Forget the cached clip list (after a delete).
+    pub fn refresh_clips(&mut self) {
+        self.clip_cache = None;
+    }
+
+    /// Forget the cached audio device list, so the next model lists the
+    /// devices again (the overlay is opening).
+    pub fn refresh_audio_devices(&mut self) {
+        self.audio_devices = None;
+    }
+
+    /// The active audio endpoints, listed at most every 5 s: the overlay
+    /// asks for the model 4x a second.
+    fn audio_devices(&mut self) -> AudioDevices {
+        if let Some((at, list)) = &self.audio_devices
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return list.clone();
+        }
+        // The UI thread's COM apartment, the same one the overlay sets up.
+        super::overlay::ensure_com();
+        let list = audio::list_devices().unwrap_or_else(|e| {
+            log::warn!("audio: listing devices: {e:#}");
+            AudioDevices::default()
+        });
+        self.audio_devices = Some((Instant::now(), list.clone()));
+        list
+    }
+
+    /// Everything the overlay shows.
+    pub fn model(&mut self) -> Model {
+        let recording = self.is_recording();
+        let shared = self.shared().clone();
+        let (buffered, bytes) = {
+            let ring = shared.ring.lock().unwrap();
+            (ring.span().max(0), ring.bytes())
+        };
+        let capture_label = match &*shared.video.lock().unwrap() {
+            Some(v) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
+            None => "Starting capture".into(),
+        };
+        let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap().as_ref().map(|g| g.name.clone()));
+        Model {
+            replay_on: !self.paused(),
+            buffered: Duration::from_nanos(buffered as u64 * 100),
+            buffer_max: Duration::from_secs(self.cfg.replay.seconds as u64),
+            buffer_bytes: bytes as u64,
+            recording: self.recording.as_ref().filter(|_| recording).map(|r| r.started.elapsed()),
+            capture_label,
+            game,
+            clips: self.clips(),
+            settings: self.cfg.clone(),
+            system_ram_mb: system_ram_mb(),
+            notice: {
+                let audio = self.engine.as_ref().map(|e| e.audio_notices.lines()).unwrap_or_default();
+                let all: Vec<&str> = [&self.hotkey_notice, &self.notice]
+                    .into_iter()
+                    .flatten()
+                    .chain(&audio)
+                    .map(String::as_str)
+                    .collect();
+                (!all.is_empty()).then(|| all.join("\n"))
+            },
+            audio_devices: self.audio_devices(),
+        }
+    }
+
+    /// The 12 newest clips, cached for 2 s (the overlay asks 4x a second).
+    fn clips(&mut self) -> Vec<ClipEntry> {
+        if let Some((at, list)) = &self.clip_cache {
+            if at.elapsed() < Duration::from_secs(2) {
+                return list.clone();
+            }
+        }
+        let mut files: Vec<(SystemTime, PathBuf, u64)> = std::fs::read_dir(&self.output)
+            .map(|dir| {
+                dir.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
+                    .filter_map(|e| {
+                        let meta = e.metadata().ok()?;
+                        meta.is_file().then_some(())?;
+                        Some((meta.modified().ok()?, e.path(), meta.len()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.truncate(12);
+        self.durations.retain(|p, _| files.iter().any(|f| f.1 == *p));
+        let list: Vec<ClipEntry> = files
+            .into_iter()
+            .map(|(modified, path, size)| {
+                let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let thumb = self.thumbnail_path(&path);
+                let duration = match self.durations.get(&path) {
+                    Some((at, d)) if *at == modified => *d,
+                    _ => {
+                        let d = mp4_duration(&path);
+                        self.durations.insert(path.clone(), (modified, d));
+                        d
+                    }
+                };
+                ClipEntry {
+                    duration,
+                    is_recording: title.ends_with(" recording"),
+                    thumbnail: thumb.exists().then_some(thumb),
+                    when: friendly_time(modified),
+                    title,
+                    size_bytes: size,
+                    path,
+                }
+            })
+            .collect();
+        self.clip_cache = Some((Instant::now(), list.clone()));
+        list
+    }
+}
+
+/// Physical RAM in MB (8 GB if Windows won't say).
+pub fn system_ram_mb() -> u64 {
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    match unsafe { GlobalMemoryStatusEx(&mut status) } {
+        Ok(()) => status.ullTotalPhys / (1024 * 1024),
+        Err(_) => 8192,
+    }
+}
+
+/// A warning when the RAM limit makes the replay shorter than asked for.
+fn replay_fit_notice(cfg: &Config) -> Option<String> {
+    let fits = cfg.effective_replay_seconds(system_ram_mb());
+    // Allow a little slack: VBR averages wander a few percent either way.
+    (fits + 5 < cfg.replay.seconds).then(|| {
+        format!(
+            "At {} Mbps, a {} replay needs more RAM than rewind will use ({}). It will hold about {}. Lower the bitrate or the length to fit.",
+            cfg.video.bitrate_mbps,
+            mins_secs(cfg.replay.seconds),
+            if cfg.replay.max_ram_mb == 0 {
+                "half of this PC's".to_string()
+            } else {
+                format!("the {} MB limit in rewind.toml", cfg.replay.max_ram_mb)
+            },
+            mins_secs(fits)
+        )
+    })
+}
+
+fn mins_secs(s: u32) -> String {
+    match (s / 60, s % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+trait EncodeWideVec {
+    fn encode_wide_vec(&self) -> Vec<u16>;
+}
+
+impl EncodeWideVec for std::ffi::OsStr {
+    fn encode_wide_vec(&self) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().collect()
+    }
+}
+
+pub fn play(path: &Path) {
+    shell_open(&path.display().to_string(), None);
+}
+
+pub fn reveal(path: &Path) {
+    shell_open("explorer.exe", Some(&format!("/select,\"{}\"", path.display())));
+}
+
+pub fn open_folder(path: &Path) {
+    shell_open(&path.display().to_string(), None);
+}
+
+pub fn open_in_notepad(path: &Path) {
+    shell_open("notepad.exe", Some(&format!("\"{}\"", path.display())));
+}
+
+/// Move a clip and its thumbnail to the Recycle Bin. Only a plain .mp4
+/// file directly inside the clips folder qualifies.
+pub fn delete_clip(output: &Path, path: &Path, thumbnail: &Path) -> Result<()> {
+    let plain = path.components().all(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::Normal(_)));
+    let is_mp4 = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"));
+    // A relative path would make the Recycle Bin flag silently delete for good.
+    if !output.is_absolute() || !plain || !is_mp4 || path.parent() != Some(output) {
+        bail!("refusing to delete {}: not a clip in the clips folder", path.display());
+    }
+    if !std::fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?.is_file() {
+        bail!("refusing to delete {}: not a file", path.display());
+    }
+    let mut from: Vec<u16> = path.as_os_str().encode_wide_vec();
+    from.extend([0, 0]); // double-null-terminated list
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.fAnyOperationsAborted.as_bool() {
+        bail!("could not move {} to the Recycle Bin (error {rc})", path.display());
+    }
+    let _ = std::fs::remove_file(thumbnail);
+    log::info!("deleted {}", path.display());
+    Ok(())
+}
+
+fn shell_open(file: &str, args: Option<&str>) {
+    let file = HSTRING::from(file);
+    let params = args.map(HSTRING::from);
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &file,
+            params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect()
+}
+
+/// "Today 21:03", "Yesterday 18:40" or "Dec 9 18:40", in local time.
+fn friendly_time(t: SystemTime) -> String {
+    // SystemTime -> FILETIME (100 ns since 1601) -> local SYSTEMTIME.
+    let since_unix = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let ft_value = since_unix.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+    let ft = FILETIME { dwLowDateTime: ft_value as u32, dwHighDateTime: (ft_value >> 32) as u32 };
+    let mut utc = Default::default();
+    let mut local = Default::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err()
+        {
+            return String::new();
+        }
+    }
+    let now = unsafe { GetLocalTime() };
+    let day = |y: u16, m: u16, d: u16| y as i64 * 400 + m as i64 * 32 + d as i64;
+    let today = day(now.wYear, now.wMonth, now.wDay);
+    let that = day(local.wYear, local.wMonth, local.wDay);
+    let clock = format!("{:02}:{:02}", local.wHour, local.wMinute);
+    if that == today {
+        format!("Today {clock}")
+    } else if today - that == 1 && now.wMonth == local.wMonth {
+        format!("Yesterday {clock}")
+    } else {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let m = MONTHS.get(local.wMonth.saturating_sub(1) as usize).unwrap_or(&"");
+        format!("{m} {} {clock}", local.wDay)
+    }
+}
