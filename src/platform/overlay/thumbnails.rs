@@ -23,11 +23,11 @@ use windows::core::{HSTRING, Interface};
 
 /// Thumbnails are scaled down to this width on decode. Cards are about
 /// 200 DIPs wide, so this stays sharp up to roughly 300% scale while
-/// keeping twelve thumbnails to a few megabytes.
+/// keeping twenty thumbnails to a few megabytes.
 const MAX_WIDTH: u32 = 640;
 
 /// How many thumbnails may be decoded per paint, so opening the panel with
-/// a dozen new clips never stalls the UI thread for long. The rest load on
+/// many new clips never stalls the UI thread for long. The rest load on
 /// the following paints.
 const DECODES_PER_PAINT: usize = 3;
 

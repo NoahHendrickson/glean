@@ -86,6 +86,13 @@ Play games in **borderless** or the default fullscreen (flip-model) mode. True e
 
 To remove rewind: untick "Start with Windows", exit, then delete the folder, `%APPDATA%\rewind` and `%LOCALAPPDATA%\rewind`.
 
+## Staying out of the game's way
+
+- **Capture asks for no more frames than it records.** Windows hands over a frame every time the screen updates, up to the monitor's refresh rate. On a monitor at least twice as fast as the recording (240 Hz and 120 fps, say), rewind asks Windows 11 24H2 for at most one frame per recorded frame, so the compositor stops copying frames that would be thrown away. If rewind's encoder timer lines up with the frame arrivals and starts missing frames, it moves its timer half a frame. If frames still go missing, which happens with variable refresh (G-Sync) while a game runs between the recording rate and the refresh rate, it takes every frame again for the rest of the session. The log says which of these happened (`capture:` lines).
+- **Chores run in background mode.** Saving clips, update checks and downloads, and re-creating the SSD buffer run at Windows' background priority: low CPU, disk and memory priority. Writing a recording runs one step below normal. Capture, encoding and audio stay at normal priority, so frames are never dropped.
+
+Measured in Destiny 2 with v0.1.0 (PresentMon, 1440p, 120 fps AV1, NVIDIA Instant Replay also running): average and 1% low frame rates with rewind on and off were within run-to-run noise. rewind used about 14 points of the video encoder, about 6 points of GPU, and 5-7% of one CPU core.
+
 ## Building
 
 From macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):

@@ -505,6 +505,7 @@ fn check_for_updates(hwnd: HWND, background: bool) {
     log::info!("update: checking{}", if background { " (scheduled)" } else { "" });
     let target = hwnd.0 as isize;
     let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+        super::background_thread();
         let result = updater::check().map_err(|e| {
             log::warn!("update: check failed: {e:#}");
             format!("{e}")
@@ -535,6 +536,7 @@ fn install_update(hwnd: HWND) {
     log::info!("update: installing {} was requested", release.version);
     let target = hwnd.0 as isize;
     let spawned = std::thread::Builder::new().name("update-download".into()).spawn(move || {
+        super::background_thread();
         let result = updater::download(&release, &paths).map(|()| (release, paths)).map_err(|e| {
             log::error!("update: download failed: {e:#}");
             format!("{e}")

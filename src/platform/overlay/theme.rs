@@ -89,8 +89,11 @@ pub const DISABLED: f32 = 0.45;
 
 /// The panel's preferred size. Clamped to the monitor in `ui.rs`; layout
 /// reads the real client size, so a smaller panel still works (it scrolls).
+/// Tall enough for all of Settings without scrolling: the rows end at 929,
+/// and an update with release notes needs 961. Rarer states (several
+/// warnings at once) scroll a little.
 pub const PANEL_WIDTH: f32 = 920.0;
-pub const PANEL_HEIGHT: f32 = 600.0;
+pub const PANEL_HEIGHT: f32 = 976.0;
 
 /// The spacing grid. Most gaps and insets are multiples of this; control
 /// internals follow Clipster's exact paddings.

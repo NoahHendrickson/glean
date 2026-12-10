@@ -33,6 +33,7 @@ use super::nvenc::{Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
+use crate::pacing::{RateGuard, Verdict};
 use crate::replay::ReplayBuffer;
 
 pub struct Shared {
@@ -189,7 +190,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
 
 fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let (device, context) = create_device()?;
-    let mut capture = Capture::new(&device, monitor(cfg.video.monitor))?;
+    let mut capture = Capture::new(&device, monitor(cfg.video.monitor), cfg.video.fps)?;
     let pacer = Pacer::new()?;
     let fps = cfg.video.fps;
     let frame = HNS_PER_SECOND / fps as i64;
@@ -198,6 +199,8 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let mut thumbs = Thumbnailer::default();
     let mut have_image = false;
     let mut next_tick = now_hns();
+    // Two seconds of ticks per judgement; see `crate::pacing::RateGuard`.
+    let mut rate_guard = RateGuard::new(2 * fps);
 
     while !shared.stop.load(Ordering::Relaxed) {
         pacer.sleep_until(next_tick);
@@ -210,6 +213,20 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         }
 
         let latest = capture.latest()?;
+        if capture.is_limited() {
+            match rate_guard.tick(latest.is_some()) {
+                Verdict::Fine => {}
+                Verdict::ShiftPhase => {
+                    // Ticks were landing right on the frame arrivals.
+                    log::info!("capture: ticks lined up with frame arrivals; moving them half a frame");
+                    next_tick += frame / 2;
+                }
+                Verdict::RemoveLimit => {
+                    log::info!("capture: frame interval was skipping frames (variable refresh?); taking every frame");
+                    capture.remove_limit();
+                }
+            }
+        }
         thumbs.poll(&context);
         if !shared.active() {
             continue;

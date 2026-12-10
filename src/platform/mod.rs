@@ -24,7 +24,29 @@ mod video;
 use std::time::Duration;
 
 use anyhow::Result;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+
+/// Puts the calling thread in background mode: low CPU, disk and memory
+/// priority. For chores that can take as long as they need (saving a clip,
+/// update checks), so they never compete with the game. Only ever applied to
+/// rewind's own threads.
+pub(crate) fn background_thread() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
+/// Lowers the calling thread's CPU priority one step, keeping normal disk
+/// priority. For work that must keep up but can yield to the game, like
+/// writing a recording.
+pub(crate) fn below_normal_thread() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 
 pub fn run() -> Result<()> {
     // Per-monitor DPI awareness: the overlay renders at the monitor's real

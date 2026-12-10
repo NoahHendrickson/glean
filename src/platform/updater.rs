@@ -255,6 +255,7 @@ pub fn clean_up(after_update: bool) {
         return;
     }
     let _ = std::thread::Builder::new().name("update-cleanup".into()).spawn(move || {
+        super::background_thread();
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(500));
             if fs::remove_file(&paths.old).is_ok() || !paths.old.exists() {

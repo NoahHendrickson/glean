@@ -142,6 +142,7 @@ impl Engine {
         }
         let (shared, stats) = (self.shared.clone(), stats.clone());
         let spawned = std::thread::Builder::new().name("replay-disk-retry".into()).spawn(move || {
+            super::background_thread();
             // Held until the ring is installed or closed, so a capture
             // restart can't create the file meanwhile.
             let _creating = disk::creation_lock();
@@ -336,6 +337,7 @@ impl App {
         in_flight.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             // Counted down however this thread ends.
+            super::background_thread();
             struct Done(Arc<AtomicUsize>);
             impl Drop for Done {
                 fn drop(&mut self) {
@@ -423,6 +425,7 @@ impl App {
         let mut recorder = Mp4Recorder::new(std::io::BufWriter::with_capacity(8 << 20, file), video, self.audio_tracks())?;
         let (tx, rx) = channel();
         let writer = std::thread::Builder::new().name("recording".into()).spawn(move || {
+            super::below_normal_thread();
             // On a write error this returns early and drops `rx`, so the next
             // send fails and the video thread ends the recording.
             let result = (|| -> Result<PathBuf> {
@@ -649,7 +652,7 @@ impl App {
         }
     }
 
-    /// The 12 newest clips, cached for 2 s (the overlay asks 4x a second).
+    /// The 20 newest clips (five rows of four in the overlay), cached for 2 s (the overlay asks 4x a second).
     fn clips(&mut self) -> Vec<ClipEntry> {
         if let Some((at, list)) = &self.clip_cache {
             if at.elapsed() < Duration::from_secs(2) {
@@ -669,7 +672,7 @@ impl App {
             })
             .unwrap_or_default();
         files.sort_by(|a, b| b.0.cmp(&a.0));
-        files.truncate(12);
+        files.truncate(20);
         self.durations.retain(|p, _| files.iter().any(|f| f.1 == *p));
         let list: Vec<ClipEntry> = files
             .into_iter()

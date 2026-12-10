@@ -17,11 +17,14 @@ use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{BOOL, Interface, factory};
+use windows::core::{BOOL, Interface, PCWSTR, factory};
+
+use crate::pacing::min_capture_interval_hns;
 
 pub struct Capture {
     _item: GraphicsCaptureItem,
@@ -29,6 +32,8 @@ pub struct Capture {
     session: GraphicsCaptureSession,
     winrt_device: IDirect3DDevice,
     size: SizeInt32,
+    /// Whether a minimum frame interval is in effect (see `crate::pacing`).
+    limited: bool,
 }
 
 pub struct Frame {
@@ -59,7 +64,9 @@ pub fn monitor(index: u32) -> HMONITOR {
 }
 
 impl Capture {
-    pub fn new(device: &ID3D11Device, monitor: HMONITOR) -> Result<Self> {
+    /// `fps` is the recording rate: on a monitor refreshing at least twice as
+    /// fast, capture is asked for no more frames than that.
+    pub fn new(device: &ID3D11Device, monitor: HMONITOR, fps: u32) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForMonitor(monitor) }.context("creating capture item for monitor")?;
@@ -84,6 +91,25 @@ impl Capture {
         }
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(true);
+        // Don't have the compositor copy frames we would throw away.
+        // Windows 11 24H2 and later; older builds refuse and nothing changes.
+        let refresh = refresh_hz(monitor);
+        let limited = match min_capture_interval_hns(refresh, fps) {
+            Some(hns) => match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: hns }) {
+                Ok(()) => {
+                    log::info!("capture: {refresh} Hz monitor, at most one frame per {:.2} ms", hns as f64 / 10_000.0);
+                    true
+                }
+                Err(e) => {
+                    log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})");
+                    false
+                }
+            },
+            None => {
+                log::info!("capture: {refresh} Hz monitor, taking every frame");
+                false
+            }
+        };
         // The item closes if the monitor disappears; the video thread sees
         // frames stop and restarts capture.
         let _ = item.Closed(&TypedEventHandler::new(|_, _| {
@@ -91,7 +117,20 @@ impl Capture {
             Ok(())
         }));
         session.StartCapture()?;
-        Ok(Self { _item: item, pool, session, winrt_device, size })
+        Ok(Self { _item: item, pool, session, winrt_device, size, limited })
+    }
+
+    /// Whether a minimum frame interval is in effect.
+    pub fn is_limited(&self) -> bool {
+        self.limited
+    }
+
+    /// Goes back to taking every frame the screen produces.
+    pub fn remove_limit(&mut self) {
+        if self.limited {
+            let _ = self.session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: 0 });
+            self.limited = false;
+        }
     }
 
     /// The newest frame captured since the last call, if any. Older queued
@@ -114,6 +153,23 @@ impl Capture {
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
         Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, _frame: frame }))
+    }
+}
+
+/// The monitor's current refresh rate in Hz, or 0 if Windows doesn't say.
+fn refresh_hz(monitor: HMONITOR) -> u32 {
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut _).as_bool() {
+            return 0;
+        }
+        let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+            return 0;
+        }
+        // 0 and 1 mean "the hardware default".
+        if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 }
     }
 }
 

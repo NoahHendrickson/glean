@@ -11,6 +11,7 @@ pub mod config;
 pub mod disk_ring;
 pub mod media;
 pub mod mux;
+pub mod pacing;
 pub mod replay;
 pub mod ring;
 pub mod update;
