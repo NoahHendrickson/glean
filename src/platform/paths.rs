@@ -55,12 +55,15 @@ const HEADER: &str = "\
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
 # video.bitrate_mbps   target bitrate; the buffer holds about bitrate x replay.seconds / 8
-# video.ten_bit        10-bit encode (AV1 Main 10-bit, HEVC Main10)
+# video.ten_bit        10-bit encode (AV1 Main 10-bit, HEVC Main10): less banding; capture is 8-bit SDR
 # video.monitor        0 = primary, 1.. = other monitors
 # replay.seconds       how much history the buffer keeps
 # replay.storage       \"disk\" (default): a fixed-size file on the SSD, few MB of RAM; \"memory\": all in RAM
 # replay.max_ram_mb    RAM cap when the buffer is in RAM (memory mode or a fallback); 0 = automatic
-# audio.*_track        mix = everything, game = foreground game only, mic = mic only
+# audio.clip_tracks       tracks of saved clips: \"one\" (default), \"two\", \"three\" or \"mix_separate\"
+# audio.recording_tracks  tracks of recordings: \"mix_separate\" (default) or another layout
+#                      one = Mix; two = PC sound, Mic; three = Game, PC sounds, Mic;
+#                      mix_separate = Mix, Game, PC sounds, Mic. Players use only the first track.
 # audio.mic_device     mic endpoint ID (pick it in the overlay); empty = Windows default
 # audio.system_device  output to record, as an endpoint ID; empty = Windows default
 # hotkeys.*           save_clip / record / overlay, e.g. \"Alt+F10\", \"Ctrl+Shift+S\"

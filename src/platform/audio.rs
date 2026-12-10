@@ -1,19 +1,27 @@
-//! The audio thread: three captures on one clock, three AAC tracks.
+//! The audio thread: up to four captures on one clock, up to five AAC
+//! streams.
 //!
 //! - System loopback: everything the PC plays, on the output chosen in
 //!   Settings (`audio.system_device`) or the Windows default.
-//! - Game: WASAPI process loopback for the foreground game's process tree
-//!   (Windows 11). Windows' audio service does this capture; rewind never
-//!   opens the game process.
+//! - Game: WASAPI process loopback including the foreground game's process
+//!   tree (Windows 11).
+//! - Others: process loopback excluding the game's process tree, or
+//!   excluding rewind itself (which plays nothing) when no game is
+//!   detected. Process loopback is device-independent, so this ignores
+//!   `audio.system_device`.
 //! - Mic: the recording device chosen in Settings (`audio.mic_device`) or
 //!   the Windows default.
+//!
+//! Windows' audio service does the process loopback captures, by process
+//! ID; rewind never opens the game process (see ANTICHEAT.md).
 //!
 //! A chosen device that is missing or fails to open falls back to the
 //! Windows default with a notice, and is retried every few seconds so
 //! plugging it back in works.
 //!
-//! Track 0 = system + mic (what normal players hear), track 1 = game only,
-//! track 2 = mic only, track 3 = system only (everything but the mic).
+//! The streams (`AudioStream`): Mix = system + mic, Game, Mic, PC sound =
+//! system alone, PC sounds = others. Only those the clip and recording
+//! layouts use are encoded, and only the captures they need are opened.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -28,7 +36,8 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, EDataFlow, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
     VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -45,7 +54,7 @@ use super::game::{self, Game};
 use super::video::Shared;
 use crate::audio_timeline::{FRAME, Timeline, mix_into};
 use crate::config::Config;
-use crate::media::{HNS_PER_SECOND, Packet, StreamId};
+use crate::media::{AudioStream, HNS_PER_SECOND, Packet};
 
 /// Timelines are advanced to now minus this, so buffers that arrive a bit
 /// late still land in place.
@@ -61,6 +70,24 @@ fn format() -> WAVEFORMATEX {
         nBlockAlign: CHANNELS * 2,
         wBitsPerSample: 16,
         cbSize: 0,
+    }
+}
+
+/// Which processes a process loopback capture hears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loopback {
+    /// Only the target process and its children.
+    Include,
+    /// Everything except the target process and its children.
+    Exclude,
+}
+
+impl Loopback {
+    fn mode(self) -> PROCESS_LOOPBACK_MODE {
+        match self {
+            Loopback::Include => PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            Loopback::Exclude => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        }
     }
 }
 
@@ -93,14 +120,17 @@ impl Source {
         }
     }
 
-    fn process_loopback(pid: u32) -> Result<Self> {
+    /// Capture what a process tree plays, or everything but it, by process
+    /// ID alone: Windows' audio service does the capture, and no handle to
+    /// the process is opened.
+    fn process_loopback(pid: u32, which: Loopback) -> Result<Self> {
         unsafe {
             let params = AUDIOCLIENT_ACTIVATION_PARAMS {
                 ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                     ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                         TargetProcessId: pid,
-                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                        ProcessLoopbackMode: which.mode(),
                     },
                 },
             };
@@ -486,8 +516,11 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         log::error!("audio disabled: {e:#}");
         return;
     }
-    let make = || -> Result<[AacEncoder; 4]> {
-        Ok([AacEncoder::new()?, AacEncoder::new()?, AacEncoder::new()?, AacEncoder::new()?])
+    // The streams both layouts need, and an encoder for each.
+    let streams = cfg.audio_streams();
+    let uses = |s: AudioStream| streams.contains(&s);
+    let make = || -> Result<Vec<(AudioStream, AacEncoder)>> {
+        streams.iter().map(|&s| Ok((s, AacEncoder::new()?))).collect()
     };
     let mut encoders = match make() {
         Ok(e) => e,
@@ -502,6 +535,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
     let mut system_choice = Choice::new(true, &cfg.audio.system_device, &cfg.audio.system_device_name);
     let mut mic_choice = Choice::new(false, &cfg.audio.mic_device, &cfg.audio.mic_device_name);
     let mut game_in = Input::new("game");
+    let mut others_in = Input::new("PC sounds");
     let mut game: Option<Game> = None;
     let mut last_game_check = Instant::now() - Duration::from_secs(10);
     let mut last_device_check = Instant::now();
@@ -526,8 +560,11 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
                     log::info!("game: {} (pid {})", g.name, g.pid);
                 }
                 game = fg.clone();
-                game_in.source = None;
-                game_in.retry_at = Instant::now();
+                // Both process loopbacks target the game: reopen them.
+                for input in [&mut game_in, &mut others_in] {
+                    input.source = None;
+                    input.retry_at = Instant::now();
+                }
                 *current_game.lock().unwrap() = game.clone();
             }
         }
@@ -546,31 +583,37 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             }
         }
 
-        // Only captures some track uses are opened: system audio feeds Mix
-        // and the system track, the mic feeds Mix and Mic. An input never
-        // opened stays silent.
-        if cfg.audio.mix_track || cfg.audio.system_track {
+        // Only captures some stream uses are opened: system audio feeds Mix
+        // and PC sound, the mic feeds Mix and Mic. An input never opened
+        // stays silent.
+        if uses(AudioStream::Mix) || uses(AudioStream::PcSound) {
             system.poll(|| system_choice.open(&notices.system));
         }
-        if cfg.audio.mix_track || cfg.audio.mic_track {
+        if uses(AudioStream::Mix) || uses(AudioStream::Mic) {
             mic.poll(|| mic_choice.open(&notices.mic));
         }
-        if cfg.audio.game_track {
-            if let Some(g) = &game {
-                let pid = g.pid;
-                game_in.poll(|| Source::process_loopback(pid));
-            }
+        if uses(AudioStream::Game)
+            && let Some(g) = &game
+        {
+            let pid = g.pid;
+            game_in.poll(|| Source::process_loopback(pid, Loopback::Include));
+        }
+        if uses(AudioStream::PcSounds) {
+            // Everything but the game; with no game, everything but rewind,
+            // which plays nothing.
+            let pid = game.as_ref().map_or_else(std::process::id, |g| g.pid);
+            others_in.poll(|| Source::process_loopback(pid, Loopback::Exclude));
         }
 
         let until = now_hns() - MARGIN_HNS;
-        for input in [&mut system, &mut mic, &mut game_in] {
+        for input in [&mut system, &mut mic, &mut game_in, &mut others_in] {
             input.timeline.advance_to(until);
         }
         let target = (until as i128 * SAMPLE_RATE as i128 / HNS_PER_SECOND as i128) as i64 / FRAME;
         let start = *next_k.get_or_insert(target);
         if !shared.active() {
             // Nothing is being kept: drop captured audio so it can't pile up.
-            for input in [&mut system, &mut mic, &mut game_in] {
+            for input in [&mut system, &mut mic, &mut game_in, &mut others_in] {
                 input.timeline.discard_before(target);
             }
             next_k = Some(target);
@@ -581,25 +624,24 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             let sys = system.frame(k);
             let mic_pcm = mic.frame(k);
             let game_pcm = game_in.frame(k);
+            let others_pcm = others_in.frame(k);
             let mut mix = sys.clone();
             mix_into(&mut mix, &mic_pcm);
             let pts = k * FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
 
-            let tracks: [(u8, bool, &[i16]); 4] = [
-                (0, cfg.audio.mix_track, &mix),
-                (1, cfg.audio.game_track, &game_pcm),
-                (2, cfg.audio.mic_track, &mic_pcm),
-                (3, cfg.audio.system_track, &sys),
-            ];
-            for (i, (track, enabled, pcm)) in tracks.into_iter().enumerate() {
-                if !enabled {
-                    continue;
-                }
-                match encoders[i].encode(pcm, pts, FRAME_HNS) {
+            for (stream, encoder) in &mut encoders {
+                let pcm: &[i16] = match stream {
+                    AudioStream::Mix => &mix,
+                    AudioStream::Game => &game_pcm,
+                    AudioStream::Mic => &mic_pcm,
+                    AudioStream::PcSound => &sys,
+                    AudioStream::PcSounds => &others_pcm,
+                };
+                match encoder.encode(pcm, pts, FRAME_HNS) {
                     Ok(frames) => {
                         for f in frames {
                             shared.push(Packet {
-                                stream: StreamId::Audio(track),
+                                stream: stream.id(),
                                 pts: f.pts,
                                 duration: FRAME_HNS,
                                 keyframe: true,
@@ -607,7 +649,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
                             });
                         }
                     }
-                    Err(e) => log::warn!("audio: encode failed on track {track}: {e:#}"),
+                    Err(e) => log::warn!("audio: encode failed on {}: {e:#}", stream.name()),
                 }
             }
         }

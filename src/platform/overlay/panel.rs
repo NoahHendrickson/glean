@@ -12,6 +12,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
+
 use crate::config::{Config, Hotkey, ReplayStorage, TrackLayout};
 
 use super::format::{self, Mods};
@@ -154,23 +156,25 @@ pub struct DeviceOption {
 /// A pick-one setting shown as a dropdown button with a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Select {
-    Fps,
-    /// The length presets, then "Custom...", which opens the length field.
-    Length,
     /// SSD or Memory for the replay buffer.
     Storage,
-    Tracks,
+    /// The audio track layout of saved clips.
+    ClipAudio,
+    /// The audio track layout of recordings.
+    RecordingAudio,
     Device(DeviceKind),
 }
 
-/// The replay buffer and audio track choices, in list order.
+/// The replay buffer and audio layout choices, in list order.
 const STORAGE_CHOICES: [(ReplayStorage, &str, &str); 2] = [
     (ReplayStorage::Disk, "SSD", "a few MB of RAM"),
     (ReplayStorage::Memory, "Memory", "nothing written to the SSD"),
 ];
-const TRACK_CHOICES: [(TrackLayout, &str, &str); 2] = [
-    (TrackLayout::One, "One track", "game, apps and mic mixed"),
-    (TrackLayout::Two, "Two tracks", "mic on its own track"),
+const TRACK_CHOICES: [(TrackLayout, &str, &str); 4] = [
+    (TrackLayout::One, "One track", "everything mixed"),
+    (TrackLayout::Two, "Two tracks", "PC sound and mic apart"),
+    (TrackLayout::Three, "Three tracks", "game, other sounds, mic"),
+    (TrackLayout::MixSeparate, "Mix + separate", "mixed first, then each apart"),
 ];
 
 /// One row in a dropdown's list.
@@ -217,8 +221,14 @@ pub enum Id {
     Delete(usize),
     BitrateDown,
     BitrateUp,
-    /// The custom replay length field.
+    /// A frame rate segment.
+    Fps(u32),
+    /// A replay length preset segment.
+    Length(u32),
+    /// The "Custom" replay length segment: opens the field.
     LengthCustom,
+    /// The custom replay length field.
+    LengthField,
     TenBit,
     /// A dropdown's button.
     Select(Select),
@@ -370,14 +380,8 @@ impl Panel {
     /// The rows of a dropdown's list.
     pub fn choices(&self, select: Select) -> Vec<Choice> {
         match select {
-            Select::Fps => FPS_CHOICES.iter().map(|fps| Choice::new(format!("{fps} fps"))).collect(),
-            Select::Length => LENGTH_PRESETS
-                .iter()
-                .map(|&p| Choice::new(format::short_length(p as u64)))
-                .chain([Choice::new("Custom...")])
-                .collect(),
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
-            Select::Tracks => TRACK_CHOICES.iter().map(Choice::detailed).collect(),
+            Select::ClipAudio | Select::RecordingAudio => TRACK_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Device(kind) => self.device_options(kind).into_iter().map(|o| Choice::new(o.label)).collect(),
         }
     }
@@ -385,36 +389,25 @@ impl Panel {
     /// The row of `choices` that holds the current value, if one does.
     pub fn chosen(&self, select: Select) -> Option<usize> {
         let cfg = self.settings();
+        let layout = |l: Result<TrackLayout>, default| {
+            let l = l.unwrap_or(default);
+            TRACK_CHOICES.iter().position(|c| c.0 == l)
+        };
         match select {
-            Select::Fps => FPS_CHOICES.iter().position(|&f| f == cfg.video.fps),
-            Select::Length if self.length_field_shown() => Some(LENGTH_PRESETS.len()),
-            Select::Length => LENGTH_PRESETS.iter().position(|&p| p == cfg.replay.seconds),
             Select::Storage => {
                 let storage = cfg.storage().unwrap_or(ReplayStorage::Disk);
                 STORAGE_CHOICES.iter().position(|c| c.0 == storage)
             }
-            Select::Tracks => {
-                let layout = cfg.audio.layout()?;
-                TRACK_CHOICES.iter().position(|c| c.0 == layout)
-            }
+            Select::ClipAudio => layout(cfg.clip_layout(), TrackLayout::CLIP_DEFAULT),
+            Select::RecordingAudio => layout(cfg.recording_layout(), TrackLayout::RECORDING_DEFAULT),
             Select::Device(kind) => Some(self.device_selected(kind, &self.device_options(kind))),
         }
     }
 
     /// What a dropdown's button reads.
     pub fn select_label(&self, select: Select) -> String {
-        let cfg = self.settings();
-        match select {
-            Select::Length if self.custom_length() => format!("{} (custom)", format::clock_secs(cfg.replay.seconds as u64)),
-            Select::Length if self.length_edit.is_some() => "Custom".into(),
-            // Tracks set by hand in rewind.toml; picking a layout replaces them.
-            Select::Tracks if cfg.audio.layout().is_none() => "Custom".into(),
-            Select::Fps if self.chosen(select).is_none() => format!("{} fps", cfg.video.fps),
-            _ => {
-                let i = self.chosen(select).unwrap_or(0);
-                self.choices(select).into_iter().nth(i).map(|c| c.label).unwrap_or_default()
-            }
-        }
+        let i = self.chosen(select).unwrap_or(0);
+        self.choices(select).into_iter().nth(i).map(|c| c.label).unwrap_or_default()
     }
 
     /// The saved replay length isn't one of the presets.
@@ -422,8 +415,8 @@ impl Panel {
         !LENGTH_PRESETS.contains(&self.settings().replay.seconds)
     }
 
-    /// The custom length field is on screen: being typed into, or holding a
-    /// length that isn't a preset.
+    /// "Custom" is the selected length segment and its field is on screen:
+    /// being typed into, or holding a length that isn't a preset.
     pub fn length_field_shown(&self) -> bool {
         self.length_edit.is_some() || self.custom_length()
     }
@@ -463,33 +456,18 @@ impl Panel {
     fn choose(&mut self, select: Select, index: usize) {
         self.close_dropdown();
         match select {
-            Select::Fps => {
-                if let Some(&fps) = FPS_CHOICES.get(index) {
-                    self.edit(|c| c.video.fps = fps);
-                }
-            }
-            Select::Length => match LENGTH_PRESETS.get(index) {
-                Some(&secs) => {
-                    self.length_edit = None;
-                    self.length_error = None;
-                    self.edit(|c| c.replay.seconds = secs);
-                }
-                // "Custom...": type a length into the field beside the list.
-                None => {
-                    if self.length_edit.is_none() {
-                        self.length_edit = Some(String::new());
-                    }
-                    self.focus = Some(Id::LengthCustom);
-                }
-            },
             Select::Storage => {
                 if let Some(&(storage, ..)) = STORAGE_CHOICES.get(index) {
                     self.edit(|c| c.replay.storage = storage.as_str().into());
                 }
             }
-            Select::Tracks => {
+            Select::ClipAudio | Select::RecordingAudio => {
                 if let Some(&(layout, ..)) = TRACK_CHOICES.get(index) {
-                    self.edit(|c| c.audio.set_layout(layout));
+                    let value = layout.as_str().to_string();
+                    self.edit(|c| match select {
+                        Select::ClipAudio => c.audio.clip_tracks = value,
+                        _ => c.audio.recording_tracks = value,
+                    });
                 }
             }
             Select::Device(kind) => {
@@ -709,7 +687,7 @@ impl Panel {
             self.set_capture(None, &mut out);
         }
         // Invalid text stays in the field with its error, so it can be fixed.
-        if self.length_edit.is_some() && id != Some(Id::LengthCustom) {
+        if self.length_edit.is_some() && id != Some(Id::LengthField) {
             self.commit_length(true);
         }
         out
@@ -778,9 +756,9 @@ impl Panel {
                 _ => {}
             }
             // A preset was set or the edit cancelled, and the field went
-            // away: focus its dropdown instead.
-            if self.focus == Some(Id::LengthCustom) && !self.length_field_shown() {
-                self.focus = Some(Id::Select(Select::Length));
+            // away: focus the Custom segment instead.
+            if self.focus == Some(Id::LengthField) && !self.length_field_shown() {
+                self.focus = Some(Id::LengthCustom);
             }
             return Some(out);
         }
@@ -976,7 +954,20 @@ impl Panel {
             }
             Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
             Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
+            Id::Fps(v) => self.edit(|c| c.video.fps = v),
+            Id::Length(secs) => {
+                self.length_edit = None;
+                self.length_error = None;
+                self.edit(|c| c.replay.seconds = secs);
+            }
+            // "Custom": select it, show the field and type into it.
             Id::LengthCustom => {
+                if self.length_edit.is_none() {
+                    self.length_edit = Some(String::new());
+                }
+                self.focus = Some(Id::LengthField);
+            }
+            Id::LengthField => {
                 if self.length_edit.is_none() {
                     self.length_edit = Some(String::new());
                 }
@@ -1141,56 +1132,46 @@ mod tests {
         cfg
     }
 
-    const CUSTOM: usize = LENGTH_PRESETS.len();
-
     #[test]
     fn length_presets_then_custom() {
         let mut p = panel(with_length(120));
-        let labels: Vec<String> = p.choices(Select::Length).into_iter().map(|c| c.label).collect();
-        assert_eq!(labels.last().map(String::as_str), Some("Custom..."));
-        assert_eq!(p.select_label(Select::Length), "2 min");
         assert!(!p.length_field_shown());
-
-        p.activate(Id::Choice(Select::Length, 3));
+        p.activate(Id::Length(300));
         assert_eq!(p.settings().replay.seconds, 300);
-        assert!(p.dropdown.is_none());
+        assert!(!p.custom_length());
     }
 
     #[test]
     fn choosing_custom_opens_and_focuses_the_field() {
         let mut p = panel(with_length(120));
-        p.activate(Id::Select(Select::Length));
-        assert!(p.dropdown.is_some());
-        p.activate(Id::Choice(Select::Length, CUSTOM));
-        assert!(p.dropdown.is_none());
+        p.activate(Id::LengthCustom);
         assert_eq!(p.length_edit.as_deref(), Some(""));
-        assert_eq!(p.focus, Some(Id::LengthCustom));
-        assert_eq!(p.chosen(Select::Length), Some(CUSTOM));
+        assert_eq!(p.focus, Some(Id::LengthField));
+        assert!(p.length_field_shown());
 
         for c in "3:30".chars() {
             p.char_input(c);
         }
         p.key_down(VK_RETURN, Mods::default());
         assert_eq!(p.settings().replay.seconds, 210);
-        assert_eq!(p.select_label(Select::Length), "3:30 (custom)");
-        assert!(p.length_field_shown());
+        assert!(p.custom_length() && p.length_field_shown());
     }
 
     #[test]
-    fn cancelling_custom_hands_focus_back_to_the_dropdown() {
+    fn cancelling_custom_hands_focus_back_to_the_segment() {
         let mut p = panel(with_length(120));
-        p.activate(Id::Choice(Select::Length, CUSTOM));
+        p.activate(Id::LengthCustom);
         p.key_down(VK_ESCAPE, Mods::default());
         assert!(p.length_edit.is_none());
         assert!(!p.length_field_shown());
-        assert_eq!(p.focus, Some(Id::Select(Select::Length)));
+        assert_eq!(p.focus, Some(Id::LengthCustom));
         assert_eq!(p.settings().replay.seconds, 120);
     }
 
     #[test]
     fn a_bad_custom_length_keeps_the_field_with_an_error() {
         let mut p = panel(with_length(120));
-        p.activate(Id::Choice(Select::Length, CUSTOM));
+        p.activate(Id::LengthCustom);
         p.char_input('9');
         p.char_input('9');
         p.char_input('h');
@@ -1201,43 +1182,42 @@ mod tests {
     }
 
     #[test]
-    fn hand_set_tracks_read_custom_until_a_layout_is_picked() {
-        let mut cfg = Config::default();
-        cfg.audio.mix_track = true;
-        cfg.audio.mic_track = true;
-        cfg.audio.system_track = false;
-        cfg.audio.game_track = false;
-        let mut p = panel(cfg);
-        assert_eq!(p.select_label(Select::Tracks), "Custom");
-        assert_eq!(p.chosen(Select::Tracks), None);
-        p.activate(Id::Choice(Select::Tracks, 1));
-        assert_eq!(p.settings().audio.layout(), Some(TrackLayout::Two));
-        assert_eq!(p.select_label(Select::Tracks), "Two tracks");
+    fn clip_and_recording_audio_are_separate() {
+        let mut p = panel(Config::default());
+        assert_eq!(p.select_label(Select::ClipAudio), "One track");
+        assert_eq!(p.select_label(Select::RecordingAudio), "Mix + separate");
+        assert_eq!(p.choices(Select::RecordingAudio).len(), 4);
+        p.activate(Id::Choice(Select::ClipAudio, 2));
+        assert_eq!(p.settings().clip_layout().unwrap(), TrackLayout::Three);
+        assert_eq!(p.settings().recording_layout().unwrap(), TrackLayout::MixSeparate);
+        p.activate(Id::Choice(Select::RecordingAudio, 1));
+        assert_eq!(p.settings().recording_layout().unwrap(), TrackLayout::Two);
+        assert_eq!(p.select_label(Select::RecordingAudio), "Two tracks");
+        assert_eq!(p.choices(Select::ClipAudio)[3].detail.as_deref(), Some("mixed first, then each apart"));
     }
 
     #[test]
-    fn storage_and_fps_dropdowns() {
+    fn storage_dropdown_and_fps_segments() {
         let mut p = panel(Config::default());
         let storage = p.choices(Select::Storage);
         assert_eq!(storage[0].detail.as_deref(), Some("a few MB of RAM"));
         p.activate(Id::Choice(Select::Storage, 1));
         assert_eq!(p.settings().storage().unwrap(), ReplayStorage::Memory);
 
-        p.activate(Id::Choice(Select::Fps, 2));
+        p.activate(Id::Fps(FPS_CHOICES[2]));
         assert_eq!(p.settings().video.fps, FPS_CHOICES[2]);
-        assert_eq!(p.select_label(Select::Fps), format!("{} fps", FPS_CHOICES[2]));
     }
 
     #[test]
     fn arrow_keys_and_enter_pick_from_the_list() {
-        let mut p = panel(with_length(120));
-        p.focus = Some(Id::Select(Select::Length));
+        let mut p = panel(Config::default());
+        p.focus = Some(Id::Select(Select::RecordingAudio));
         p.key_down(VK_DOWN, Mods::default());
-        assert_eq!(p.dropdown.map(|d| d.highlight), Some(2));
-        p.key_down(VK_DOWN, Mods::default());
+        assert_eq!(p.dropdown.map(|d| d.highlight), Some(3));
+        p.key_down(VK_UP, Mods::default());
         p.key_down(VK_RETURN, Mods::default());
-        assert_eq!(p.settings().replay.seconds, 300);
-        assert_eq!(p.focus, Some(Id::Select(Select::Length)));
+        assert_eq!(p.settings().recording_layout().unwrap(), TrackLayout::Three);
+        assert_eq!(p.focus, Some(Id::Select(Select::RecordingAudio)));
     }
 
     #[test]

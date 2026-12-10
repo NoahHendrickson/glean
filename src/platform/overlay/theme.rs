@@ -95,17 +95,18 @@ pub const DISABLED: f32 = 0.45;
 /// ```text
 ///   110  header and tabs
 /// + 200  6 headings x (16 + 4), 5 gaps between sections x 16
-/// + 560  14 rows x 40: 3 video, 2 replay, 3 audio, 3 hotkeys, 1 clips, 2 about
+/// + 600  15 rows x 40: 3 video, 2 replay, 4 audio, 3 hotkeys, 1 clips, 2 about
 /// +   8  below the last row
 /// +  63  footer
-/// = 941
+/// = 981
 /// ```
 ///
-/// rounded up to the grid: 944. Rarer states (warnings, an update with
-/// release notes) scroll a little. The Clips tab's grid then has 756 for
-/// five rows of 132 (thumbnail 116 + gap 16), so all 20 clips show.
+/// rounded up to the grid: 984. Rarer states (warnings, an update with
+/// release notes) scroll a little. The Clips tab's grid then has 796 for
+/// rows of 132 (thumbnail 116 + gap 16): all 20 clips (five rows) show,
+/// with room to spare for a notice above the tabs.
 pub const PANEL_WIDTH: f32 = 920.0;
-pub const PANEL_HEIGHT: f32 = 944.0;
+pub const PANEL_HEIGHT: f32 = 984.0;
 
 /// The spacing grid. Most gaps and insets are multiples of this; control
 /// internals follow Clipster's exact paddings.

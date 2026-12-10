@@ -28,7 +28,7 @@ use super::overlay::{ClipEntry, Model, StorageInfo};
 use super::paths::{self, Dirs};
 use super::video::Shared;
 use super::{audio, video};
-use crate::config::{Config, ReplayStorage};
+use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::media::{AudioParams, HNS_PER_SECOND};
 use crate::mux::{Clip, Mp4Recorder, mp4_duration, write_mp4};
@@ -296,23 +296,15 @@ impl App {
         game.map(|g| g.name).unwrap_or_else(|| "Desktop".into())
     }
 
-    fn audio_tracks(&self) -> Vec<(u8, AudioParams)> {
-        let mut audio = Vec::new();
-        let track = |name: &str| AudioParams { sample_rate: 48_000, channels: 2, name: name.into() };
-        // File order: whichever track should play by default comes first.
-        if self.cfg.audio.mix_track {
-            audio.push((0u8, track("Mix")));
-        }
-        if self.cfg.audio.system_track {
-            audio.push((3u8, track("PC sound")));
-        }
-        if self.cfg.audio.game_track {
-            audio.push((1u8, track("Game")));
-        }
-        if self.cfg.audio.mic_track {
-            audio.push((2u8, track("Mic")));
-        }
-        audio
+    /// A file's audio tracks for `layout`, in file order, as (index used in
+    /// `StreamId::Audio`, params). The writers skip every other stream the
+    /// replay buffer or the recording tap carries.
+    fn audio_tracks(layout: TrackLayout) -> Vec<(u8, AudioParams)> {
+        layout
+            .streams()
+            .iter()
+            .map(|s| (s.index(), AudioParams { sample_rate: 48_000, channels: 2, name: s.name().into() }))
+            .collect()
     }
 
     fn new_path(&self, suffix: &str) -> PathBuf {
@@ -334,7 +326,7 @@ impl App {
         };
         let seconds = self.cfg.replay.seconds as i64;
         let path = self.new_path("");
-        let audio = self.audio_tracks();
+        let audio = Self::audio_tracks(self.cfg.clip_layout().unwrap_or(TrackLayout::CLIP_DEFAULT));
         *shared.thumbnail.lock().unwrap() = Some(self.thumbnail_path(&path));
         self.clip_cache = None;
         let in_flight = self.saves_in_flight.clone();
@@ -426,7 +418,8 @@ impl App {
         let thumb = self.thumbnail_path(&path);
         let tmp = path.with_extension("mp4.part");
         let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        let mut recorder = Mp4Recorder::new(std::io::BufWriter::with_capacity(8 << 20, file), video, self.audio_tracks())?;
+        let audio = Self::audio_tracks(self.cfg.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT));
+        let mut recorder = Mp4Recorder::new(std::io::BufWriter::with_capacity(8 << 20, file), video, audio)?;
         let (tx, rx) = channel();
         let writer = std::thread::Builder::new().name("recording".into()).spawn(move || {
             super::below_normal_thread();

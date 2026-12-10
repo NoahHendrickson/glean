@@ -26,7 +26,7 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
 |---|---|---|
 | Capture the monitor | `Windows.Graphics.Capture` (`CreateForMonitor`), with DXGI Desktop Duplication as the fallback | Discord, OBS Display Capture, Snipping Tool, Teams |
 | Encode video | NVENC through `nvEncodeAPI64.dll` from the installed driver, on rewind's own D3D11 device | OBS, Discord, Sunshine, NVIDIA App |
-| Capture game-only audio | WASAPI process loopback (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) by PID. The capture runs inside the Windows audio service, not in the game | OBS Application Audio Capture, Discord app audio |
+| Capture game-only audio, and everything except the game | WASAPI process loopback (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) by PID, in include or exclude mode. The PID comes from the foreground-window check (or is rewind's own, when no game is detected); no handle is opened. The capture runs inside the Windows audio service, not in the game | OBS Application Audio Capture, Discord app audio |
 | Capture the system mix and the mic | WASAPI loopback and capture | Every recorder and voice chat app |
 | Save hotkey | `RegisterHotKey` | Discord, Spotify, ShareX, Game Bar |
 | Detect that a game is running | `GetForegroundWindow` and `GetWindowRect` compared to the monitor, plus a Toolhelp32 snapshot for the .exe name | Discord game activity, Game Bar |

@@ -737,3 +737,64 @@ fn av1_regrouping_restores_temporal_units() {
     }
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
+
+both_codecs!(tracks_follow_the_layout: tracks_follow_the_layout_hevc, tracks_follow_the_layout_av1);
+
+/// The replay buffer and the recording tap carry every audio stream either
+/// layout needs. Each file gets only its own layout's streams, in the
+/// layout's order (not by stream index), and streams it doesn't list are
+/// dropped, by `write_mp4` and `Mp4Recorder` alike.
+fn tracks_follow_the_layout(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("layout-order", codec);
+    // Five streams, as the audio thread can produce: copies of the
+    // fixture's two tracks stand in for the others.
+    let mut packets = Vec::new();
+    for p in &fx.packets {
+        packets.push(p.clone());
+        let copies: &[u8] = match p.stream {
+            StreamId::Audio(0) => &[3],
+            StreamId::Audio(2) => &[1, 4],
+            _ => &[],
+        };
+        packets.extend(copies.iter().map(|&n| Packet { stream: StreamId::Audio(n), ..p.clone() }));
+    }
+    let track = |n: u8, name: &str| (n, AudioParams { sample_rate: 48_000, channels: 2, name: name.into() });
+    // Mix + separate: Mix, Game, PC sounds, Mic. Stream 3 (PC sound) isn't
+    // in it.
+    let layout = vec![track(0, "Mix"), track(1, "Game"), track(4, "PC sounds"), track(2, "Mic")];
+    let names = |file: &Path| -> Vec<String> {
+        run(Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream_tags=handler_name", "-of", "csv=p=0"])
+            .arg(file))
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect()
+    };
+    let video = params(codec);
+
+    let clip = fx.dir.join("clip.mp4");
+    write_mp4(std::fs::File::create(&clip).unwrap(), &Clip { video: &video, audio: &layout, packets: &packets })
+        .unwrap();
+    let recording = fx.dir.join("recording.mp4");
+    let mut rec = Mp4Recorder::new(std::fs::File::create(&recording).unwrap(), params(codec), layout.clone()).unwrap();
+    for p in live_order(&packets) {
+        rec.push(&p).unwrap();
+    }
+    rec.finish().unwrap();
+
+    for file in [&clip, &recording] {
+        assert_eq!(names(file), ["Mix", "Game", "PC sounds", "Mic"], "{}", file.display());
+        let errs = decode_errors(file);
+        assert!(errs.is_empty(), "{errs}");
+        // Each track holds its own stream: Mix is the source's first track,
+        // and the rest are copies of its second.
+        assert_eq!(audio_md5(file, "a:0"), audio_md5(&fx.src, "a:0"));
+        for sel in ["a:1", "a:2", "a:3"] {
+            assert_eq!(audio_md5(file, sel), audio_md5(&fx.src, "a:1"), "{sel}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}

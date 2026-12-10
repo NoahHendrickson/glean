@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 
 use super::format;
-use super::panel::{DeviceKind, HotkeyField, Id, Panel, Select, Status, Tab};
+use super::panel::{DeviceKind, FPS_CHOICES, HotkeyField, Id, LENGTH_PRESETS, Panel, Select, Status, Tab};
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
@@ -96,7 +96,7 @@ pub enum Kind {
         icon: Icon,
         framed: bool,
     },
-    /// One choice in a segmented control (the tabs).
+    /// One choice in a segmented control (the tabs, fps, replay length).
     Segment {
         label: String,
         selected: bool,
@@ -264,8 +264,9 @@ const MENU_ROW_INSET: f32 = 8.0;
 const MENU_CHECK_GAP: f32 = 6.0;
 const MENU_MIN_W: f32 = 168.0;
 const MENU_DETAIL_GAP: f32 = 24.0;
-/// Shown beside the custom length field while it is typed into.
-const LENGTH_HINT: &str = "Minutes and seconds, like 3:30, 90s or 4m. Enter to set.";
+/// Shown beside the custom length field while it is typed into. Short, so
+/// it fits beside the presets, "Custom" and the field at the panel width.
+const LENGTH_HINT: &str = "Like 3:30, 90s or 4m.";
 /// Shown beside a hotkey field while it listens.
 const CAPTURE_HINT: &str = "Press the new combination. Esc cancels.";
 /// Space kept between a dropdown list and its button, and the panel edge.
@@ -643,8 +644,16 @@ impl Panel {
         let mut y = top;
         heading(b, &mut y, w, "Video", true);
 
+        // Frame rate: the choices, plus a value set by hand in rewind.toml
+        // as one more (selected) segment.
         row_label(b, y, "Frame rate");
-        self.select(b, control(y, select_w), Select::Fps);
+        let fps = cfg.video.fps;
+        let mut choices: Vec<u32> = FPS_CHOICES.to_vec();
+        if !choices.contains(&fps) {
+            choices.push(fps);
+        }
+        let choices = choices.into_iter().map(|f| (Id::Fps(f), format!("{f} fps"), f == fps)).collect();
+        segmented(b, text, cx, y + CONTROL_DY, choices);
         y += ROW_H;
 
         row_label(b, y, "Bitrate");
@@ -657,19 +666,27 @@ impl Panel {
         b.push(up, Some(Id::BitrateUp), v < max, Kind::IconButton { icon: Icon::Plus, framed: true });
         y += ROW_H;
 
-        row_label(b, y, "10-bit color (HDR)");
+        row_label(b, y, "10-bit color");
         b.push(control(y, TOGGLE_W), Some(Id::TenBit), true, Kind::Toggle { on: cfg.video.ten_bit });
         y += ROW_H;
 
         heading(b, &mut y, w, "Replay", false);
 
-        // Replay length: the presets and "Custom...", which shows a field
-        // beside the list (as does a saved length that isn't a preset).
+        // Replay length: the presets and "Custom", which shows a field
+        // right after the control (as does a saved length that isn't a
+        // preset).
         row_label(b, y, "Replay length");
-        let list = control(y, select_w);
-        self.select(b, list, Select::Length);
+        let secs = cfg.replay.seconds;
+        let custom = self.length_field_shown();
+        let choices = LENGTH_PRESETS
+            .iter()
+            .map(|&p| (Id::Length(p), format::short_length(p as u64), secs == p && !custom))
+            .chain([(Id::LengthCustom, "Custom".to_string(), custom)])
+            .collect();
+        let seg_w = segmented(b, text, cx, y + CONTROL_DY, choices);
+        let list = control(y, seg_w);
         let mut below = self.ram_lines();
-        if self.length_field_shown() {
+        if custom {
             let editing = self.length_edit.is_some();
             let current = format::clock_secs(cfg.replay.seconds as u64);
             let (field_text, placeholder) = match &self.length_edit {
@@ -684,7 +701,7 @@ impl Panel {
                 w: (measured + 2.0 * BUTTON_INSET + 2.0).max(96.0),
                 ..list
             };
-            b.push(field, Some(Id::LengthCustom), true, Kind::Field { text: field_text, text_w, placeholder, active: editing });
+            b.push(field, Some(Id::LengthField), true, Kind::Field { text: field_text, text_w, placeholder, active: editing });
             // While typing: the format, or what is wrong, beside the field;
             // under it only if it doesn't fit there.
             let note = match &self.length_error {
@@ -719,13 +736,11 @@ impl Panel {
 
         heading(b, &mut y, w, "Audio", false);
 
-        row_label(b, y, "Audio tracks");
-        self.select(b, control(y, select_w), Select::Tracks);
-        y += ROW_H;
-        let a = &cfg.audio;
-        if a.layout().is_none() && !(a.mix_track || a.system_track || a.game_track || a.mic_track) {
-            let s = "No audio tracks: clips have no sound. Pick one or two tracks.";
-            lines(b, &mut y, cx, control_w, vec![(s.into(), AMBER)]);
+        // Track layouts, for replay clips and for recordings.
+        for (label, select) in [("Clip audio", Select::ClipAudio), ("Recording audio", Select::RecordingAudio)] {
+            row_label(b, y, label);
+            self.select(b, control(y, select_w), select);
+            y += ROW_H;
         }
 
         for kind in DeviceKind::ALL {

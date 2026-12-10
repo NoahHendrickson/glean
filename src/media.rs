@@ -11,8 +11,58 @@ pub const HNS_PER_SECOND: i64 = 10_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StreamId {
     Video,
-    /// Audio track index: 0 = full mix, 1 = game only, 2 = mic only.
+    /// An audio stream, by `AudioStream::index`.
     Audio(u8),
+}
+
+/// The audio streams the audio thread can produce. It encodes the ones
+/// the clip and recording layouts use; each writer picks its own, in its
+/// layout's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AudioStream {
+    /// Everything the output plays (system loopback) plus the mic.
+    Mix,
+    /// The foreground game's process tree (process loopback, include mode).
+    Game,
+    /// The mic alone.
+    Mic,
+    /// Everything the output plays, without the mic (system loopback).
+    PcSound,
+    /// Everything except the game's process tree (process loopback,
+    /// exclude mode).
+    PcSounds,
+}
+
+impl AudioStream {
+    pub const ALL: [AudioStream; 5] =
+        [AudioStream::Mix, AudioStream::Game, AudioStream::Mic, AudioStream::PcSound, AudioStream::PcSounds];
+
+    /// The `n` in `StreamId::Audio(n)`.
+    pub fn index(self) -> u8 {
+        match self {
+            AudioStream::Mix => 0,
+            AudioStream::Game => 1,
+            AudioStream::Mic => 2,
+            AudioStream::PcSound => 3,
+            AudioStream::PcSounds => 4,
+        }
+    }
+
+    pub fn id(self) -> StreamId {
+        StreamId::Audio(self.index())
+    }
+
+    /// The track name written into the file. Clipster looks for "Mix" and,
+    /// when it is there, plays only that track.
+    pub fn name(self) -> &'static str {
+        match self {
+            AudioStream::Mix => "Mix",
+            AudioStream::Game => "Game",
+            AudioStream::Mic => "Mic",
+            AudioStream::PcSound => "PC sound",
+            AudioStream::PcSounds => "PC sounds",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::media::VideoCodec;
+use crate::media::{AudioStream, VideoCodec};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -29,7 +29,9 @@ pub struct VideoConfig {
     pub fps: u32,
     /// Target bitrate in megabits per second.
     pub bitrate_mbps: u32,
-    /// 10-bit (Main10) encode. Needed for HDR; optional for SDR.
+    /// 10-bit encode (AV1 Main 10-bit, HEVC Main10): less banding in smooth
+    /// or dark gradients. Capture is 8-bit SDR either way; HDR capture is
+    /// not supported.
     pub ten_bit: bool,
     /// Monitor index, 0 = primary.
     pub monitor: u32,
@@ -70,49 +72,67 @@ impl ReplayStorage {
     }
 }
 
-/// How a clip's audio is laid out, as the overlay offers it.
+/// Which audio tracks a file gets, and in what order (`audio.clip_tracks`
+/// and `audio.recording_tracks`). Players, YouTube and Discord play only
+/// the first track, so every layout that has a Mix puts it first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackLayout {
-    /// One track with the game, other apps and the mic mixed together.
+    /// Mix: everything in one track. Plays the same anywhere.
     One,
-    /// Everything the PC plays on track 1 and the mic on track 2, for
-    /// editing. Players play only the first; editors (and Clipster's
-    /// exports) mix both. Track 1 is the same sound as One without the mic,
-    /// so it is never silent the way a game-only track is on the desktop.
+    /// PC sound, Mic: everything the PC plays, then the mic apart.
     Two,
+    /// Game, PC sounds, Mic: the game, everything else, then the mic.
+    Three,
+    /// Mix, Game, PC sounds, Mic: the mix for players, then each part for
+    /// editing.
+    MixSeparate,
 }
 
-impl AudioConfig {
-    /// The layout these tracks match, or `None` for another combination
-    /// (set by hand in rewind.toml).
-    pub fn layout(&self) -> Option<TrackLayout> {
-        match (self.mix_track, self.system_track, self.game_track, self.mic_track) {
-            (true, false, false, false) => Some(TrackLayout::One),
-            (false, true, false, true) => Some(TrackLayout::Two),
-            _ => None,
+impl TrackLayout {
+    pub const ALL: [TrackLayout; 4] = [TrackLayout::One, TrackLayout::Two, TrackLayout::Three, TrackLayout::MixSeparate];
+    pub const CLIP_DEFAULT: TrackLayout = TrackLayout::One;
+    pub const RECORDING_DEFAULT: TrackLayout = TrackLayout::MixSeparate;
+
+    /// The value written to rewind.toml.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrackLayout::One => "one",
+            TrackLayout::Two => "two",
+            TrackLayout::Three => "three",
+            TrackLayout::MixSeparate => "mix_separate",
         }
     }
 
-    pub fn set_layout(&mut self, layout: TrackLayout) {
-        let two = layout == TrackLayout::Two;
-        self.mix_track = !two;
-        self.system_track = two;
-        self.game_track = false;
-        self.mic_track = two;
+    /// Parses `value`, the setting called `key`.
+    fn parse(key: &str, value: &str) -> Result<Self> {
+        let lower = value.to_ascii_lowercase();
+        match TrackLayout::ALL.into_iter().find(|l| l.as_str() == lower) {
+            Some(l) => Ok(l),
+            None => bail!("{key} must be \"one\", \"two\", \"three\" or \"mix_separate\", got {value:?}"),
+        }
+    }
+
+    /// The streams in the file, in file order.
+    pub fn streams(self) -> &'static [AudioStream] {
+        use AudioStream::*;
+        match self {
+            TrackLayout::One => &[Mix],
+            TrackLayout::Two => &[PcSound, Mic],
+            TrackLayout::Three => &[Game, PcSounds, Mic],
+            TrackLayout::MixSeparate => &[Mix, Game, PcSounds, Mic],
+        }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
-    /// Track 1: everything the PC plays plus the mic (what normal players hear).
-    pub mix_track: bool,
-    /// Track 2: the foreground game's audio only (Windows 11 process loopback).
-    pub game_track: bool,
-    /// Track 3: the mic only.
-    pub mic_track: bool,
-    /// Track 4: everything the PC plays, without the mic.
-    pub system_track: bool,
+    /// The tracks of saved replay clips: "one" (the default), "two",
+    /// "three" or "mix_separate". See `TrackLayout`.
+    pub clip_tracks: String,
+    /// The tracks of recordings: "mix_separate" (the default), or any
+    /// other layout.
+    pub recording_tracks: String,
     /// The mic: a Windows endpoint ID (from `IMMDevice::GetId`). Empty
     /// (the default) follows the Windows default recording device.
     pub mic_device: String,
@@ -124,6 +144,40 @@ pub struct AudioConfig {
     pub system_device: String,
     /// The output's friendly name when it was chosen. Display only.
     pub system_device_name: String,
+    /// The per-track switches of 0.2.x settings files. Read, so those files
+    /// still load and their layout carries over to `clip_tracks`, then
+    /// cleared by `Config::from_toml`; never written.
+    #[serde(skip_serializing)]
+    pub mix_track: Option<bool>,
+    #[serde(skip_serializing)]
+    pub game_track: Option<bool>,
+    #[serde(skip_serializing)]
+    pub mic_track: Option<bool>,
+    #[serde(skip_serializing)]
+    pub system_track: Option<bool>,
+}
+
+impl AudioConfig {
+    /// The 0.2.x layout the old switches describe: One (mix only, their
+    /// default) or Two (system and mic). None if they were never set or
+    /// describe another combination.
+    fn legacy_layout(&self) -> Option<TrackLayout> {
+        let old = [self.mix_track, self.game_track, self.mic_track, self.system_track];
+        if old.iter().all(Option::is_none) {
+            return None;
+        }
+        // The 0.2.x defaults: the mix only.
+        match (
+            self.mix_track.unwrap_or(true),
+            self.game_track.unwrap_or(false),
+            self.mic_track.unwrap_or(false),
+            self.system_track.unwrap_or(false),
+        ) {
+            (true, false, false, false) => Some(TrackLayout::One),
+            (false, false, true, true) => Some(TrackLayout::Two),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -167,15 +221,16 @@ impl Default for ReplayConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            // One mixed track: plays the same in any player.
-            mix_track: true,
-            game_track: false,
-            mic_track: false,
-            system_track: false,
+            clip_tracks: TrackLayout::CLIP_DEFAULT.as_str().into(),
+            recording_tracks: TrackLayout::RECORDING_DEFAULT.as_str().into(),
             mic_device: String::new(),
             mic_device_name: String::new(),
             system_device: String::new(),
             system_device_name: String::new(),
+            mix_track: None,
+            game_track: None,
+            mic_track: None,
+            system_track: None,
         }
     }
 }
@@ -200,7 +255,19 @@ impl Default for UpdatesConfig {
 
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(text).context("reading rewind.toml")?;
+        let mut cfg: Config = toml::from_str(text).context("reading rewind.toml")?;
+        // A 0.2.x file: its clip layout carries over if the old switches
+        // describe one; recordings get the new default either way.
+        let a = &mut cfg.audio;
+        let has_clip_tracks = text
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|t| t.get("audio")?.get("clip_tracks").cloned())
+            .is_some();
+        if !has_clip_tracks && let Some(layout) = a.legacy_layout() {
+            a.clip_tracks = layout.as_str().into();
+        }
+        (a.mix_track, a.game_track, a.mic_track, a.system_track) = (None, None, None, None);
         cfg.validate()?;
         Ok(cfg)
     }
@@ -221,6 +288,8 @@ impl Config {
             bail!("replay.seconds must be 5-1800, got {}", self.replay.seconds);
         }
         self.storage()?;
+        self.clip_layout()?;
+        self.recording_layout()?;
         if self.replay.max_ram_mb != 0 && self.replay.max_ram_mb < 64 {
             bail!("replay.max_ram_mb must be 0 (automatic) or at least 64");
         }
@@ -261,12 +330,35 @@ impl Config {
         }
     }
 
+    pub fn clip_layout(&self) -> Result<TrackLayout> {
+        TrackLayout::parse("audio.clip_tracks", &self.audio.clip_tracks)
+    }
+
+    pub fn recording_layout(&self) -> Result<TrackLayout> {
+        TrackLayout::parse("audio.recording_tracks", &self.audio.recording_tracks)
+    }
+
+    /// The audio streams to capture and keep in the replay buffer: every
+    /// stream either layout uses, by index. A layout that doesn't parse
+    /// counts as its default (`validate` rejects it anyway).
+    pub fn audio_streams(&self) -> Vec<AudioStream> {
+        let clip = self.clip_layout().unwrap_or(TrackLayout::CLIP_DEFAULT);
+        let recording = self.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT);
+        let mut all: Vec<AudioStream> = clip.streams().iter().chain(recording.streams()).copied().collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Bytes per second the buffer takes: the video bitrate plus one AAC
+    /// track at ~192 kbps per audio stream kept.
+    fn buffer_bytes_per_second(&self) -> u64 {
+        (self.video.bitrate_mbps as u64 * 1_000_000 + self.audio_streams().len() as u64 * 192_000) / 8
+    }
+
     /// Estimated bytes the replay buffer holds at these settings, in MB.
     pub fn estimated_buffer_mb(&self) -> u64 {
-        let video = self.video.bitrate_mbps as u64 * 1_000_000 / 8 * self.replay.seconds as u64;
-        // Three AAC tracks at ~192 kbps each.
-        let audio = 3 * 192_000 / 8 * self.replay.seconds as u64;
-        (video + audio) / 1_000_000
+        self.buffer_bytes_per_second() * self.replay.seconds as u64 / 1_000_000
     }
 
     /// The RAM the replay buffer may use, in MB, on a PC with
@@ -306,8 +398,7 @@ impl Config {
     /// storage at the average bitrate: `replay.seconds`, or less if the
     /// limit cuts it short (only the RAM limit can).
     pub fn effective_replay_seconds(&self, system_ram_mb: u64) -> u32 {
-        let per_second = (self.video.bitrate_mbps as u64 * 1_000_000 + 3 * 192_000) / 8;
-        let fits = self.buffer_limit_mb(system_ram_mb) * 1_000_000 / per_second.max(1);
+        let fits = self.buffer_limit_mb(system_ram_mb) * 1_000_000 / self.buffer_bytes_per_second().max(1);
         fits.min(self.replay.seconds as u64) as u32
     }
 }
@@ -486,9 +577,7 @@ mod tests {
         assert!(cfg.audio.mic_device.is_empty() && cfg.audio.system_device.is_empty());
         // Settings files from before device selection still load.
         let old = Config::from_toml("[audio]\nmix_track = false\nmic_device = \"\"\n").unwrap();
-        // Mix off with nothing else on matches neither layout.
-        assert_eq!(old.audio.layout(), None);
-        assert!(!old.audio.mix_track && old.audio.system_device.is_empty());
+        assert!(old.audio.system_device.is_empty());
         // A chosen device round-trips, endpoint ID and name both.
         let mut cfg = Config::default();
         cfg.audio.mic_device = "{0.0.1.00000000}.{6f1b2c3d-0000-4000-8000-000000000001}".into();
@@ -540,19 +629,91 @@ mod tests {
     }
 
     #[test]
-    fn track_layouts_round_trip() {
-        let mut a = Config::default().audio;
-        assert_eq!(a.layout(), Some(TrackLayout::One));
-        a.set_layout(TrackLayout::Two);
-        assert_eq!((a.mix_track, a.system_track, a.game_track, a.mic_track), (false, true, false, true));
-        assert_eq!(a.layout(), Some(TrackLayout::Two));
-        a.set_layout(TrackLayout::One);
-        assert_eq!((a.mix_track, a.system_track, a.game_track, a.mic_track), (true, false, false, false));
-        // The old three-track default and 0.2.1's game + mic are custom now.
-        a.game_track = true;
-        a.mic_track = true;
-        assert_eq!(a.layout(), None);
-        a.mix_track = false;
-        assert_eq!(a.layout(), None);
+    fn layouts_map_to_tracks_in_file_order() {
+        use AudioStream::*;
+        let names = |l: TrackLayout| l.streams().iter().map(|s| s.name()).collect::<Vec<_>>();
+        assert_eq!(names(TrackLayout::One), ["Mix"]);
+        assert_eq!(names(TrackLayout::Two), ["PC sound", "Mic"]);
+        assert_eq!(names(TrackLayout::Three), ["Game", "PC sounds", "Mic"]);
+        // File order follows the layout, not the stream indices.
+        assert_eq!(TrackLayout::MixSeparate.streams(), [Mix, Game, PcSounds, Mic]);
+        let indices: Vec<u8> = TrackLayout::MixSeparate.streams().iter().map(|s| s.index()).collect();
+        assert_eq!(indices, [0, 1, 4, 2]);
+        // Every layout with a Mix plays it first.
+        for l in TrackLayout::ALL {
+            assert!(!l.streams().contains(&Mix) || l.streams()[0] == Mix, "{l:?}");
+        }
+        // Stream indices are distinct and match StreamId::Audio.
+        let all: Vec<u8> = AudioStream::ALL.iter().map(|s| s.index()).collect();
+        assert_eq!(all, [0, 1, 2, 3, 4]);
+        assert_eq!(PcSounds.id(), crate::media::StreamId::Audio(4));
+    }
+
+    #[test]
+    fn track_layout_settings() {
+        let cfg = Config::default();
+        assert_eq!(cfg.clip_layout().unwrap(), TrackLayout::One);
+        assert_eq!(cfg.recording_layout().unwrap(), TrackLayout::MixSeparate);
+        for l in TrackLayout::ALL {
+            let mut c = Config::default();
+            c.audio.clip_tracks = l.as_str().into();
+            c.audio.recording_tracks = l.as_str().into();
+            let back = Config::from_toml(&c.to_toml()).unwrap();
+            assert_eq!((back.clip_layout().unwrap(), back.recording_layout().unwrap()), (l, l));
+        }
+        let mixed_case = Config::from_toml("[audio]\nclip_tracks = \"Mix_Separate\"\n").unwrap();
+        assert_eq!(mixed_case.clip_layout().unwrap(), TrackLayout::MixSeparate);
+        assert!(Config::from_toml("[audio]\nclip_tracks = \"four\"\n").is_err());
+        assert!(Config::from_toml("[audio]\nrecording_tracks = \"\"\n").is_err());
+        assert!(Config::from_toml("[audio]\nrecording_tracks = 2\n").is_err(), "not a string");
+        // The old switches are never written.
+        let text = Config::default().to_toml();
+        assert!(!text.contains("_track ") && !text.contains("_track="), "{text}");
+        assert!(text.contains("clip_tracks") && text.contains("recording_tracks"));
+    }
+
+    #[test]
+    fn audio_streams_are_the_union_of_both_layouts() {
+        use AudioStream::*;
+        let mut cfg = Config::default(); // One + Mix + separate
+        assert_eq!(cfg.audio_streams(), [Mix, Game, Mic, PcSounds]);
+        cfg.audio.recording_tracks = "one".into();
+        assert_eq!(cfg.audio_streams(), [Mix]);
+        cfg.audio.clip_tracks = "two".into();
+        assert_eq!(cfg.audio_streams(), [Mix, Mic, PcSound]);
+        cfg.audio.recording_tracks = "three".into();
+        assert_eq!(cfg.audio_streams(), [Game, Mic, PcSound, PcSounds]);
+        cfg.audio.clip_tracks = "mix_separate".into();
+        cfg.audio.recording_tracks = "two".into();
+        assert_eq!(cfg.audio_streams(), AudioStream::ALL);
+        // The buffer estimate counts one AAC track per stream kept.
+        let one = Config::from_toml("[audio]\nrecording_tracks = \"one\"\n").unwrap();
+        let five = cfg;
+        assert_eq!(five.buffer_bytes_per_second(), one.buffer_bytes_per_second() + 4 * 192_000 / 8);
+        assert!(five.estimated_buffer_mb() > one.estimated_buffer_mb());
+    }
+
+    #[test]
+    fn old_track_switches_migrate() {
+        let load = |audio: &str| Config::from_toml(&format!("[audio]\n{audio}")).unwrap();
+        // 0.2.x Two tracks (system + mic) carries over to clips.
+        let two = load("mix_track = false\nsystem_track = true\nmic_track = true\ngame_track = false\n");
+        assert_eq!(two.clip_layout().unwrap(), TrackLayout::Two);
+        assert_eq!(two.recording_layout().unwrap(), TrackLayout::MixSeparate);
+        // 0.2.x One track, written out or left to the old default.
+        assert_eq!(load("mix_track = true\n").clip_layout().unwrap(), TrackLayout::One);
+        // Combinations no layout matches get the defaults.
+        let custom = load("mix_track = true\ngame_track = true\nmic_track = true\n");
+        assert_eq!(custom.clip_layout().unwrap(), TrackLayout::One);
+        assert_eq!(load("mix_track = false\n").clip_layout().unwrap(), TrackLayout::One);
+        // An explicit clip_tracks wins over the old switches.
+        let both = load("clip_tracks = \"three\"\nmix_track = false\nsystem_track = true\nmic_track = true\n");
+        assert_eq!(both.clip_layout().unwrap(), TrackLayout::Three);
+        // The switches are dropped once read, so saving never writes them
+        // and the loaded config equals what it saves.
+        assert_eq!(two.audio.mix_track, None);
+        assert!(!two.to_toml().contains("system_track"));
+        assert_eq!(Config::from_toml(&two.to_toml()).unwrap(), two);
+        assert!(Config::from_toml("[audio]\nmix_track = \"yes\"\n").is_err(), "not a bool");
     }
 }

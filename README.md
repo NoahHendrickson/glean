@@ -5,14 +5,23 @@ An always-on replay buffer and recorder for Windows and NVIDIA GPUs. It sits in 
 It is built to fix three problems with NVIDIA Instant Replay:
 
 - **It never stops recording.** It captures the whole monitor through Windows' own screen capture API, so alt-tab, DRM video, Discord and password managers don't stop the buffer. Protected windows simply record as black.
-- **One track or two.** Settings offers two audio layouts:
-  1. **One track** (the default): the game, other apps and your mic mixed together. It plays the same in any player.
-  2. **Two tracks:** everything the PC plays on track 1 and your mic on track 2. Most players play only track 1 (so without your mic); editors, and Clipster's exports, mix both.
+- **Audio tracks for where the file goes.** Replay clips and recordings each have their own layout in Settings (**Clip audio** and **Recording audio**, or `audio.clip_tracks` and `audio.recording_tracks` in the settings file). Each offers the same four layouts, written in this order:
 
-  The settings file can still turn on any combination of the Mix, PC sound (`system_track`), Game (`game_track`: only the foreground game's audio, via Windows 11 per-process capture) and Mic tracks; the overlay then shows "Custom".
+  | Layout | Tracks in the file | Setting value |
+  |---|---|---|
+  | One track | Mix | `one` (the default for clips) |
+  | Two tracks | PC sound, Mic | `two` |
+  | Three tracks | Game, PC sounds, Mic | `three` |
+  | Mix + separate | Mix, Game, PC sounds, Mic | `mix_separate` (the default for recordings) |
+
+  - **Mix** is everything the output plays plus your mic. **PC sound** is everything the output plays, without the mic. **Game** is only the foreground game (its process tree), and **PC sounds** is everything except the game. **Mic** is the mic alone.
+  - YouTube, Discord and video players use only track 1, so every layout with a Mix puts it first: a recording posted unedited still sounds right. Editors import every track, and Clipster plays only Mix when a file has one.
+  - Game and PC sounds use Windows 11 per-process audio capture, by process ID. It is device-independent, so they ignore the output picked in Settings. With no game detected, PC sounds holds everything.
+  - Untested: if Wave Link (or a similar virtual mixer) routes the game through its own mixer, game sound can also land in PC sounds.
+  - rewind captures and buffers only the tracks the two layouts need. Settings files from 0.2.x (`mix_track`, `system_track` and so on) still load: a Two tracks setup carries over to Clip audio, and recordings get Mix + separate.
 - **The buffer barely touches RAM.** By default it lives in one preallocated file on the SSD that loops in place, with only a small index in RAM (a few MB). If you'd rather not write to the SSD, `replay.storage = "memory"` keeps it all in RAM instead. See [Where the buffer lives](#where-the-buffer-lives).
 
-Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), rewind falls back to HEVC on its own and logs a warning.
+Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), rewind falls back to HEVC on its own and logs a warning. **10-bit color** (`video.ten_bit`) encodes with less banding in smooth or dark gradients. Capture is 8-bit SDR either way; HDR capture is not supported.
 
 **Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what rewind never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
@@ -59,7 +68,7 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
    - replay status, how much is buffered, and a Save clip button;
    - Start/Stop recording with the running time;
    - your recent clips with thumbnails (click to play; right-click to show in folder or delete to the Recycle Bin);
-   - quick settings: bitrate, fps, where the replay buffer lives (SSD or Memory), audio tracks, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and replay length (presets from 30 s to 10 min, or any custom length up to 30 min). Applying them restarts capture, which clears the buffer.
+   - quick settings: bitrate, fps, where the replay buffer lives (SSD or Memory), 10-bit color, the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and replay length (presets from 30 s to 10 min, or any custom length up to 30 min). Applying them restarts capture, which clears the buffer.
 
    The replay buffer's length costs space: about 0.9 GB per minute at 120 Mbps. On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and rewind never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
 
@@ -133,7 +142,7 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
 
 1. **It starts.** The tray icon appears, and the log shows "replay buffer: 120 s on the SSD, ... MB file ... RAM overhead about 5 MB", the GPU, "starting encoder WxH @ 120 fps ... AV1", "NVENC AV1: ... B-frame(s)" (no "using HEVC instead" warning) and "audio: system = ..." and "audio: mic = ..." naming the devices in use. A line "NVENC AV1: a ...-byte buffer ... regrouping" is fine; it records how the driver packs AV1 output.
 2. **A desktop clip.** Move some windows around, then press Alt+F10. You should hear a beep, and a file should appear.
-   - Check it with `ffprobe`: AV1 (`av01`) at native resolution and `avg_frame_rate=120/1`, `color_range=tv`, `color_primaries=bt709`, plus one AAC track named Mix (or PC sound and Mic with Two tracks). `ffmpeg -v error -i clip.mp4 -f null -` should print nothing.
+   - Check it with `ffprobe`: AV1 (`av01`) at native resolution and `avg_frame_rate=120/1`, `color_range=tv`, `color_primaries=bt709`, plus one AAC track named Mix (with the default Clip audio). A recording has Mix, Game, PC sounds and Mic, in that order, with only Mix enabled. `ffmpeg -v error -i clip.mp4 -f null -` should print nothing.
    - Check the colours look right. The encoder is told BT.709, so verify it.
    - The overlay's capture label should end in "· AV1".
 3. **Audio sync.** Clap on camera or mic while a video plays; the clap should line up across tracks and with the picture.
@@ -143,7 +152,7 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
    - a Discord stream
    - your password manager
    - the lock screen
-5. **Game track.** In a borderless game, the Game track should contain only the game, with no Discord or browser.
+5. **Game and PC sounds tracks.** Record in a borderless game with Discord or a browser playing: the Game track should contain only the game, and PC sounds everything but the game. Switch to another game during the recording; both should follow it.
 6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then rewind.
 7. **Recording.** Press Alt+F9, play for a few minutes with an alt-tab in the middle, then press Alt+F9 again. The file should play from start to end with its audio, and the replay buffer should keep working throughout.
 8. **Overlay and the mouse.** In a game's menus, open and close Alt+P a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.
