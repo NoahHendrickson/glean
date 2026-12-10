@@ -36,6 +36,8 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
 | Full-length recording (streamed MP4, any length) | Writer tested against ffmpeg; Windows side compiles, untested |
 | Alt+P overlay (Direct2D panel: status, clips gallery, settings) | Compiles; untested |
 | Tray, hotkeys, notifications, start-with-Windows | Compiles; untested |
+| Self-update (latest.json parsing, version compare, minisign + SHA-256 verification) | Unit-tested, including a real minisign signature |
+| Self-update (WinHTTP download, exe swap, restart) | Compiles; untested |
 | H.264, HDR | Not started |
 
 ## Using it
@@ -60,8 +62,9 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
 
    It takes focus like any window, so press Alt+P or Esc, or click back into the game, to close it.
 4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
-5. Settings live in `%APPDATA%\rewind\rewind.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time rewind starts.
-6. The log is at `%LOCALAPPDATA%\rewind\rewind.log`.
+5. **Updates.** About 30 s after startup and then once a day, rewind quietly checks GitHub for a new version (turn this off in Settings > Updates, or with `updates.check_automatically = false`). When one is out, the overlay header says "Update available", and Settings and the tray menu offer "Update to X.Y.Z". Nothing installs until you click it, and never during a recording. Updating restarts rewind, which clears the replay buffer. rewind must be in a folder your account can write to (not Program Files); it never asks for admin rights.
+6. Settings live in `%APPDATA%\rewind\rewind.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time rewind starts.
+7. The log is at `%LOCALAPPDATA%\rewind\rewind.log`.
 
 Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which rewind will never do.
 
@@ -81,6 +84,22 @@ Tests (any OS; the MP4 round-trip test needs `ffmpeg`/`ffprobe` on PATH):
     cargo test
 
 The NVENC bindings in `src/platform/nvenc_sys.rs` are generated from `third_party/nvenc/nvEncodeAPI.h`. To regenerate them, run `scripts/gen-nvenc-bindings.sh`.
+
+## Releases and updates
+
+To publish a release:
+
+1. Bump `version` in `Cargo.toml`, commit and push.
+2. Run `scripts/release.sh notes.md` (or pass the notes as text: `scripts/release.sh "Fixes audio drift."`).
+
+The script refuses if the tree is dirty, the commit isn't pushed, or the tag `v<version>` already exists. It runs the tests, builds `dist/rewind.exe`, signs it with the minisign key at `~/.config/rewind-release/rewind.key` (trusted comment `rewind <version>`), checks the signature against the public key in `src/update.rs`, writes `dist/latest.json`, and creates the GitHub release with all three files.
+
+How a running rewind updates (`src/update.rs`, `src/platform/updater.rs`):
+
+1. It fetches `https://github.com/NoahHendrickson/rewind/releases/latest/download/latest.json` over HTTPS (WinHTTP, User-Agent `rewind-updater/<version>`).
+2. If that version is newer than its own, it offers the update. On your click it downloads `rewind.exe` (at most 50 MB) and checks it: the SHA-256 must match, the minisign signature must verify against the key built into rewind, and the signature's trusted comment must be exactly `rewind <version>`, so an old signed build can't pose as a new one. Only then is it written to `rewind.exe.new`.
+3. It stops capture, renames the running `rewind.exe` to `rewind.exe.old`, moves `rewind.exe.new` into place, starts it with `--after-update`, and exits. The new version waits up to 10 s for the old one to exit, then deletes `rewind.exe.old`.
+4. If any step fails, the renames are undone and the old version keeps running, with a notice. Every step is logged.
 
 The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in the .exe from `third_party/fonts/` (the Regular, Medium and SemiBold static instances, about 300 KB). It is licensed under the SIL Open Font License 1.1; see `third_party/fonts/OFL.txt`. If it fails to load, the panel falls back to Segoe UI Variable Text, then Segoe UI.
 

@@ -222,6 +222,13 @@ pub enum Id {
     Hotkey(HotkeyField),
     HotkeyReset(HotkeyField),
     ChangeFolder,
+    /// "Check for updates automatically".
+    AutoUpdate,
+    CheckUpdates,
+    /// "Update to X.Y.Z".
+    InstallUpdate,
+    /// "Update available" in the header: shows the Updates section.
+    UpdateLink,
     Apply,
     Revert,
 }
@@ -500,7 +507,13 @@ impl Panel {
         self.items = items;
         let t = self.tab.index();
         self.scroll_max[t] = scroll_max;
-        self.scroll[t] = self.scroll[t].clamp(0.0, scroll_max);
+        let wanted = self.scroll[t];
+        self.scroll[t] = wanted.clamp(0.0, scroll_max);
+        // A scroll past the end (such as "show the Updates section", which
+        // asks for the very bottom) was laid out unclamped: lay out again.
+        if self.scroll[t] != wanted {
+            self.items = self.build(text).0;
+        }
         // Drop focus that points at something no longer on screen, such as
         // a card whose clip was deleted.
         if self.focus.is_some_and(|f| !self.is_present(f)) {
@@ -877,6 +890,16 @@ impl Panel {
                 self.hotkey_error = duplicate_hotkeys(self.settings());
             }
             Id::ChangeFolder => out.push(Effect::PickFolder),
+            Id::AutoUpdate => self.edit(|c| c.updates.check_automatically = !c.updates.check_automatically),
+            Id::CheckUpdates => out.push(Effect::Send(Action::CheckForUpdates)),
+            Id::InstallUpdate => out.push(Effect::Send(Action::InstallUpdate)),
+            Id::UpdateLink => {
+                self.switch_tab(Tab::Settings, &mut out);
+                // The Updates section is last: scroll to the end (layout
+                // clamps it). Focus is deliberately not moved to "Update to
+                // X.Y.Z", so a stray Enter can't start an install.
+                self.scroll[Tab::Settings.index()] = f32::MAX;
+            }
             Id::Apply => self.apply(&mut out),
             Id::Revert => {
                 self.draft = None;
@@ -908,7 +931,12 @@ impl Panel {
         }
         match cfg.validate() {
             Ok(()) => {
-                self.status = Some(Status::Info("Applied. The replay buffer is restarting.".into()));
+                let note = if self.model.settings.needs_capture_restart(&cfg) {
+                    "Applied. The replay buffer is restarting."
+                } else {
+                    "Applied."
+                };
+                self.status = Some(Status::Info(note.into()));
                 self.hotkey_error = None;
                 self.draft = Some(cfg.clone());
                 out.push(Effect::Send(Action::ApplySettings(Box::new(cfg))));

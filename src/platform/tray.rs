@@ -5,6 +5,7 @@
 //! Windows hotkey API; nothing hooks the keyboard.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use windows::Win32::Foundation::{
@@ -28,19 +29,31 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MB_ICONHAND, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-    WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
+    WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::app::{self, App, SaveResult};
 use super::overlay::{Action, Model, Overlay};
+use super::updater;
 use crate::config::{Hotkey, Key};
+use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SAVED: u32 = WM_APP + 2;
 const WM_OVERLAY_ACTION: u32 = WM_APP + 3;
+/// An update check finished on its worker thread.
+const WM_UPDATE_CHECKED: u32 = WM_APP + 4;
+/// An update download finished (verified, or failed).
+const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 5;
+
+/// The background update check: first about 30 s after startup, so it
+/// never competes with starting capture, then once a day.
+const TIMER_UPDATE_CHECK: usize = 1;
+const FIRST_CHECK_MS: u32 = 30_000;
+const CHECK_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
 
 const HK_SAVE: i32 = 1;
 const HK_RECORD: i32 = 2;
@@ -55,6 +68,7 @@ const ID_LOG: usize = 6;
 const ID_EXIT: usize = 7;
 const ID_RECORD: usize = 8;
 const ID_OVERLAY: usize = 9;
+const ID_UPDATE: usize = 10;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("rewind");
@@ -69,15 +83,23 @@ impl Drop for Instance {
     }
 }
 
-/// Returns None if another rewind is already running.
-pub fn single_instance() -> Result<Option<Instance>> {
-    unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\rewind-replay-buffer"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+/// Returns None if another rewind is already running. With a `wait`, keeps
+/// trying for that long first: right after an update, the previous version
+/// is still exiting and holds the lock for a moment.
+pub fn single_instance(wait: Duration) -> Result<Option<Instance>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        unsafe {
+            let h = CreateMutexW(None, true, w!("Local\\rewind-replay-buffer"))?;
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Ok(Some(Instance(h)));
+            }
             let _ = CloseHandle(h);
+        }
+        if Instant::now() >= deadline {
             return Ok(None);
         }
-        Ok(Some(Instance(h)))
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -100,7 +122,9 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
 }
 
-pub fn run(app: App) -> Result<()> {
+/// Runs the tray until Exit. `updated` is true when this process was just
+/// installed by an update, so it says so once.
+pub fn run(app: App, updated: bool) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = w!("rewind_tray");
@@ -133,6 +157,12 @@ pub fn run(app: App) -> Result<()> {
         });
         add_icon(hwnd)?;
         register_hotkeys(hwnd);
+        if updated {
+            notify(hwnd, "rewind updated", &format!("Now running rewind {CURRENT_VERSION}."), false);
+        }
+        // Checks run only if enabled when the timer fires, so turning them
+        // on or off needs no timer changes.
+        SetTimer(Some(hwnd), TIMER_UPDATE_CHECK, FIRST_CHECK_MS, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -412,6 +442,8 @@ fn overlay_action(hwnd: HWND, action: Action) {
         }
         Action::SuspendHotkeys(false) => register_hotkeys(hwnd),
         Action::OpenClipsFolder => open_clips_folder(),
+        Action::CheckForUpdates => check_for_updates(hwnd, false),
+        Action::InstallUpdate => install_update(hwnd),
         Action::ApplySettings(cfg) => {
             match with_state(|st| st.app.apply_settings(*cfg)) {
                 Some(Ok(())) => {
@@ -429,6 +461,139 @@ fn overlay_action(hwnd: HWND, action: Action) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Updates. Checks and downloads run on worker threads and post their results
+// back here; the swap itself runs on this thread, after capture has stopped.
+
+/// Posts a boxed result to the tray window, from any thread.
+fn post_boxed<T: Send + 'static>(target: isize, msg: u32, value: T) {
+    let boxed = Box::into_raw(Box::new(value));
+    unsafe {
+        if PostMessageW(Some(HWND(target as _)), msg, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+            drop(Box::from_raw(boxed));
+        }
+    }
+}
+
+/// Starts a check on a worker thread, unless one is already running.
+/// `background` checks are the timed ones: they only run when enabled, and
+/// stay quiet (no notification) whatever they find.
+fn check_for_updates(hwnd: HWND, background: bool) {
+    let started = with_state(|st| {
+        if background && !st.app.cfg.updates.check_automatically {
+            return false;
+        }
+        st.app.update.begin_check()
+    });
+    if started != Some(true) {
+        return;
+    }
+    log::info!("update: checking{}", if background { " (scheduled)" } else { "" });
+    let target = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+        let result = updater::check().map_err(|e| {
+            log::warn!("update: check failed: {e:#}");
+            format!("{e}")
+        });
+        post_boxed(target, WM_UPDATE_CHECKED, result);
+    });
+    if let Err(e) = spawned {
+        with_state(|st| st.app.update.finish_check(Err(format!("{e}"))));
+    }
+}
+
+/// "Update to X.Y.Z" was clicked: check the folder, then download and
+/// verify on a worker thread. The install follows in `install_downloaded`.
+fn install_update(hwnd: HWND) {
+    let Some(blocker) = with_state(|st| st.app.update_blocker()) else { return };
+    if let Some(why) = blocker {
+        update_failed(hwnd, why);
+        return;
+    }
+    let paths = match updater::Paths::current() {
+        Ok(p) => p,
+        Err(e) => return update_failed(hwnd, format!("{e:#}")),
+    };
+    if let Err(e) = paths.check_writable() {
+        return update_failed(hwnd, format!("{e}"));
+    }
+    let Some(Some(release)) = with_state(|st| st.app.update.begin_download()) else { return };
+    log::info!("update: installing {} was requested", release.version);
+    let target = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("update-download".into()).spawn(move || {
+        let result = updater::download(&release, &paths).map(|()| (release, paths)).map_err(|e| {
+            log::error!("update: download failed: {e:#}");
+            format!("{e}")
+        });
+        post_boxed(target, WM_UPDATE_DOWNLOADED, result);
+    });
+    if let Err(e) = spawned {
+        update_failed(hwnd, format!("{e}"));
+    }
+}
+
+type Downloaded = std::result::Result<(Release, updater::Paths), String>;
+
+/// The download is verified: stop capture, swap the exe, start the new one
+/// and quit. Any failure puts everything back and leaves this version
+/// running.
+fn install_downloaded(hwnd: HWND, result: Downloaded) {
+    let (release, paths) = match result {
+        Ok(r) => r,
+        Err(e) => return update_failed(hwnd, e),
+    };
+    with_state(|st| st.app.update.download_finished());
+    // A recording may have started while the download ran. The verified
+    // file stays, so clicking Update again doesn't download it again.
+    if let Some(Some(why)) = with_state(|st| st.app.update_blocker()) {
+        return update_failed(hwnd, why);
+    }
+    // Close the overlay first, outside any state borrow (closing can send
+    // messages). It can't close while the folder picker is up.
+    let overlay = with_state(|st| st.overlay.take()).flatten();
+    if let Some(mut o) = overlay {
+        o.close();
+        if o.is_open() {
+            with_state(|st| st.overlay = Some(o));
+            return update_failed(hwnd, "close the folder picker, then click Update again".into());
+        }
+    }
+    match with_state(|st| st.app.stop_capture_for_update()) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return update_failed(hwnd, format!("{e:#}")),
+        None => return,
+    }
+    log::info!("update: installing {}", release.version);
+    match updater::swap_and_launch(&paths) {
+        Ok(()) => {
+            // Let go of the hotkeys now; the new version registers them once
+            // this one has exited.
+            for id in [HK_SAVE, HK_RECORD, HK_OVERLAY] {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(hwnd), id);
+                }
+            }
+            unsafe { PostQuitMessage(0) };
+        }
+        Err(e) => {
+            log::error!("update: install failed: {e:#}");
+            if let Some(Err(e)) = with_state(|st| st.app.resume_capture()) {
+                log::error!("update: restarting capture failed: {e:#}");
+                with_state(|st| st.app.notice = Some(format!("Capture didn't restart after the failed update: {e:#}")));
+            }
+            update_failed(hwnd, format!("{e:#}"));
+        }
+    }
+}
+
+/// An install didn't go ahead: show why in the overlay and as a
+/// notification (the user asked for it, so this isn't noise).
+fn update_failed(hwnd: HWND, reason: String) {
+    log::warn!("update: not installed: {}", reason.replace('\n', " "));
+    with_state(|st| st.app.update.install_failed(reason.clone()));
+    notify(hwnd, "Update not installed", &reason.replace('\n', " "), true);
+}
+
 fn open_clips_folder() {
     if let Some(dir) = with_state(|st| st.app.output_dir()) {
         app::open_folder(&dir);
@@ -436,9 +601,10 @@ fn open_clips_folder() {
 }
 
 fn show_menu(hwnd: HWND) {
-    let Some((paused, recording, save_key, record_key, overlay_key)) = with_state(|st| {
+    let Some((paused, recording, save_key, record_key, overlay_key, update)) = with_state(|st| {
         let h = st.app.cfg.hotkeys.clone();
-        (st.app.paused(), st.app.is_recording(), h.save_clip, h.record, h.overlay)
+        let update = st.app.update.available.as_ref().map(|r| (r.version.clone(), st.app.update.busy()));
+        (st.app.paused(), st.app.is_recording(), h.save_clip, h.record, h.overlay, update)
     }) else {
         return;
     };
@@ -457,6 +623,12 @@ fn show_menu(hwnd: HWND) {
         item(if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING }, ID_AUTOSTART, "Start with Windows");
         item(MF_STRING, ID_SETTINGS, "Edit settings file");
         item(MF_STRING, ID_LOG, "Open log");
+        if let Some((version, busy)) = update {
+            // Greyed while recording: an update never interrupts one.
+            let flags = if recording || busy { MF_STRING | MF_GRAYED } else { MF_STRING };
+            let label = if recording { format!("Update to {version} (after recording)") } else { format!("Update to {version}") };
+            item(flags, ID_UPDATE, &label);
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(MF_STRING, ID_EXIT, "Exit");
         let mut pt = POINT::default();
@@ -495,6 +667,7 @@ fn command(hwnd: HWND, id: usize) {
                 app::open_in_notepad(&f);
             }
         }
+        ID_UPDATE => install_update(hwnd),
         ID_EXIT => unsafe { PostQuitMessage(0) },
         _ => {}
     }
@@ -542,6 +715,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_OVERLAY_ACTION => {
             let action = unsafe { Box::from_raw(lparam.0 as *mut Action) };
             overlay_action(hwnd, *action);
+            LRESULT(0)
+        }
+        WM_UPDATE_CHECKED => {
+            let result = unsafe { Box::from_raw(lparam.0 as *mut std::result::Result<Option<Release>, String>) };
+            // Quiet either way: the overlay and the tray menu show the
+            // result; nothing pops up.
+            with_state(|st| st.app.update.finish_check(*result));
+            LRESULT(0)
+        }
+        WM_UPDATE_DOWNLOADED => {
+            let result = unsafe { Box::from_raw(lparam.0 as *mut Downloaded) };
+            install_downloaded(hwnd, *result);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_UPDATE_CHECK => {
+            // After the first, once a day (re-arming replaces the timer).
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_UPDATE_CHECK, CHECK_EVERY_MS, None);
+            }
+            check_for_updates(hwnd, true);
             LRESULT(0)
         }
         _ => {

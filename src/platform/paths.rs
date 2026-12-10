@@ -58,6 +58,7 @@ const HEADER: &str = "\
 # audio.system_device  output to record, as an endpoint ID; empty = Windows default
 # hotkeys.*           save_clip / record / overlay, e.g. \"Alt+F10\", \"Ctrl+Shift+S\"
 # output.folder        where clips are saved
+# updates.check_automatically  look for a new version at startup and daily; installs only on your click
 
 ";
 

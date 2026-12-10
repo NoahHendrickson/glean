@@ -32,6 +32,7 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
 | Detect that a game is running | `GetForegroundWindow` and `GetWindowRect` compared to the monitor, plus a Toolhelp32 snapshot for the .exe name | Discord game activity, Game Bar |
 | Start at login | A per-user `HKCU\...\Run` entry | Most tray apps |
 | Overlay panel (Alt+P) | A normal, opaque focused popup window, created on demand and destroyed on close | Discord, Spotify, Steam's own windows, any app you alt-tab to |
+| Check for and install updates | An HTTPS request to GitHub through WinHTTP. On your click it replaces its own `rewind.exe`, in its own folder, as the current user, then restarts itself. No elevation, no service, no scheduled task, and never during a recording | Discord, Spotify, OBS and most tray apps' self-updaters |
 
 ## Review checklist for every change
 

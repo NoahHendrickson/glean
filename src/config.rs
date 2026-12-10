@@ -16,6 +16,7 @@ pub struct Config {
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
     pub output: OutputConfig,
+    pub updates: UpdatesConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -85,6 +86,13 @@ pub struct OutputConfig {
     pub folder: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// Look for a new version about 30 s after startup and then once a day.
+    /// Updates are only ever installed when you click "Update".
+    pub check_automatically: bool,
+}
 
 impl Default for VideoConfig {
     fn default() -> Self {
@@ -124,6 +132,12 @@ impl Default for OutputConfig {
     }
 }
 
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check_automatically: true }
+    }
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self> {
         let cfg: Config = toml::from_str(text).context("reading rewind.toml")?;
@@ -159,6 +173,14 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Whether going from these settings to `new` means restarting capture
+    /// (and clearing the replay buffer). Only the update settings can
+    /// change without a restart.
+    pub fn needs_capture_restart(&self, new: &Config) -> bool {
+        let same_but_updates = Config { updates: self.updates.clone(), ..new.clone() };
+        same_but_updates != *self
     }
 
     pub fn codec(&self) -> Result<VideoCodec> {
@@ -344,6 +366,26 @@ mod tests {
         cfg.audio.system_device_name = "Speakers (Realtek(R) Audio)".into();
         assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
         assert!(Config::from_toml("[audio]\nsystem_devic = \"x\"\n").is_err(), "typo");
+    }
+
+    #[test]
+    fn update_settings() {
+        // On by default, and settings files from before updates still load.
+        assert!(Config::default().updates.check_automatically);
+        assert!(Config::from_toml("[video]\nfps = 60\n").unwrap().updates.check_automatically);
+        let off = Config::from_toml("[updates]\ncheck_automatically = false\n").unwrap();
+        assert!(!off.updates.check_automatically);
+        assert_eq!(Config::from_toml(&off.to_toml()).unwrap(), off);
+        assert!(Config::from_toml("[updates]\ncheck_automaticaly = false\n").is_err(), "typo");
+        assert!(Config::from_toml("[updates]\ncheck_automatically = \"yes\"\n").is_err(), "not a bool");
+
+        // Turning checks on or off doesn't restart capture; anything else does.
+        let base = Config::default();
+        assert!(!base.needs_capture_restart(&base));
+        assert!(!base.needs_capture_restart(&off));
+        let mut faster = off.clone();
+        faster.video.fps = 60;
+        assert!(base.needs_capture_restart(&faster));
     }
 
     #[test]

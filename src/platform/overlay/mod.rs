@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::update::UpdateState;
 
 mod dialogs;
 mod format;
@@ -75,6 +76,9 @@ pub struct Model {
     /// "System audio" and "Microphone" pickers. Listed when the overlay
     /// opens and refreshed every few seconds, not on every model.
     pub audio_devices: AudioDevices,
+    /// Update checks: the last result, work in progress, and the update on
+    /// offer, if any.
+    pub update: UpdateState,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +100,11 @@ pub enum Action {
     /// before any window) don't fire instead of being captured. Always
     /// followed by a `false`, at the latest when the overlay closes.
     SuspendHotkeys(bool),
+    /// Look for a new version now (the "Check for updates" button).
+    CheckForUpdates,
+    /// Download, verify and install the offered update, then restart
+    /// rewind. Only ever sent from a click on "Update to X.Y.Z".
+    InstallUpdate,
     /// The window was destroyed (closed itself or was closed). The app
     /// drops its handle; ignore it if a newer overlay is already open.
     Closed,

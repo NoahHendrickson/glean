@@ -20,6 +20,7 @@ use super::panel::{DeviceKind, FPS_CHOICES, HotkeyField, Id, LENGTH_PRESETS, Pan
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
+use crate::update::Tone;
 
 pub struct Item {
     pub rect: Rect,
@@ -343,6 +344,16 @@ impl Panel {
         let close = Rect::new(w - PAD - 32.0, 16.0, 32.0, 32.0);
         b.push(close, Some(Id::Close), true, Kind::IconButton { icon: Icon::Close, framed: false });
 
+        // A quiet link when a check found a new version; it leads to the
+        // Updates section, where the update is installed.
+        let mut chips_end = close.x - GRID;
+        if let Some(release) = &self.model.update.available {
+            let (bw, kind) = button(text, &format!("Update available: {}", release.version), None, ButtonStyle::Link, None, None);
+            let link = Rect::new(close.x - GRID - bw, 16.0, bw, 32.0);
+            b.push(link, Some(Id::UpdateLink), true, kind);
+            chips_end = link.x - GRID;
+        }
+
         let mut x = PAD + title_w + 2.0 * GRID;
         for (dot, parts) in self.chips() {
             let parts: Vec<(String, Color, f32)> = parts
@@ -355,7 +366,7 @@ impl Panel {
             let content: f32 = parts.iter().map(|p| p.2).sum::<f32>() + 6.0 * (parts.len().saturating_sub(1)) as f32;
             let width = 10.0 + dot.map_or(0.0, |_| DOT + 6.0) + content + 10.0;
             // Chips that don't fit are dropped whole rather than squashed.
-            if x + width > close.x - GRID {
+            if x + width > chips_end {
                 break;
             }
             b.push(Rect::new(x, 18.0, width, 28.0), None, true, Kind::Chip { dot, parts });
@@ -740,6 +751,8 @@ impl Panel {
         b.push(Rect::new(path_x + path_w + 2.0, y + GRID, bw, CONTROL_H), Some(Id::ChangeFolder), true, kind);
         y += ROW_H;
 
+        y = self.build_updates(b, text, y);
+
         let content_h = y + GRID - viewport.y;
         let scroll_max = (content_h - viewport.h).max(0.0);
         b.unscrolled();
@@ -777,6 +790,92 @@ impl Panel {
             b.label(Rect { x, w: nw, ..row }, note, Font::Caption, Align::Leading, TEXT_TERTIARY);
         }
         scroll_max
+    }
+
+    /// About and Updates: the version, the automatic check toggle, and the
+    /// check and install buttons with their status. Returns the y below.
+    fn build_updates(&self, b: &mut Builder, text: &Text, mut y: f32) -> f32 {
+        let (w, _) = self.size;
+        let cx = CONTROL_X;
+        let control_w = (w - PAD - cx).max(0.0);
+        let cfg = self.settings();
+        let update = &self.model.update;
+        let row_label = |b: &mut Builder, y: f32, s: &str| {
+            b.label(Rect::new(PAD, y, LABEL_W - GRID, ROW_H), s, Font::Body, Align::Leading, TEXT_SECONDARY);
+        };
+        let line = |b: &mut Builder, y: &mut f32, s: String, color: Color| {
+            b.label(Rect::new(cx, *y, control_w, 16.0), s, Font::Caption, Align::Leading, color);
+            *y += 16.0;
+        };
+
+        row_label(b, y, "About");
+        let version = format!("rewind {}", crate::update::CURRENT_VERSION);
+        b.label(Rect::new(cx, y, control_w, ROW_H), version, Font::Control, Align::Leading, TEXT);
+        y += ROW_H;
+
+        // The automatic check is a setting like the others: Apply saves it
+        // (without restarting capture).
+        row_label(b, y, "Updates");
+        let label = "Check automatically";
+        let tw = TOGGLE_W + GRID + text.measure(label, Font::Control);
+        b.push(
+            Rect::new(cx, y + GRID, tw, CONTROL_H),
+            Some(Id::AutoUpdate),
+            true,
+            Kind::Toggle { label: label.into(), on: cfg.updates.check_automatically },
+        );
+        let help_x = cx + tw + 2.0 * GRID;
+        b.label(
+            Rect::new(help_x, y, (w - PAD - help_x).max(0.0), ROW_H),
+            "Once at startup and once a day. Nothing installs until you click Update.",
+            Font::Caption,
+            Align::Leading,
+            TEXT_TERTIARY,
+        );
+        y += ROW_H;
+
+        // [Update to X.Y.Z] [Check for updates]  status
+        let mut x = cx;
+        let recording = self.model.recording.is_some();
+        if let Some(release) = &update.available {
+            let (bw, kind) = button(text, &format!("Update to {}", release.version), None, ButtonStyle::Primary, None, None);
+            let enabled = !recording && !update.busy();
+            b.push(Rect::new(x, y + GRID, bw, CONTROL_H), Some(Id::InstallUpdate), enabled, kind);
+            x += bw + GRID;
+        }
+        let (bw, kind) = button(text, "Check for updates", None, ButtonStyle::Secondary, None, None);
+        b.push(Rect::new(x, y + GRID, bw, CONTROL_H), Some(Id::CheckUpdates), !update.busy(), kind);
+        x += bw + 2.0 * GRID;
+        if let Some((status, tone)) = update.status_line() {
+            let color = match tone {
+                Tone::Normal => TEXT_SECONDARY,
+                Tone::Good => ACCENT_TEXT,
+                Tone::Error => RED,
+            };
+            b.label(Rect::new(x, y, (w - PAD - x).max(0.0), ROW_H), status, Font::Caption, Align::Leading, color);
+        }
+        y += ROW_H - 6.0;
+
+        let details = update.error_details();
+        for d in &details {
+            line(b, &mut y, d.to_string(), AMBER);
+        }
+        if let Some(release) = &update.available {
+            if let Some(summary) = release.summary() {
+                line(b, &mut y, format!("What's new: {summary}"), TEXT_SECONDARY);
+            }
+            if recording {
+                line(b, &mut y, "Stop the recording to update. rewind never updates during a recording.".into(), AMBER);
+            } else {
+                line(
+                    b,
+                    &mut y,
+                    "Updating restarts rewind, which clears the replay buffer. Save a clip first if you need it.".into(),
+                    TEXT_TERTIARY,
+                );
+            }
+        }
+        y + 6.0
     }
 
     /// The RAM estimate under the replay length, recomputed from the draft.

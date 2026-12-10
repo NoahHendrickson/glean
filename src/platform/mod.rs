@@ -8,6 +8,7 @@ mod audio;
 mod capture;
 mod clock;
 mod game;
+mod http;
 mod logger;
 mod nvenc;
 #[allow(clippy::all)]
@@ -16,7 +17,10 @@ mod overlay;
 mod paths;
 mod thumbs;
 mod tray;
+mod updater;
 mod video;
+
+use std::time::Duration;
 
 use anyhow::Result;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -33,10 +37,21 @@ pub fn run() -> Result<()> {
     logger::init(&dirs.log_file);
     log::info!("rewind {} starting", env!("CARGO_PKG_VERSION"));
 
-    let Some(_instance) = tray::single_instance()? else {
+    // Started by the previous version at the end of an update: it is
+    // exiting now, so wait for it to let go of the single-instance lock.
+    let after_update = std::env::args().skip(1).any(|a| a == crate::update::AFTER_UPDATE_ARG);
+    let wait = if after_update {
+        log::info!("started by an update; waiting for the previous version to exit");
+        Duration::from_secs(10)
+    } else {
+        Duration::ZERO
+    };
+    let Some(_instance) = tray::single_instance(wait)? else {
         log::info!("already running; exiting");
         return Ok(());
     };
+    // Only now, holding the lock, is it safe to delete what an update left.
+    updater::clean_up(after_update);
 
     let cfg = paths::load_or_create_config(&dirs.config_file)?;
     log::info!(
@@ -52,7 +67,7 @@ pub fn run() -> Result<()> {
     );
 
     let app = app::App::start(cfg, dirs)?;
-    let result = tray::run(app);
+    let result = tray::run(app, after_update);
     log::info!("rewind stopped");
     result
 }

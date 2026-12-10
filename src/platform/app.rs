@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -31,6 +31,7 @@ use crate::config::Config;
 use crate::media::{AudioParams, HNS_PER_SECOND};
 use crate::mux::{Clip, Mp4Recorder, mp4_duration, write_mp4};
 use crate::ring::ReplayRing;
+use crate::update::UpdateState;
 
 /// The capture threads for one configuration. Settings changes stop it and
 /// start a new one.
@@ -101,6 +102,11 @@ pub struct App {
     pub notice: Option<String>,
     /// Hotkeys another app already owns.
     pub hotkey_notice: Option<String>,
+    /// Clip saves still writing on their worker threads. An update waits
+    /// for them, since it exits the process.
+    saves_in_flight: Arc<AtomicUsize>,
+    /// Update checks and the offered update, for the overlay and tray.
+    pub update: UpdateState,
 }
 
 /// Result of a background save, delivered back to the UI thread.
@@ -123,6 +129,8 @@ impl App {
             durations: HashMap::new(),
             notice,
             hotkey_notice: None,
+            saves_in_flight: Arc::new(AtomicUsize::new(0)),
+            update: UpdateState::default(),
         })
     }
 
@@ -136,8 +144,10 @@ impl App {
         }
     }
 
-    fn shared(&self) -> &Arc<Shared> {
-        &self.engine.as_ref().expect("engine running").shared
+    /// The running engine's shared state. None only while capture is
+    /// stopped for an update (or a settings change that failed to restart).
+    fn shared(&self) -> Option<&Arc<Shared>> {
+        self.engine.as_ref().map(|e| &e.shared)
     }
 
     fn game_name(&self) -> String {
@@ -173,13 +183,26 @@ impl App {
     /// Save the replay buffer. Snapshotting and writing happen on a worker
     /// thread; `done` runs there when finished.
     pub fn save_clip(&mut self, done: impl FnOnce(SaveResult) + Send + 'static) {
-        let shared = self.shared().clone();
+        let Some(shared) = self.shared().cloned() else {
+            done(Err("capture isn't running".into()));
+            return;
+        };
         let seconds = self.cfg.replay.seconds as i64;
         let path = self.new_path("");
         let audio = self.audio_tracks();
         *shared.thumbnail.lock().unwrap() = Some(self.thumbnail_path(&path));
         self.clip_cache = None;
+        let in_flight = self.saves_in_flight.clone();
+        in_flight.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
+            // Counted down however this thread ends.
+            struct Done(Arc<AtomicUsize>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _done = Done(in_flight);
             // Audio runs ~150 ms behind video (capture margin + encoder), so
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
@@ -216,7 +239,7 @@ impl App {
     pub fn is_recording(&mut self) -> bool {
         // The video thread ends a recording itself on a resolution change or
         // encoder restart, and the writer ends it on a write error.
-        if self.recording.is_some() && !self.shared().recording() {
+        if self.recording.is_some() && !self.shared().is_some_and(|s| s.recording()) {
             if let Some(Err(e)) = self.stop_recording() {
                 self.notice = Some(format!("Recording stopped: {e:#}"));
             }
@@ -246,7 +269,9 @@ impl App {
     }
 
     fn start_recording(&mut self) -> Result<()> {
-        let shared = self.shared().clone();
+        let Some(shared) = self.shared().cloned() else {
+            bail!("capture isn't running");
+        };
         let Some(video) = shared.video.lock().unwrap().clone() else {
             bail!("capture hasn't started yet");
         };
@@ -298,11 +323,11 @@ impl App {
     }
 
     pub fn paused(&self) -> bool {
-        self.shared().paused.load(Ordering::Relaxed)
+        self.shared().is_some_and(|s| s.paused.load(Ordering::Relaxed))
     }
 
     pub fn set_paused(&mut self, paused: bool) {
-        let shared = self.shared();
+        let Some(shared) = self.shared() else { return };
         shared.paused.store(paused, Ordering::Relaxed);
         if paused {
             shared.ring.lock().unwrap().clear();
@@ -313,6 +338,14 @@ impl App {
     /// Save new settings to disk and restart capture with them.
     pub fn apply_settings(&mut self, cfg: Config) -> Result<()> {
         cfg.validate()?;
+        // Only the update settings changed: save them, keep capturing.
+        if self.engine.is_some() && !self.cfg.needs_capture_restart(&cfg) {
+            paths::save_config(&self.dirs.config_file, &cfg)?;
+            self.notice = replay_fit_notice(&cfg);
+            self.cfg = cfg;
+            log::info!("settings applied (no capture restart)");
+            return Ok(());
+        }
         let output = PathBuf::from(paths::expand(&cfg.output.folder));
         std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
         self.stop_recording();
@@ -340,6 +373,42 @@ impl App {
         self.output = output;
         self.clip_cache = None;
         log::info!("settings applied");
+        Ok(())
+    }
+
+    /// Why an update can't be installed right now, if it can't: a
+    /// recording is running, or a clip is still being written.
+    pub fn update_blocker(&mut self) -> Option<String> {
+        if self.is_recording() {
+            return Some("a recording is running. Stop it, then click Update again".into());
+        }
+        if self.saves_in_flight.load(Ordering::SeqCst) > 0 {
+            return Some("a clip is still being saved. Click Update again in a moment".into());
+        }
+        None
+    }
+
+    /// Stops capture before the exe is replaced. Refuses while a recording
+    /// runs or a clip is saving: an update never cuts either short.
+    pub fn stop_capture_for_update(&mut self) -> Result<()> {
+        if let Some(why) = self.update_blocker() {
+            bail!("{why}");
+        }
+        // Reap a recording that already ended on its own.
+        self.stop_recording();
+        if let Some(e) = self.engine.take() {
+            e.stop();
+        }
+        log::info!("update: capture stopped");
+        Ok(())
+    }
+
+    /// Starts capture again after an update that didn't go ahead.
+    pub fn resume_capture(&mut self) -> Result<()> {
+        if self.engine.is_none() {
+            self.engine = Some(Engine::start(&self.cfg)?);
+            log::info!("update: capture restarted");
+        }
         Ok(())
     }
 
@@ -390,14 +459,19 @@ impl App {
     /// Everything the overlay shows.
     pub fn model(&mut self) -> Model {
         let recording = self.is_recording();
-        let shared = self.shared().clone();
-        let (buffered, bytes) = {
-            let ring = shared.ring.lock().unwrap();
-            (ring.span().max(0), ring.bytes())
-        };
-        let capture_label = match &*shared.video.lock().unwrap() {
-            Some(v) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
-            None => "Starting capture".into(),
+        let (buffered, bytes, capture_label) = match self.shared() {
+            Some(shared) => {
+                let (buffered, bytes) = {
+                    let ring = shared.ring.lock().unwrap();
+                    (ring.span().max(0), ring.bytes())
+                };
+                let label = match &*shared.video.lock().unwrap() {
+                    Some(v) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
+                    None => "Starting capture".into(),
+                };
+                (buffered, bytes, label)
+            }
+            None => (0, 0, "Capture stopped".into()),
         };
         let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap().as_ref().map(|g| g.name.clone()));
         Model {
@@ -422,6 +496,7 @@ impl App {
                 (!all.is_empty()).then(|| all.join("\n"))
             },
             audio_devices: self.audio_devices(),
+            update: self.update.clone(),
         }
     }
 

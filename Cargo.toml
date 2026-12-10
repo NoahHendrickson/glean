@@ -8,7 +8,10 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 log = "0.4.35"
+minisign-verify = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 toml = "1.2.3"
 
 [target."cfg(windows)".dependencies]
@@ -36,6 +39,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Com",
