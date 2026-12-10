@@ -664,7 +664,7 @@ impl Panel {
         let help_x = cx + seg_w + 2.0 * GRID;
         let help = match layout {
             Some(TrackLayout::One) => "Game, other apps and your mic, mixed together.",
-            Some(TrackLayout::Two) => "The game on track 1, your mic on track 2.",
+            Some(TrackLayout::Two) => "Everything the PC plays on track 1, your mic on track 2.",
             None => "Custom tracks from rewind.toml.",
         };
         b.label(Rect::new(help_x, y, (w - PAD - help_x).max(0.0), ROW_H), help, Font::Caption, Align::Leading, TEXT_TERTIARY);
@@ -674,11 +674,16 @@ impl Panel {
             Some(TrackLayout::Two) => line(
                 b,
                 &mut y,
-                "Players play only the game track; editors mix both. Discord and music aren't recorded.".into(),
+                "Players play only track 1, without your mic; editors mix both.".into(),
                 TEXT_TERTIARY,
             ),
             None => {
-                let names: Vec<&str> = [(cfg.audio.mix_track, "Mix"), (cfg.audio.game_track, "Game"), (cfg.audio.mic_track, "Mic")]
+                let names: Vec<&str> = [
+                    (cfg.audio.mix_track, "Mix"),
+                    (cfg.audio.system_track, "PC sound"),
+                    (cfg.audio.game_track, "Game"),
+                    (cfg.audio.mic_track, "Mic"),
+                ]
                     .into_iter()
                     .filter_map(|(on, n)| on.then_some(n))
                     .collect();

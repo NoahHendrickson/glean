@@ -75,8 +75,10 @@ impl ReplayStorage {
 pub enum TrackLayout {
     /// One track with the game, other apps and the mic mixed together.
     One,
-    /// The game on track 1 and the mic on track 2, for editing. Players
-    /// play only the first; editors (and Clipster's exports) mix both.
+    /// Everything the PC plays on track 1 and the mic on track 2, for
+    /// editing. Players play only the first; editors (and Clipster's
+    /// exports) mix both. Track 1 is the same sound as One without the mic,
+    /// so it is never silent the way a game-only track is on the desktop.
     Two,
 }
 
@@ -84,9 +86,9 @@ impl AudioConfig {
     /// The layout these tracks match, or `None` for another combination
     /// (set by hand in rewind.toml).
     pub fn layout(&self) -> Option<TrackLayout> {
-        match (self.mix_track, self.game_track, self.mic_track) {
-            (true, false, false) => Some(TrackLayout::One),
-            (false, true, true) => Some(TrackLayout::Two),
+        match (self.mix_track, self.system_track, self.game_track, self.mic_track) {
+            (true, false, false, false) => Some(TrackLayout::One),
+            (false, true, false, true) => Some(TrackLayout::Two),
             _ => None,
         }
     }
@@ -94,7 +96,8 @@ impl AudioConfig {
     pub fn set_layout(&mut self, layout: TrackLayout) {
         let two = layout == TrackLayout::Two;
         self.mix_track = !two;
-        self.game_track = two;
+        self.system_track = two;
+        self.game_track = false;
         self.mic_track = two;
     }
 }
@@ -108,6 +111,8 @@ pub struct AudioConfig {
     pub game_track: bool,
     /// Track 3: the mic only.
     pub mic_track: bool,
+    /// Track 4: everything the PC plays, without the mic.
+    pub system_track: bool,
     /// The mic: a Windows endpoint ID (from `IMMDevice::GetId`). Empty
     /// (the default) follows the Windows default recording device.
     pub mic_device: String,
@@ -166,6 +171,7 @@ impl Default for AudioConfig {
             mix_track: true,
             game_track: false,
             mic_track: false,
+            system_track: false,
             mic_device: String::new(),
             mic_device_name: String::new(),
             system_device: String::new(),
@@ -538,13 +544,15 @@ mod tests {
         let mut a = Config::default().audio;
         assert_eq!(a.layout(), Some(TrackLayout::One));
         a.set_layout(TrackLayout::Two);
-        assert_eq!((a.mix_track, a.game_track, a.mic_track), (false, true, true));
+        assert_eq!((a.mix_track, a.system_track, a.game_track, a.mic_track), (false, true, false, true));
         assert_eq!(a.layout(), Some(TrackLayout::Two));
         a.set_layout(TrackLayout::One);
-        assert_eq!((a.mix_track, a.game_track, a.mic_track), (true, false, false));
-        // The old three-track default is a custom combination now.
+        assert_eq!((a.mix_track, a.system_track, a.game_track, a.mic_track), (true, false, false, false));
+        // The old three-track default and 0.2.1's game + mic are custom now.
         a.game_track = true;
         a.mic_track = true;
+        assert_eq!(a.layout(), None);
+        a.mix_track = false;
         assert_eq!(a.layout(), None);
     }
 }

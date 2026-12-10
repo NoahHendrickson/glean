@@ -13,7 +13,7 @@
 //! plugging it back in works.
 //!
 //! Track 0 = system + mic (what normal players hear), track 1 = game only,
-//! track 2 = mic only.
+//! track 2 = mic only, track 3 = system only (everything but the mic).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -486,7 +486,9 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         log::error!("audio disabled: {e:#}");
         return;
     }
-    let make = || -> Result<[AacEncoder; 3]> { Ok([AacEncoder::new()?, AacEncoder::new()?, AacEncoder::new()?]) };
+    let make = || -> Result<[AacEncoder; 4]> {
+        Ok([AacEncoder::new()?, AacEncoder::new()?, AacEncoder::new()?, AacEncoder::new()?])
+    };
     let mut encoders = match make() {
         Ok(e) => e,
         Err(e) => {
@@ -545,9 +547,9 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         }
 
         // Only captures some track uses are opened: system audio feeds Mix
-        // alone, the mic feeds Mix and Mic. An input never opened stays
-        // silent.
-        if cfg.audio.mix_track {
+        // and the system track, the mic feeds Mix and Mic. An input never
+        // opened stays silent.
+        if cfg.audio.mix_track || cfg.audio.system_track {
             system.poll(|| system_choice.open(&notices.system));
         }
         if cfg.audio.mix_track || cfg.audio.mic_track {
@@ -579,14 +581,15 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             let sys = system.frame(k);
             let mic_pcm = mic.frame(k);
             let game_pcm = game_in.frame(k);
-            let mut mix = sys;
+            let mut mix = sys.clone();
             mix_into(&mut mix, &mic_pcm);
             let pts = k * FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
 
-            let tracks: [(u8, bool, &[i16]); 3] = [
+            let tracks: [(u8, bool, &[i16]); 4] = [
                 (0, cfg.audio.mix_track, &mix),
                 (1, cfg.audio.game_track, &game_pcm),
                 (2, cfg.audio.mic_track, &mic_pcm),
+                (3, cfg.audio.system_track, &sys),
             ];
             for (i, (track, enabled, pcm)) in tracks.into_iter().enumerate() {
                 if !enabled {

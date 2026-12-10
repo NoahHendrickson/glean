@@ -2,7 +2,7 @@
 name = "rewind"
 description = "Always-on, low-overhead replay buffer for Windows"
 license = "MIT"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 
 [dependencies]

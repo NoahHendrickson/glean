@@ -7,9 +7,9 @@ It is built to fix three problems with NVIDIA Instant Replay:
 - **It never stops recording.** It captures the whole monitor through Windows' own screen capture API, so alt-tab, DRM video, Discord and password managers don't stop the buffer. Protected windows simply record as black.
 - **One track or two.** Settings offers two audio layouts:
   1. **One track** (the default): the game, other apps and your mic mixed together. It plays the same in any player.
-  2. **Two tracks:** the game's own audio on track 1 (Windows 11 per-process capture, so no Discord or music) and your mic on track 2. Most players play only track 1; editors, and Clipster's exports, mix both.
+  2. **Two tracks:** everything the PC plays on track 1 and your mic on track 2. Most players play only track 1 (so without your mic); editors, and Clipster's exports, mix both.
 
-  The settings file can still turn on any combination of the Mix, Game and Mic tracks; the overlay then shows "Custom".
+  The settings file can still turn on any combination of the Mix, PC sound (`system_track`), Game (`game_track`: only the foreground game's audio, via Windows 11 per-process capture) and Mic tracks; the overlay then shows "Custom".
 - **The buffer barely touches RAM.** By default it lives in one preallocated file on the SSD that loops in place, with only a small index in RAM (a few MB). If you'd rather not write to the SSD, `replay.storage = "memory"` keeps it all in RAM instead. See [Where the buffer lives](#where-the-buffer-lives).
 
 Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), rewind falls back to HEVC on its own and logs a warning.
@@ -133,7 +133,7 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
 
 1. **It starts.** The tray icon appears, and the log shows "replay buffer: 120 s on the SSD, ... MB file ... RAM overhead about 5 MB", the GPU, "starting encoder WxH @ 120 fps ... AV1", "NVENC AV1: ... B-frame(s)" (no "using HEVC instead" warning) and "audio: system = ..." and "audio: mic = ..." naming the devices in use. A line "NVENC AV1: a ...-byte buffer ... regrouping" is fine; it records how the driver packs AV1 output.
 2. **A desktop clip.** Move some windows around, then press Alt+F10. You should hear a beep, and a file should appear.
-   - Check it with `ffprobe`: AV1 (`av01`) at native resolution and `avg_frame_rate=120/1`, `color_range=tv`, `color_primaries=bt709`, plus one AAC track named Mix (or Game and Mic with Two tracks). `ffmpeg -v error -i clip.mp4 -f null -` should print nothing.
+   - Check it with `ffprobe`: AV1 (`av01`) at native resolution and `avg_frame_rate=120/1`, `color_range=tv`, `color_primaries=bt709`, plus one AAC track named Mix (or PC sound and Mic with Two tracks). `ffmpeg -v error -i clip.mp4 -f null -` should print nothing.
    - Check the colours look right. The encoder is told BT.709, so verify it.
    - The overlay's capture label should end in "· AV1".
 3. **Audio sync.** Clap on camera or mic while a video plays; the clap should line up across tracks and with the picture.

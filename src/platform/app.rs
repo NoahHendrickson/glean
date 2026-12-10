@@ -299,8 +299,12 @@ impl App {
     fn audio_tracks(&self) -> Vec<(u8, AudioParams)> {
         let mut audio = Vec::new();
         let track = |name: &str| AudioParams { sample_rate: 48_000, channels: 2, name: name.into() };
+        // File order: whichever track should play by default comes first.
         if self.cfg.audio.mix_track {
             audio.push((0u8, track("Mix")));
+        }
+        if self.cfg.audio.system_track {
+            audio.push((3u8, track("PC sound")));
         }
         if self.cfg.audio.game_track {
             audio.push((1u8, track("Game")));
