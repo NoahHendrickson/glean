@@ -2,6 +2,8 @@
 //!
 //! - Settings: `%APPDATA%\rewind\rewind.toml` (created with defaults on first run)
 //! - Log: `%LOCALAPPDATA%\rewind\rewind.log`
+//! - Replay buffer file (SSD mode): `%LOCALAPPDATA%\rewind\replay.buf`,
+//!   deleted when rewind closes it, even after a crash
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,8 @@ pub struct Dirs {
     pub log_file: PathBuf,
     /// Gallery thumbnails, one JPEG per clip.
     pub thumbs: PathBuf,
+    /// The replay buffer's file when it lives on the SSD.
+    pub replay_buffer: PathBuf,
 }
 
 impl Dirs {
@@ -29,6 +33,7 @@ impl Dirs {
             config_file: roaming.join("rewind.toml"),
             log_file: local.join("rewind.log"),
             thumbs: local.join("thumbs"),
+            replay_buffer: local.join("replay.buf"),
         })
     }
 }
@@ -49,10 +54,12 @@ const HEADER: &str = "\
 #
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
-# video.bitrate_mbps   target bitrate; RAM used is about bitrate x replay.seconds / 8
+# video.bitrate_mbps   target bitrate; the buffer holds about bitrate x replay.seconds / 8
 # video.ten_bit        10-bit encode (AV1 Main 10-bit, HEVC Main10)
 # video.monitor        0 = primary, 1.. = other monitors
 # replay.seconds       how much history the buffer keeps
+# replay.storage       \"disk\" (default): a fixed-size file on the SSD, few MB of RAM; \"memory\": all in RAM
+# replay.max_ram_mb    RAM cap when the buffer is in RAM (memory mode or a fallback); 0 = automatic
 # audio.*_track        mix = everything, game = foreground game only, mic = mic only
 # audio.mic_device     mic endpoint ID (pick it in the overlay); empty = Windows default
 # audio.system_device  output to record, as an endpoint ID; empty = Windows default

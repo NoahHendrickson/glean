@@ -20,6 +20,7 @@ use super::panel::{DeviceKind, FPS_CHOICES, HotkeyField, Id, LENGTH_PRESETS, Pan
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
+use crate::config::ReplayStorage;
 use crate::update::Tone;
 
 pub struct Item {
@@ -401,7 +402,7 @@ impl Panel {
                 vec![
                     ("Replay".to_string(), TEXT_SECONDARY),
                     (format!("On · {} of {}", format::clock(m.buffered), format::clock(m.buffer_max)), TEXT),
-                    // RAM the buffer holds right now.
+                    // What the buffer holds right now, in RAM or on the SSD.
                     (format::bytes(m.buffer_bytes), TEXT_TERTIARY),
                 ],
             ));
@@ -588,7 +589,7 @@ impl Panel {
         let help_x = up.right() + 2.0 * GRID;
         b.label(
             Rect::new(help_x, y, (w - PAD - help_x).max(0.0), ROW_H),
-            "Higher is sharper in fast motion and uses more RAM.",
+            "Higher is sharper in fast motion and needs a bigger buffer.",
             Font::Caption,
             Align::Leading,
             TEXT_TERTIARY,
@@ -628,6 +629,27 @@ impl Panel {
         }
         if let Some(e) = &self.length_error {
             line(b, &mut y, e.clone(), RED);
+        }
+        y += 6.0;
+
+        // Replay buffer storage: SSD or RAM, with what the running buffer
+        // is doing below.
+        row_label(b, y, ROW_H, "Replay buffer");
+        let storage = cfg.storage().unwrap_or(ReplayStorage::Disk);
+        let choices = [(ReplayStorage::Disk, "SSD"), (ReplayStorage::Memory, "Memory")]
+            .into_iter()
+            .map(|(s, label)| (Id::Storage(s), label.to_string(), storage == s))
+            .collect();
+        let seg_w = segmented(b, text, cx, y + GRID, choices);
+        let help_x = cx + seg_w + 2.0 * GRID;
+        let help = match storage {
+            ReplayStorage::Disk => "A fixed-size file on the SSD. Uses only a few MB of RAM.",
+            ReplayStorage::Memory => "Kept in RAM. Nothing is written to the SSD.",
+        };
+        b.label(Rect::new(help_x, y, (w - PAD - help_x).max(0.0), ROW_H), help, Font::Caption, Align::Leading, TEXT_TERTIARY);
+        y += ROW_H - 6.0;
+        if let Some((s, color)) = self.storage_line() {
+            line(b, &mut y, s, color);
         }
         y += 6.0;
 
@@ -878,11 +900,38 @@ impl Panel {
         y + 6.0
     }
 
-    /// The RAM estimate under the replay length, recomputed from the draft.
+    /// The running buffer, e.g. "Replay buffer: SSD (2.8 GB file) · 14.2 GB
+    /// written today, 3.1 GB this session", or its RAM size in memory mode.
+    fn storage_line(&self) -> Option<(String, Color)> {
+        let s = &self.model.storage;
+        if !s.running {
+            return None;
+        }
+        let written = format!(
+            "{} written today, {} this session",
+            format::bytes(s.written_today),
+            format::bytes(s.written_session)
+        );
+        Some(if s.on_disk {
+            (format!("Replay buffer: SSD ({} file) \u{b7} {written}", format::bytes(s.size_bytes)), TEXT_SECONDARY)
+        } else if s.fallback {
+            (format!("Replay buffer: Memory (up to {}) while the SSD can't be used", format::bytes(s.size_bytes)), AMBER)
+        } else if s.written_session > 0 {
+            (format!("Replay buffer: Memory (up to {}) \u{b7} {written}", format::bytes(s.size_bytes)), TEXT_SECONDARY)
+        } else {
+            (format!("Replay buffer: Memory (up to {})", format::bytes(s.size_bytes)), TEXT_SECONDARY)
+        })
+    }
+
+    /// The buffer estimate under the replay length, recomputed from the draft.
     fn ram_lines(&self) -> Vec<(String, Color)> {
         let cfg = self.settings();
         let ram = self.model.system_ram_mb;
         let estimate = format::megabytes(cfg.estimated_buffer_mb());
+        if cfg.storage().is_ok_and(|s| s == ReplayStorage::Disk) {
+            let file = format::megabytes(cfg.disk_buffer_mb());
+            return vec![(format!("Holds about {estimate}, in a {file} file on the SSD."), TEXT_SECONDARY)];
+        }
         if ram == 0 {
             return vec![(format!("Uses about {estimate} of RAM."), TEXT_SECONDARY)];
         }

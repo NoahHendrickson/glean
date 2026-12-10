@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, Hotkey};
+use crate::config::{Config, Hotkey, ReplayStorage};
 
 use super::format::{self, Mods};
 use super::render::Text;
@@ -213,6 +213,8 @@ pub enum Id {
     BitrateUp,
     Length(u32),
     LengthCustom,
+    /// "SSD" or "Memory" for the replay buffer.
+    Storage(ReplayStorage),
     TenBit,
     Track(Track),
     /// A device picker's button.
@@ -869,6 +871,7 @@ impl Panel {
                     self.length_edit = Some(String::new());
                 }
             }
+            Id::Storage(storage) => self.edit(|c| c.replay.storage = storage.as_str().into()),
             Id::TenBit => self.edit(|c| c.video.ten_bit = !c.video.ten_bit),
             Id::Track(t) => self.edit(|c| t.toggle(c)),
             Id::Device(kind) => {

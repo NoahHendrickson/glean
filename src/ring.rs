@@ -1,24 +1,65 @@
-//! The replay ring: encoded packets for every stream, kept in RAM for the
-//! last N seconds. Eviction happens a whole video GOP at a time so the oldest
-//! retained video packet is always a keyframe. A clip is a cheap snapshot
-//! (payloads are reference-counted, never copied).
+//! The replay ring: the last N seconds of encoded packets for every stream.
+//! Eviction happens a whole video GOP at a time so the oldest retained video
+//! packet is always a keyframe. A clip is a cheap snapshot.
+//!
+//! The ring is generic over its entries so the same eviction and clip rules
+//! serve both buffers: in RAM the entries are the packets themselves
+//! (payloads reference-counted, never copied); on the SSD they are index
+//! entries pointing into the buffer file (see `disk_ring`).
 
 use std::collections::VecDeque;
 
 use crate::media::{Packet, StreamId};
 
+/// What the ring needs to know about an entry.
+pub trait RingEntry: Clone {
+    fn stream(&self) -> StreamId;
+    /// Presentation time, HNS.
+    fn pts(&self) -> i64;
+    fn duration(&self) -> i64;
+    fn keyframe(&self) -> bool;
+    /// Payload bytes.
+    fn size(&self) -> usize;
+    /// Where the payload starts in a disk buffer's byte stream. Entries
+    /// below the ring's floor are about to be overwritten and are evicted.
+    /// RAM entries are all at 0 and the floor stays 0, so it never applies.
+    fn pos(&self) -> u64 {
+        0
+    }
+}
+
+impl RingEntry for Packet {
+    fn stream(&self) -> StreamId {
+        self.stream
+    }
+    fn pts(&self) -> i64 {
+        self.pts
+    }
+    fn duration(&self) -> i64 {
+        self.duration
+    }
+    fn keyframe(&self) -> bool {
+        self.keyframe
+    }
+    fn size(&self) -> usize {
+        self.data.len()
+    }
+}
+
 #[derive(Debug)]
-pub struct ReplayRing {
-    packets: VecDeque<Packet>,
+pub struct ReplayRing<E: RingEntry = Packet> {
+    packets: VecDeque<E>,
     max_duration: i64,
     max_bytes: usize,
     bytes: usize,
     /// Max of pts + duration over everything pushed.
     newest_end: i64,
+    /// Entries with `pos()` below this must go (disk buffers only).
+    floor: u64,
 }
 
-impl ReplayRing {
-    /// `max_duration` in HNS; `max_bytes` is a hard RAM cap on payload bytes.
+impl<E: RingEntry> ReplayRing<E> {
+    /// `max_duration` in HNS; `max_bytes` is a hard cap on payload bytes.
     pub fn new(max_duration: i64, max_bytes: usize) -> Self {
         Self {
             packets: VecDeque::new(),
@@ -26,6 +67,7 @@ impl ReplayRing {
             max_bytes,
             bytes: 0,
             newest_end: i64::MIN,
+            floor: 0,
         }
     }
 
@@ -51,39 +93,55 @@ impl ReplayRing {
     /// Retained span from the oldest packet to the newest packet's end, HNS.
     pub fn span(&self) -> i64 {
         match self.packets.front() {
-            Some(front) => self.newest_end - front.pts,
+            Some(front) => self.newest_end - front.pts(),
             None => 0,
         }
     }
 
-    pub fn push(&mut self, packet: Packet) {
+    pub fn push(&mut self, packet: E) {
         // Video packets arrive in decode order, which with B-frames is not
         // pts order, so track the max instead of the last.
-        self.newest_end = self.newest_end.max(packet.pts + packet.duration);
+        self.newest_end = self.newest_end.max(packet.pts() + packet.duration());
         self.bytes += packet.size();
         self.packets.push_back(packet);
         self.evict();
     }
 
+    /// Raise the floor: entries whose payload starts below `floor` are
+    /// evicted, whole GOPs at a time like any other eviction.
+    pub fn set_floor(&mut self, floor: u64) {
+        if floor > self.floor {
+            self.floor = floor;
+            self.evict();
+        }
+    }
+
+    fn below_floor(&self) -> bool {
+        self.packets.front().is_some_and(|p| p.pos() < self.floor)
+    }
+
+    fn pop_front(&mut self) {
+        if let Some(p) = self.packets.pop_front() {
+            self.bytes -= p.size();
+        }
+    }
+
     /// Drop whole GOPs from the front while the remainder still covers
-    /// `max_duration`, or while over the byte cap.
+    /// `max_duration`, while over the byte cap, or while the front is below
+    /// the floor.
     fn evict(&mut self) {
-        loop {
-            // Index of the second video keyframe; everything before it is
-            // the oldest GOP (plus audio interleaved with it).
-            let Some(cut) = self.second_keyframe_index() else {
-                break;
-            };
-            let cut_pts = self.packets[cut].pts;
+        // Index of the second video keyframe; everything before it is the
+        // oldest GOP (plus audio interleaved with it).
+        while let Some(cut) = self.second_keyframe_index() {
+            let cut_pts = self.packets[cut].pts();
             let span_after = self.newest_end - cut_pts;
             let over_time = span_after >= self.max_duration;
             let over_bytes = self.bytes > self.max_bytes;
-            if !(over_time || over_bytes) {
+            if !(over_time || over_bytes || self.below_floor()) {
                 break;
             }
             for _ in 0..cut {
-                let p = self.packets.pop_front().expect("cut is in range");
-                self.bytes -= p.size();
+                self.pop_front();
             }
             // Audio packets that were pushed after the cut keyframe but carry
             // earlier timestamps are now older than the oldest video; drop
@@ -92,11 +150,40 @@ impl ReplayRing {
         }
         // Without a second keyframe we can't drop a GOP. Before any video
         // has arrived, bound audio-only buffering by time.
-        if !self.packets.iter().any(|p| p.stream == StreamId::Video) {
+        if !self.packets.iter().any(|p| p.stream() == StreamId::Video) {
             let limit = self.newest_end - self.max_duration;
-            while self.packets.front().is_some_and(|p| p.pts < limit) {
-                let p = self.packets.pop_front().expect("front exists");
-                self.bytes -= p.size();
+            while self.packets.front().is_some_and(|p| p.pts() < limit) {
+                self.pop_front();
+            }
+        }
+        // The floor is a hard limit: data below it is being overwritten.
+        // Only a buffer holding less than one GOP gets here; drop entries
+        // one by one, then up to the next keyframe so a clip still starts
+        // on one.
+        if self.below_floor() {
+            while self.below_floor() {
+                self.pop_front();
+            }
+            match self.packets.iter().position(|p| p.stream() == StreamId::Video && p.keyframe()) {
+                Some(k) => {
+                    let pts = self.packets[k].pts();
+                    for _ in 0..k {
+                        self.pop_front();
+                    }
+                    self.drop_audio_before(pts);
+                }
+                None => {
+                    let before = self.bytes;
+                    let mut removed = 0usize;
+                    self.packets.retain(|p| {
+                        let video = p.stream() == StreamId::Video;
+                        if video {
+                            removed += p.size();
+                        }
+                        !video
+                    });
+                    self.bytes = before - removed;
+                }
             }
         }
     }
@@ -104,7 +191,7 @@ impl ReplayRing {
     fn second_keyframe_index(&self) -> Option<usize> {
         let mut seen_first = false;
         for (i, p) in self.packets.iter().enumerate() {
-            if p.stream == StreamId::Video && p.keyframe {
+            if p.stream() == StreamId::Video && p.keyframe() {
                 if seen_first {
                     return Some(i);
                 }
@@ -115,25 +202,22 @@ impl ReplayRing {
     }
 
     fn drop_audio_before(&mut self, pts: i64) {
-        let before = self.packets.len();
         let mut removed = 0usize;
         self.packets.retain(|p| {
-            let drop = matches!(p.stream, StreamId::Audio(_)) && p.pts + p.duration <= pts;
+            let drop = matches!(p.stream(), StreamId::Audio(_)) && p.pts() + p.duration() <= pts;
             if drop {
                 removed += p.size();
             }
             !drop
         });
-        if self.packets.len() != before {
-            self.bytes -= removed;
-        }
+        self.bytes -= removed;
     }
 
-    /// Packets for a clip covering (at least) the last `duration` HNS, starting
-    /// on a video keyframe. Returns packets in arrival (decode) order.
+    /// Entries for a clip covering (at least) the last `duration` HNS, starting
+    /// on a video keyframe. Returns entries in arrival (decode) order.
     /// If less than `duration` is buffered, returns everything from the first
     /// keyframe.
-    pub fn snapshot(&self, duration: i64) -> Vec<Packet> {
+    pub fn snapshot(&self, duration: i64) -> Vec<E> {
         if self.packets.is_empty() {
             return Vec::new();
         }
@@ -141,10 +225,10 @@ impl ReplayRing {
         // Latest keyframe at or before want_start; else the earliest keyframe.
         let mut start: Option<(usize, i64)> = None;
         for (i, p) in self.packets.iter().enumerate() {
-            if p.stream == StreamId::Video && p.keyframe {
+            if p.stream() == StreamId::Video && p.keyframe() {
                 match start {
-                    None => start = Some((i, p.pts)),
-                    Some(_) if p.pts <= want_start => start = Some((i, p.pts)),
+                    None => start = Some((i, p.pts())),
+                    Some(_) if p.pts() <= want_start => start = Some((i, p.pts())),
                     Some(_) => break,
                 }
             }
@@ -154,12 +238,12 @@ impl ReplayRing {
         };
         let mut out = Vec::new();
         for (i, p) in self.packets.iter().enumerate() {
-            match p.stream {
+            match p.stream() {
                 StreamId::Video if i >= start_idx => out.push(p.clone()),
                 // Audio is interleaved by arrival, not strictly by pts, so
                 // select it by time instead of index. Keep a frame that
                 // straddles the start; the muxer trims it with an edit list.
-                StreamId::Audio(_) if p.pts + p.duration > start_pts => out.push(p.clone()),
+                StreamId::Audio(_) if p.pts() + p.duration() > start_pts => out.push(p.clone()),
                 _ => {}
             }
         }
@@ -271,7 +355,79 @@ mod tests {
 
     #[test]
     fn empty_ring_snapshot_is_empty() {
-        let ring = ReplayRing::new(HNS_PER_SECOND, usize::MAX);
+        let ring: ReplayRing = ReplayRing::new(HNS_PER_SECOND, usize::MAX);
         assert!(ring.snapshot(HNS_PER_SECOND).is_empty());
+    }
+
+    /// An index entry that sits at a byte position, like the disk ring's.
+    #[derive(Clone)]
+    struct At(Packet, u64);
+
+    impl RingEntry for At {
+        fn stream(&self) -> StreamId {
+            self.0.stream
+        }
+        fn pts(&self) -> i64 {
+            self.0.pts
+        }
+        fn duration(&self) -> i64 {
+            self.0.duration
+        }
+        fn keyframe(&self) -> bool {
+            self.0.keyframe
+        }
+        fn size(&self) -> usize {
+            self.0.size()
+        }
+        fn pos(&self) -> u64 {
+            self.1
+        }
+    }
+
+    #[test]
+    fn floor_evicts_whole_gops() {
+        let mut ring: ReplayRing<At> = ReplayRing::new(60 * HNS_PER_SECOND, usize::MAX);
+        let mut pos = 0u64;
+        for i in 0..600 {
+            let p = video(i, 120);
+            let n = p.size() as u64;
+            ring.push(At(p, pos));
+            pos += n;
+        }
+        assert_eq!(ring.len(), 600);
+        // A floor inside the second GOP drops the first two GOPs whole.
+        ring.set_floor(130 * 1000);
+        let front = ring.packets.front().unwrap();
+        assert!(front.keyframe() && front.pos() >= 130 * 1000, "front at {}", front.pos());
+        assert_eq!(front.pts(), 240 * FRAME);
+        assert_eq!(ring.bytes(), ring.len() * 1000);
+        // Lowering it again does nothing.
+        ring.set_floor(0);
+        assert_eq!(ring.packets.front().unwrap().pts(), 240 * FRAME);
+    }
+
+    #[test]
+    fn floor_inside_the_only_gop_trims_to_a_keyframe() {
+        let mut ring: ReplayRing<At> = ReplayRing::new(60 * HNS_PER_SECOND, usize::MAX);
+        let mut pos = 0u64;
+        for i in 0..200 {
+            let p = video(i, 120);
+            let n = p.size() as u64;
+            ring.push(At(p, pos));
+            pos += n;
+        }
+        // Inside the last GOP: no second keyframe to cut at, and no keyframe
+        // after the floor, so the partial GOP goes too rather than leave a
+        // clip that can't start on a keyframe.
+        ring.set_floor(150 * 1000);
+        assert!(ring.packets.iter().all(|p| p.pos() >= 150 * 1000));
+        assert!(ring.is_empty() && ring.bytes() == 0);
+        assert!(ring.snapshot(HNS_PER_SECOND).is_empty());
+        // The next keyframe starts a clean buffer.
+        for i in 240..250 {
+            ring.push(At(video(i, 120), pos));
+            pos += 1000;
+        }
+        assert_eq!(ring.snapshot(HNS_PER_SECOND).len(), 10);
     }
 }

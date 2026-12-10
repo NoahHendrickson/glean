@@ -22,16 +22,21 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::audio::{AudioDevices, AudioNotices};
+use super::disk;
 use super::game::Game;
-use super::overlay::{ClipEntry, Model};
+use super::overlay::{ClipEntry, Model, StorageInfo};
 use super::paths::{self, Dirs};
 use super::video::Shared;
 use super::{audio, video};
-use crate::config::Config;
+use crate::config::{Config, ReplayStorage};
+use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::media::{AudioParams, HNS_PER_SECOND};
 use crate::mux::{Clip, Mp4Recorder, mp4_duration, write_mp4};
-use crate::ring::ReplayRing;
+use crate::replay::{ReplayBuffer, read_clip};
 use crate::update::UpdateState;
+
+/// The write totals are logged this often.
+const SUMMARY_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// The capture threads for one configuration. Settings changes stop it and
 /// start a new one.
@@ -41,18 +46,65 @@ struct Engine {
     /// A chosen audio device that couldn't be opened.
     audio_notices: Arc<AudioNotices>,
     threads: Vec<JoinHandle<()>>,
+    /// The SSD buffer file to (re)create, when the SSD was chosen.
+    disk: Option<DiskTarget>,
+}
+
+/// An engine's SSD buffer: where its file goes and how big it is.
+#[derive(Clone)]
+struct DiskTarget {
+    path: PathBuf,
+    bytes: u64,
+    max_duration: i64,
+}
+
+impl DiskTarget {
+    /// Create the file and its ring. Call with `disk::creation_lock` held.
+    fn open(&self, stats: &Arc<WriteStats>) -> Result<(DiskRing, usize)> {
+        disk::open(&self.path, self.bytes, self.max_duration, stats.clone())
+    }
 }
 
 impl Engine {
-    fn start(cfg: &Config) -> Result<Self> {
+    fn start(cfg: &Config, dirs: &Dirs, stats: &Arc<WriteStats>) -> Result<Self> {
         let ram = system_ram_mb();
         let limit_mb = cfg.buffer_ram_limit_mb(ram);
-        log::info!("replay buffer: {} s, RAM limit {limit_mb} MB of {ram} MB", cfg.replay.seconds);
-        let shared = Arc::new(Shared::new(ReplayRing::new(
-            // One extra GOP so a full-length clip can still start on a keyframe.
-            (cfg.replay.seconds as i64 + 2) * HNS_PER_SECOND,
-            limit_mb as usize * 1_000_000,
-        )));
+        let ram_limit = limit_mb as usize * 1_000_000;
+        // One extra GOP so a full-length clip can still start on a keyframe.
+        let max_duration = (cfg.replay.seconds as i64 + 2) * HNS_PER_SECOND;
+        let (buffer, disk) = match cfg.storage()? {
+            ReplayStorage::Memory => {
+                log::info!("replay buffer: {} s in RAM, RAM limit {limit_mb} MB of {ram} MB", cfg.replay.seconds);
+                (ReplayBuffer::in_memory(max_duration, ram_limit), None)
+            }
+            ReplayStorage::Disk => {
+                let target = DiskTarget {
+                    path: dirs.replay_buffer.clone(),
+                    bytes: file_bytes(cfg.disk_buffer_mb(), BLOCK),
+                    max_duration,
+                };
+                let opened = {
+                    let _creating = disk::creation_lock();
+                    target.open(stats)
+                };
+                let buffer = match opened {
+                    Ok((ring, sector)) => {
+                        log_disk_buffer(cfg, &target, sector);
+                        ReplayBuffer::on_disk(max_duration, ram_limit, ring)
+                    }
+                    Err(e) => {
+                        let reason = format!("{e:#}");
+                        log::warn!(
+                            "replay buffer: can't use the SSD ({reason}); {} s in RAM instead, RAM limit {limit_mb} MB of {ram} MB",
+                            cfg.replay.seconds
+                        );
+                        ReplayBuffer::disk_unavailable(max_duration, ram_limit, &reason, Instant::now())
+                    }
+                };
+                (buffer, Some(target))
+            }
+        };
+        let shared = Arc::new(Shared::new(buffer));
         let game = Arc::new(Mutex::new(None));
         let audio_notices = Arc::new(AudioNotices::default());
         let mut threads = Vec::new();
@@ -66,7 +118,7 @@ impl Engine {
                 std::thread::Builder::new().name("audio".into()).spawn(move || audio::run(cfg, shared, game, notices))?,
             );
         }
-        Ok(Self { shared, game, audio_notices, threads })
+        Ok(Self { shared, game, audio_notices, threads, disk })
     }
 
     fn stop(self) {
@@ -75,7 +127,59 @@ impl Engine {
         for t in self.threads {
             let _ = t.join();
         }
+        // Close the buffer file, so the next engine can create it again.
+        let _creating = disk::creation_lock();
+        self.shared.ring.lock().unwrap().shutdown();
     }
+
+    /// If the SSD was chosen but the buffer is in RAM, and a minute has
+    /// passed since the last try, create the file again on a worker thread
+    /// and hand it to the buffer, which switches over once it is full.
+    fn retry_disk(&self, stats: &Arc<WriteStats>) {
+        let Some(target) = self.disk.clone() else { return };
+        if !self.shared.ring.lock().unwrap().begin_disk_retry(Instant::now()) {
+            return;
+        }
+        let (shared, stats) = (self.shared.clone(), stats.clone());
+        let spawned = std::thread::Builder::new().name("replay-disk-retry".into()).spawn(move || {
+            // Held until the ring is installed or closed, so a capture
+            // restart can't create the file meanwhile.
+            let _creating = disk::creation_lock();
+            let result = target.open(&stats);
+            let mut buffer = shared.ring.lock().unwrap();
+            match result {
+                Ok((ring, _)) if shared.stop.load(Ordering::Relaxed) => {
+                    drop(buffer);
+                    ring.shutdown();
+                }
+                Ok((ring, _)) => buffer.disk_retry_ready(ring),
+                Err(e) => buffer.disk_retry_failed(&format!("{e:#}"), Instant::now()),
+            }
+        });
+        if let Err(e) = spawned {
+            self.shared.ring.lock().unwrap().disk_retry_failed(&format!("starting a thread: {e}"), Instant::now());
+        }
+    }
+}
+
+/// The startup line for an SSD buffer: its size, and the RAM it costs.
+fn log_disk_buffer(cfg: &Config, target: &DiskTarget, sector: usize) {
+    // Video frames plus three AAC tracks at 48 kHz, 1024 samples a frame.
+    let entries_per_second = cfg.video.fps as u64 + 3 * 48_000 / 1024;
+    let index = entries_per_second * (cfg.replay.seconds as u64 + 2) * std::mem::size_of::<DiskEntry>() as u64;
+    // The staging block plus up to two kept for reuse.
+    let blocks = 3 * BLOCK as u64;
+    log::info!(
+        "replay buffer: {} s on the SSD, {} MB file {} ({sector}-byte sectors); RAM overhead about {} MB \
+         (index {} MB, staging {} MB), up to {} MB more while the SSD catches up",
+        cfg.replay.seconds,
+        target.bytes / 1_000_000,
+        target.path.display(),
+        (index + blocks).div_ceil(1_000_000),
+        index.div_ceil(1_000_000),
+        blocks / 1_000_000,
+        (QUEUE_BLOCKS * BLOCK) / 1_000_000,
+    );
 }
 
 struct Recording {
@@ -107,6 +211,11 @@ pub struct App {
     saves_in_flight: Arc<AtomicUsize>,
     /// Update checks and the offered update, for the overlay and tray.
     pub update: UpdateState,
+    /// Bytes written to the SSD buffer, this session and today.
+    write_stats: Arc<WriteStats>,
+    last_summary: Instant,
+    /// The buffer's notice at the last `tick`, to notify only new ones.
+    last_buffer_notice: Option<String>,
 }
 
 /// Result of a background save, delivered back to the UI thread.
@@ -116,7 +225,8 @@ impl App {
     pub fn start(cfg: Config, dirs: Dirs) -> Result<Self> {
         let output = PathBuf::from(paths::expand(&cfg.output.folder));
         std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
-        let engine = Engine::start(&cfg)?;
+        let write_stats = Arc::new(WriteStats::new(disk::day_key));
+        let engine = Engine::start(&cfg, &dirs, &write_stats)?;
         let notice = replay_fit_notice(&cfg);
         Ok(Self {
             cfg,
@@ -131,7 +241,37 @@ impl App {
             hotkey_notice: None,
             saves_in_flight: Arc::new(AtomicUsize::new(0)),
             update: UpdateState::default(),
+            write_stats,
+            last_summary: Instant::now(),
+            last_buffer_notice: None,
         })
+    }
+
+    /// Housekeeping, about once a minute: try the SSD again after a
+    /// fallback, and log the write totals every hour. Returns the buffer's
+    /// notice when one appears (the buffer just left the SSD), for a tray
+    /// notification; later changes to its wording stay in the overlay.
+    pub fn tick(&mut self) -> Option<String> {
+        if let Some(engine) = &self.engine {
+            engine.retry_disk(&self.write_stats);
+        }
+        if self.last_summary.elapsed() >= SUMMARY_EVERY {
+            self.last_summary = Instant::now();
+            let mode = match self.shared().map(|s| s.ring.lock().unwrap().status()) {
+                Some(st) if st.on_disk => format!("on the SSD ({} MB file)", st.size_bytes / 1_000_000),
+                Some(st) => format!("in RAM ({} MB used)", st.ram_bytes / 1_000_000),
+                None => "stopped".into(),
+            };
+            log::info!(
+                "replay buffer: {} MB written to the SSD today, {} MB this session; the buffer is {mode}",
+                self.write_stats.today() / 1_000_000,
+                self.write_stats.session() / 1_000_000,
+            );
+        }
+        let notice = self.shared().and_then(|s| s.ring.lock().unwrap().notice().map(str::to_string));
+        let fresh = if self.last_buffer_notice.is_none() { notice.clone() } else { None };
+        self.last_buffer_notice = notice;
+        fresh
     }
 
     pub fn shutdown(&mut self) {
@@ -206,10 +346,11 @@ impl App {
             // Audio runs ~150 ms behind video (capture margin + encoder), so
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
-            let packets = shared.ring.lock().unwrap().snapshot(seconds * HNS_PER_SECOND);
             let video = shared.video.lock().unwrap().clone();
             let tmp = path.with_extension("mp4.part");
             let result = (|| -> Result<PathBuf> {
+                // From the SSD this reads the file; capture keeps running.
+                let packets = read_clip(&shared.ring, seconds * HNS_PER_SECOND)?;
                 let video = video.context("nothing recorded yet")?;
                 let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
                 write_mp4(std::io::BufWriter::with_capacity(8 << 20, file), &Clip {
@@ -352,11 +493,11 @@ impl App {
         if let Some(e) = self.engine.take() {
             e.stop();
         }
-        match Engine::start(&cfg) {
+        match Engine::start(&cfg, &self.dirs, &self.write_stats) {
             Ok(engine) => self.engine = Some(engine),
             Err(e) => {
                 // Keep capturing with the old settings rather than not at all.
-                self.engine = Some(Engine::start(&self.cfg)?);
+                self.engine = Some(Engine::start(&self.cfg, &self.dirs, &self.write_stats)?);
                 return Err(e);
             }
         }
@@ -406,7 +547,7 @@ impl App {
     /// Starts capture again after an update that didn't go ahead.
     pub fn resume_capture(&mut self) -> Result<()> {
         if self.engine.is_none() {
-            self.engine = Some(Engine::start(&self.cfg)?);
+            self.engine = Some(Engine::start(&self.cfg, &self.dirs, &self.write_stats)?);
             log::info!("update: capture restarted");
         }
         Ok(())
@@ -459,19 +600,19 @@ impl App {
     /// Everything the overlay shows.
     pub fn model(&mut self) -> Model {
         let recording = self.is_recording();
-        let (buffered, bytes, capture_label) = match self.shared() {
+        let (buffered, bytes, status, buffer_notice, capture_label) = match self.shared() {
             Some(shared) => {
-                let (buffered, bytes) = {
+                let (buffered, bytes, status, notice) = {
                     let ring = shared.ring.lock().unwrap();
-                    (ring.span().max(0), ring.bytes())
+                    (ring.span().max(0), ring.bytes(), ring.status(), ring.notice().map(str::to_string))
                 };
                 let label = match &*shared.video.lock().unwrap() {
                     Some(v) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
                     None => "Starting capture".into(),
                 };
-                (buffered, bytes, label)
+                (buffered, bytes, status, notice, label)
             }
-            None => (0, 0, "Capture stopped".into()),
+            None => (0, 0, Default::default(), None, "Capture stopped".into()),
         };
         let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap().as_ref().map(|g| g.name.clone()));
         Model {
@@ -485,9 +626,17 @@ impl App {
             clips: self.clips(),
             settings: self.cfg.clone(),
             system_ram_mb: system_ram_mb(),
+            storage: StorageInfo {
+                running: self.engine.is_some(),
+                on_disk: status.on_disk,
+                size_bytes: status.size_bytes,
+                fallback: status.fallback,
+                written_today: self.write_stats.today(),
+                written_session: self.write_stats.session(),
+            },
             notice: {
                 let audio = self.engine.as_ref().map(|e| e.audio_notices.lines()).unwrap_or_default();
-                let all: Vec<&str> = [&self.hotkey_notice, &self.notice]
+                let all: Vec<&str> = [&self.hotkey_notice, &self.notice, &buffer_notice]
                     .into_iter()
                     .flatten()
                     .chain(&audio)
@@ -561,6 +710,7 @@ pub fn system_ram_mb() -> u64 {
 }
 
 /// A warning when the RAM limit makes the replay shorter than asked for.
+/// (The SSD buffer is always sized for the full length.)
 fn replay_fit_notice(cfg: &Config) -> Option<String> {
     let fits = cfg.effective_replay_seconds(system_ram_mb());
     // Allow a little slack: VBR averages wander a few percent either way.

@@ -1,0 +1,403 @@
+//! The replay buffer the capture threads push into: the RAM ring or the
+//! SSD ring, and the rules for moving between them.
+//!
+//! The SSD can never stop the buffer. If the disk ring fails (a write or
+//! read error, a full disk, or the writer falling behind), the next packet
+//! goes into a fresh RAM ring at the RAM limit instead, the reason becomes a
+//! notice, and the stream carries on. About once a minute the app tries the
+//! SSD again (`begin_disk_retry`); a new disk ring then fills alongside the
+//! RAM ring until it holds the full replay length, and only then replaces
+//! it, so going back to the SSD loses no history.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+
+use crate::disk_ring::{DiskClip, DiskRing, ReadError};
+use crate::media::Packet;
+use crate::ring::ReplayRing;
+
+/// How often to try the SSD again after it failed or was refused.
+pub const RETRY_EVERY: Duration = Duration::from_secs(60);
+
+pub struct ReplayBuffer {
+    mode: Mode,
+    /// What every ring keeps, HNS.
+    max_duration: i64,
+    /// The RAM ring's byte cap.
+    ram_limit: usize,
+    /// The SSD was chosen (`replay.storage = "disk"`).
+    disk_wanted: bool,
+    /// Why the buffer is in RAM although the SSD was chosen.
+    notice: Option<String>,
+    /// When the SSD last failed, was refused, or was tried again.
+    last_disk_try: Option<Instant>,
+    /// A new disk ring is being created off the capture threads.
+    retrying: bool,
+}
+
+enum Mode {
+    Memory(ReplayRing),
+    Disk(DiskRing),
+    /// Back from a fallback: still serving from RAM while a new disk ring
+    /// fills up behind it.
+    Warming { ram: ReplayRing, disk: DiskRing },
+}
+
+/// What the overlay shows about the buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufferStatus {
+    /// The buffer is in its SSD file.
+    pub on_disk: bool,
+    /// The file's size, or the RAM ring's limit.
+    pub size_bytes: u64,
+    /// The SSD was chosen but the buffer is in RAM.
+    pub fallback: bool,
+    /// RAM the buffer uses right now.
+    pub ram_bytes: u64,
+}
+
+/// A clip's packets: already in hand (RAM), or located in the file.
+pub enum ClipSource {
+    Ready(Vec<Packet>),
+    Disk(DiskClip),
+}
+
+impl ReplayBuffer {
+    pub fn in_memory(max_duration: i64, ram_limit: usize) -> Self {
+        Self::with(Mode::Memory(ReplayRing::new(max_duration, ram_limit)), max_duration, ram_limit, false)
+    }
+
+    pub fn on_disk(max_duration: i64, ram_limit: usize, disk: DiskRing) -> Self {
+        Self::with(Mode::Disk(disk), max_duration, ram_limit, true)
+    }
+
+    /// The SSD was chosen but couldn't be used (`reason`): start in RAM and
+    /// try again later.
+    pub fn disk_unavailable(max_duration: i64, ram_limit: usize, reason: &str, now: Instant) -> Self {
+        let mut b = Self::with(Mode::Memory(ReplayRing::new(max_duration, ram_limit)), max_duration, ram_limit, true);
+        b.notice = Some(unavailable_notice(reason));
+        b.last_disk_try = Some(now);
+        b
+    }
+
+    fn with(mode: Mode, max_duration: i64, ram_limit: usize, disk_wanted: bool) -> Self {
+        Self { mode, max_duration, ram_limit, disk_wanted, notice: None, last_disk_try: None, retrying: false }
+    }
+
+    pub fn push(&mut self, packet: Packet) {
+        match &mut self.mode {
+            Mode::Memory(ring) => ring.push(packet),
+            Mode::Disk(disk) => {
+                if let Err(e) = disk.push(&packet) {
+                    let mut ring = ReplayRing::new(self.max_duration, self.ram_limit);
+                    ring.push(packet);
+                    // Dropping the disk ring stops its writer without waiting.
+                    self.mode = Mode::Memory(ring);
+                    self.last_disk_try = Some(Instant::now());
+                    log::error!(
+                        "replay buffer: {e}; moved to RAM (limit {} MB). Earlier history was cleared",
+                        self.ram_limit / 1_000_000
+                    );
+                    // Two lines: the overlay shows each on one line.
+                    self.notice = Some(format!(
+                        "The replay buffer moved to RAM because {e}.\nHistory before that was cleared. rewind tries the SSD again every minute."
+                    ));
+                }
+            }
+            Mode::Warming { ram, disk } => {
+                let result = disk.push(&packet);
+                ram.push(packet);
+                let warm = disk.span() >= self.max_duration;
+                match result {
+                    Err(e) => {
+                        log::warn!("replay buffer: the SSD failed again ({e}); staying in RAM");
+                        self.notice = Some(unavailable_notice(&e.to_string()));
+                        self.last_disk_try = Some(Instant::now());
+                        self.settle(false);
+                    }
+                    Ok(()) if warm => {
+                        log::info!("replay buffer: back on the SSD");
+                        self.notice = None;
+                        self.settle(true);
+                    }
+                    Ok(()) => {}
+                }
+            }
+        }
+    }
+
+    /// End warming up: keep the disk ring, or the RAM ring.
+    fn settle(&mut self, keep_disk: bool) {
+        let placeholder = Mode::Memory(ReplayRing::new(0, 0));
+        if let Mode::Warming { ram, disk } = std::mem::replace(&mut self.mode, placeholder) {
+            self.mode = if keep_disk { Mode::Disk(disk) } else { Mode::Memory(ram) };
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match &mut self.mode {
+            Mode::Memory(ring) => ring.clear(),
+            Mode::Disk(disk) => disk.clear(),
+            Mode::Warming { ram, disk } => {
+                ram.clear();
+                disk.clear();
+            }
+        }
+    }
+
+    /// Buffered span, HNS.
+    pub fn span(&self) -> i64 {
+        match &self.mode {
+            Mode::Memory(ring) | Mode::Warming { ram: ring, .. } => ring.span(),
+            Mode::Disk(disk) => disk.span(),
+        }
+    }
+
+    /// Payload bytes buffered (in RAM or on the SSD).
+    pub fn bytes(&self) -> usize {
+        match &self.mode {
+            Mode::Memory(ring) | Mode::Warming { ram: ring, .. } => ring.bytes(),
+            Mode::Disk(disk) => disk.bytes(),
+        }
+    }
+
+    /// The packets for a clip of the last `duration` HNS, chosen exactly as
+    /// `ReplayRing::snapshot` chooses them. Cheap; call `read_clip` to
+    /// fetch payloads from the SSD outside the buffer's lock.
+    pub fn clip(&self, duration: i64) -> ClipSource {
+        match &self.mode {
+            Mode::Memory(ring) | Mode::Warming { ram: ring, .. } => ClipSource::Ready(ring.snapshot(duration)),
+            Mode::Disk(disk) => ClipSource::Disk(disk.clip(duration)),
+        }
+    }
+
+    pub fn status(&self) -> BufferStatus {
+        match &self.mode {
+            Mode::Memory(ring) => BufferStatus {
+                on_disk: false,
+                size_bytes: self.ram_limit as u64,
+                fallback: self.disk_wanted,
+                ram_bytes: ring.bytes() as u64,
+            },
+            Mode::Disk(disk) => {
+                BufferStatus { on_disk: true, size_bytes: disk.capacity(), fallback: false, ram_bytes: disk.ram_bytes() }
+            }
+            Mode::Warming { ram, disk } => BufferStatus {
+                on_disk: false,
+                size_bytes: self.ram_limit as u64,
+                fallback: true,
+                ram_bytes: ram.bytes() as u64 + disk.ram_bytes(),
+            },
+        }
+    }
+
+    /// Why the buffer isn't on the SSD as chosen, for the user.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Whether to try the SSD again now: it was chosen, the buffer is in
+    /// RAM, and the last try was at least `RETRY_EVERY` ago. A true result
+    /// counts as the try; report back with `disk_retry_ready` or
+    /// `disk_retry_failed`.
+    pub fn begin_disk_retry(&mut self, now: Instant) -> bool {
+        let due = self.last_disk_try.is_none_or(|t| now.duration_since(t) >= RETRY_EVERY);
+        if !(self.disk_wanted && matches!(self.mode, Mode::Memory(_)) && !self.retrying && due) {
+            return false;
+        }
+        self.retrying = true;
+        self.last_disk_try = Some(now);
+        true
+    }
+
+    /// The retry created a disk ring: fill it alongside the RAM ring.
+    pub fn disk_retry_ready(&mut self, disk: DiskRing) {
+        self.retrying = false;
+        let placeholder = Mode::Memory(ReplayRing::new(0, 0));
+        match std::mem::replace(&mut self.mode, placeholder) {
+            Mode::Memory(ram) => {
+                log::info!(
+                    "replay buffer: the SSD works again; filling it for {} s before leaving RAM",
+                    self.max_duration / crate::media::HNS_PER_SECOND
+                );
+                self.mode = Mode::Warming { ram, disk };
+            }
+            other => {
+                self.mode = other;
+                disk.shutdown();
+            }
+        }
+    }
+
+    pub fn disk_retry_failed(&mut self, reason: &str, now: Instant) {
+        self.retrying = false;
+        self.last_disk_try = Some(now);
+        let notice = unavailable_notice(reason);
+        // Logged once per distinct reason, not every minute.
+        if self.notice.as_deref() != Some(notice.as_str()) {
+            log::warn!("replay buffer: the SSD still can't be used: {reason}");
+            self.notice = Some(notice);
+        }
+    }
+
+    /// Stop any disk writer and wait briefly for it to close the file.
+    /// The buffer is empty afterwards.
+    pub fn shutdown(&mut self) {
+        let placeholder = Mode::Memory(ReplayRing::new(self.max_duration, self.ram_limit));
+        match std::mem::replace(&mut self.mode, placeholder) {
+            Mode::Disk(disk) | Mode::Warming { disk, .. } => disk.shutdown(),
+            Mode::Memory(_) => {}
+        }
+    }
+}
+
+fn unavailable_notice(reason: &str) -> String {
+    format!("The replay buffer is in RAM, not on the SSD: {reason}.\nrewind tries the SSD again every minute.")
+}
+
+impl ClipSource {
+    pub fn read(self) -> Result<Vec<Packet>, ReadError> {
+        match self {
+            ClipSource::Ready(packets) => Ok(packets),
+            ClipSource::Disk(clip) => clip.read(),
+        }
+    }
+}
+
+/// A clip of the last `duration` HNS with payloads, from whichever ring
+/// holds the buffer. The buffer is locked only to locate the packets; disk
+/// reads happen after, so capture never waits on them. A read that races
+/// an overwrite of the oldest packets takes a fresh snapshot.
+pub fn read_clip(buffer: &Mutex<ReplayBuffer>, duration: i64) -> Result<Vec<Packet>> {
+    for _ in 0..3 {
+        let source = buffer.lock().unwrap().clip(duration);
+        match source.read() {
+            Ok(packets) => return Ok(packets),
+            Err(ReadError::Overwritten) => {
+                log::warn!("replay buffer: the clip's oldest packets were overwritten while reading; reading again");
+            }
+            // The ring is marked failed; the next packet moves to RAM.
+            Err(ReadError::Io(e)) => bail!("reading the replay buffer file failed: {e}"),
+        }
+    }
+    bail!("the replay buffer kept overwriting the clip while it was being read")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk_ring::DiskOptions;
+    use crate::disk_ring::tests::{MemStore, stats, stream};
+    use crate::media::HNS_PER_SECOND;
+    use std::sync::atomic::Ordering;
+
+    const BLK: usize = 4096;
+
+    fn disk(store: &std::sync::Arc<MemStore>, dur: i64, queue_blocks: usize) -> DiskRing {
+        DiskRing::new(store.clone(), dur, DiskOptions { block: BLK, queue_blocks }, stats()).unwrap()
+    }
+
+    #[test]
+    fn write_error_falls_back_to_ram_without_losing_the_stream() {
+        let dur = 2 * HNS_PER_SECOND;
+        let store = MemStore::new(64 * BLK, 512);
+        let mut buf = ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096));
+        let packets = stream(1200, 30, 300);
+        let (before, after) = packets.split_at(400);
+        for p in before {
+            buf.push(p.clone());
+        }
+        assert!(buf.status().on_disk && buf.notice().is_none());
+        store.fail_writes.store(true, Ordering::SeqCst);
+        let mut ram: ReplayRing = ReplayRing::new(dur, usize::MAX);
+        let mut moved_at = None;
+        for (i, p) in after.iter().enumerate() {
+            buf.push(p.clone());
+            if moved_at.is_none() && !buf.status().on_disk {
+                moved_at = Some(i);
+            }
+            if moved_at.is_some() {
+                ram.push(p.clone());
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        assert!(moved_at.is_some(), "never fell back");
+        let st = buf.status();
+        assert!(!st.on_disk && st.fallback);
+        assert!(buf.notice().unwrap().contains("disk full"), "{:?}", buf.notice());
+        // Every packet from the failure on is in the RAM ring.
+        let clip = read_clip(&Mutex::new(buf), HNS_PER_SECOND).unwrap();
+        assert_eq!(clip.len(), ram.snapshot(HNS_PER_SECOND).len());
+    }
+
+    #[test]
+    fn falling_behind_falls_back_instead_of_blocking() {
+        let dur = 10 * HNS_PER_SECOND;
+        let store = MemStore::new(64 * BLK, 512);
+        let mut buf = ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 8));
+        store.set_stall(true);
+        for p in stream(2000, 30, 300) {
+            buf.push(p);
+        }
+        assert!(!buf.status().on_disk);
+        assert!(buf.notice().unwrap().contains("fell behind"), "{:?}", buf.notice());
+        assert!(buf.span() > 0);
+        store.set_stall(false);
+    }
+
+    #[test]
+    fn retries_every_minute_and_returns_to_disk_once_warm() {
+        let dur = HNS_PER_SECOND;
+        let t0 = Instant::now();
+        let mut buf = ReplayBuffer::disk_unavailable(dur, usize::MAX, "no space", t0);
+        assert!(buf.notice().unwrap().contains("no space"));
+        assert!(buf.status().fallback);
+        assert!(!buf.begin_disk_retry(t0 + Duration::from_secs(30)));
+        assert!(buf.begin_disk_retry(t0 + RETRY_EVERY));
+        // One retry at a time.
+        assert!(!buf.begin_disk_retry(t0 + 3 * RETRY_EVERY));
+        buf.disk_retry_failed("still no space", t0 + RETRY_EVERY);
+        assert!(buf.notice().unwrap().contains("still no space"));
+        assert!(!buf.begin_disk_retry(t0 + RETRY_EVERY + Duration::from_secs(1)));
+        assert!(buf.begin_disk_retry(t0 + 2 * RETRY_EVERY));
+
+        let packets = stream(600, 30, 300);
+        let (before, after) = packets.split_at(300);
+        for p in before {
+            buf.push(p.clone());
+        }
+        let store = MemStore::new(256 * BLK, 512);
+        buf.disk_retry_ready(disk(&store, dur, 4096));
+        // Warming: still RAM (and clips from RAM) until the disk ring has a
+        // full replay's worth.
+        assert!(!buf.status().on_disk);
+        let mut ram: ReplayRing = ReplayRing::new(dur, usize::MAX);
+        for p in &packets {
+            ram.push(p.clone());
+        }
+        let mut switched = false;
+        for p in after {
+            buf.push(p.clone());
+            switched |= buf.status().on_disk;
+        }
+        assert!(switched && buf.status().on_disk && buf.notice().is_none());
+        assert!(!buf.begin_disk_retry(t0 + 10 * RETRY_EVERY), "no retries while on disk");
+        // Same clip as a RAM ring that saw everything.
+        let m = Mutex::new(buf);
+        let clip = read_clip(&m, HNS_PER_SECOND / 2).unwrap();
+        let want = ram.snapshot(HNS_PER_SECOND / 2);
+        assert_eq!(clip.len(), want.len());
+        assert!(clip.iter().zip(&want).all(|(a, b)| a.pts == b.pts && a.data[..] == b.data[..]));
+        m.lock().unwrap().shutdown();
+    }
+
+    #[test]
+    fn memory_mode_never_retries() {
+        let mut buf = ReplayBuffer::in_memory(HNS_PER_SECOND, usize::MAX);
+        assert!(!buf.begin_disk_retry(Instant::now() + 10 * RETRY_EVERY));
+        let st = buf.status();
+        assert!(!st.on_disk && !st.fallback && buf.notice().is_none());
+    }
+}

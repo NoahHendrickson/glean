@@ -16,7 +16,7 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
    - The rewind overlay (Alt+P) is an ordinary window. It is only created when the user presses the hotkey, takes focus the way alt-tabbing to Discord does, accepts mouse and keyboard input, and is destroyed when closed.
    - It uses the real Windows cursor and never touches the game's input. On close it hands focus back to the window that had it.
    - Over a borderless game it looks like an overlay because the game stays visible behind it.
-6. **Never elevate.** rewind runs as a normal user. No admin manifest, no `SeDebugPrivilege`, no services, no drivers and no kernel code.
+6. **Never elevate.** rewind runs as a normal user. No admin manifest, no `SeDebugPrivilege`, no `SeManageVolumePrivilege` (so no `SetFileValidData`), no services, no drivers and no kernel code.
 7. **Never disguise the binary.** No packers (such as UPX), no obfuscation, no randomized names and no hiding from the process list. The .exe is a plain release build named `rewind.exe`.
 8. **Never touch the game's files or settings** (configs, caches, install folder).
 
@@ -32,10 +32,11 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
 | Detect that a game is running | `GetForegroundWindow` and `GetWindowRect` compared to the monitor, plus a Toolhelp32 snapshot for the .exe name | Discord game activity, Game Bar |
 | Start at login | A per-user `HKCU\...\Run` entry | Most tray apps |
 | Overlay panel (Alt+P) | A normal, opaque focused popup window, created on demand and destroyed on close | Discord, Spotify, Steam's own windows, any app you alt-tab to |
+| Keep the replay buffer on the SSD | One ordinary file in rewind's own `%LOCALAPPDATA%\rewind` folder, opened only by rewind as the current user: unbuffered I/O, preallocated with `SetFileInformationByHandle(FileAllocationInfo)`, deleted on close. No `SetFileValidData`, no `SE_MANAGE_VOLUME_NAME` or any other privilege, no driver, no service | NVIDIA Instant Replay (its temp file), OBS recording, every browser and game launcher cache |
 | Check for and install updates | An HTTPS request to GitHub through WinHTTP. On your click it replaces its own `rewind.exe`, in its own folder, as the current user, then restarts itself. No elevation, no service, no scheduled task, and never during a recording | Discord, Spotify, OBS and most tray apps' self-updaters |
 
 ## Review checklist for every change
 
-- [ ] No new Win32 call from the "Never" list. Grep for `OpenProcess`, `SetWindowsHookEx`, `ReadProcessMemory`, `WriteProcessMemory`, `SendInput`, `CreateRemoteThread`, `VirtualAllocEx`, `SeDebugPrivilege`, `WS_EX_TOPMOST`, `WS_EX_TRANSPARENT`, `ClipCursor` and `SetCursorPos`.
+- [ ] No new Win32 call from the "Never" list. Grep for `OpenProcess`, `SetWindowsHookEx`, `ReadProcessMemory`, `WriteProcessMemory`, `SendInput`, `CreateRemoteThread`, `VirtualAllocEx`, `SeDebugPrivilege`, `SetFileValidData`, `SeManageVolumePrivilege`, `WS_EX_TOPMOST`, `WS_EX_TRANSPARENT`, `ClipCursor` and `SetCursorPos`.
 - [ ] No new dependency that does any of those things internally. Check the crates added to `Cargo.toml`.
 - [ ] Still runs as a normal user with no manifest elevation.

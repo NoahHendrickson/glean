@@ -1,6 +1,6 @@
 //! The video thread: paces output at a constant frame rate, copies the
 //! newest captured image into an encoder input texture (GPU to GPU), encodes
-//! it with NVENC, and pushes packets into the replay ring.
+//! it with NVENC, and pushes packets into the replay buffer.
 //!
 //! Constant frame rate output: if the screen didn't change since the last
 //! tick, the previous image is encoded again (NVENC makes that nearly free),
@@ -33,10 +33,11 @@ use super::nvenc::{Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
-use crate::ring::ReplayRing;
+use crate::replay::ReplayBuffer;
 
 pub struct Shared {
-    pub ring: Mutex<ReplayRing>,
+    /// The replay buffer, in RAM or on the SSD.
+    pub ring: Mutex<ReplayBuffer>,
     /// Parameters of the video currently in the ring (None until the first
     /// encoder starts).
     pub video: Mutex<Option<VideoParams>>,
@@ -52,7 +53,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(ring: ReplayRing) -> Self {
+    pub fn new(ring: ReplayBuffer) -> Self {
         Self {
             ring: Mutex::new(ring),
             video: Mutex::new(None),

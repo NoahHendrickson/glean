@@ -40,10 +40,34 @@ pub struct VideoConfig {
 pub struct ReplayConfig {
     /// How much history the replay buffer keeps.
     pub seconds: u32,
-    /// RAM cap for the buffer, in megabytes. 0 (the default) means automatic:
-    /// enough for `seconds` at this bitrate. Either way the buffer never uses
-    /// more than half of the PC's memory.
+    /// Where the buffer lives: "disk" (the default), a fixed-size file on
+    /// the SSD, or "memory", in RAM. If the SSD can't be used, rewind keeps
+    /// the buffer in RAM instead and says so.
+    pub storage: String,
+    /// RAM cap for the buffer when it is in RAM (in memory mode, or after a
+    /// fallback from the SSD), in megabytes. 0 (the default) means
+    /// automatic: enough for `seconds` at this bitrate. Either way the
+    /// buffer never uses more than half of the PC's memory.
     pub max_ram_mb: u32,
+}
+
+/// Where the replay buffer lives (`replay.storage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayStorage {
+    /// A preallocated file on the SSD, with a small index in RAM.
+    Disk,
+    /// Packets in RAM.
+    Memory,
+}
+
+impl ReplayStorage {
+    /// The value written to rewind.toml.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplayStorage::Disk => "disk",
+            ReplayStorage::Memory => "memory",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -102,7 +126,7 @@ impl Default for VideoConfig {
 
 impl Default for ReplayConfig {
     fn default() -> Self {
-        Self { seconds: 120, max_ram_mb: 0 }
+        Self { seconds: 120, storage: "disk".into(), max_ram_mb: 0 }
     }
 }
 
@@ -160,6 +184,7 @@ impl Config {
         if !(5..=1800).contains(&self.replay.seconds) {
             bail!("replay.seconds must be 5-1800, got {}", self.replay.seconds);
         }
+        self.storage()?;
         if self.replay.max_ram_mb != 0 && self.replay.max_ram_mb < 64 {
             bail!("replay.max_ram_mb must be 0 (automatic) or at least 64");
         }
@@ -192,7 +217,15 @@ impl Config {
         }
     }
 
-    /// Estimated RAM the replay buffer needs at these settings, in MB.
+    pub fn storage(&self) -> Result<ReplayStorage> {
+        match self.replay.storage.to_ascii_lowercase().as_str() {
+            "disk" => Ok(ReplayStorage::Disk),
+            "memory" => Ok(ReplayStorage::Memory),
+            other => bail!("replay.storage must be \"disk\" or \"memory\", got {other:?}"),
+        }
+    }
+
+    /// Estimated bytes the replay buffer holds at these settings, in MB.
     pub fn estimated_buffer_mb(&self) -> u64 {
         let video = self.video.bitrate_mbps as u64 * 1_000_000 / 8 * self.replay.seconds as u64;
         // Three AAC tracks at ~192 kbps each.
@@ -206,17 +239,39 @@ impl Config {
     /// of the PC's RAM, so a long buffer can't starve games of memory.
     pub fn buffer_ram_limit_mb(&self, system_ram_mb: u64) -> u64 {
         let wanted = match self.replay.max_ram_mb {
-            0 => self.estimated_buffer_mb() * 3 / 2 + 64,
+            0 => self.auto_buffer_mb(),
             mb => mb as u64,
         };
         wanted.min((system_ram_mb / 2).max(64))
     }
 
-    /// Seconds of replay that fit in the RAM limit at the average bitrate:
-    /// `replay.seconds`, or less if the limit cuts it short.
+    /// The automatic buffer size: 1.5x the estimate plus 64 MB.
+    fn auto_buffer_mb(&self) -> u64 {
+        self.estimated_buffer_mb() * 3 / 2 + 64
+    }
+
+    /// Size of the SSD buffer file, in MB: the automatic RAM formula
+    /// without the half-of-RAM cap (disk space is checked separately, when
+    /// the file is created). `max_ram_mb` doesn't apply; it sizes the RAM
+    /// buffer only.
+    pub fn disk_buffer_mb(&self) -> u64 {
+        self.auto_buffer_mb()
+    }
+
+    /// The buffer's size limit for the chosen storage, in MB.
+    pub fn buffer_limit_mb(&self, system_ram_mb: u64) -> u64 {
+        match self.storage() {
+            Ok(ReplayStorage::Disk) => self.disk_buffer_mb(),
+            _ => self.buffer_ram_limit_mb(system_ram_mb),
+        }
+    }
+
+    /// Seconds of replay that fit in the buffer limit for the chosen
+    /// storage at the average bitrate: `replay.seconds`, or less if the
+    /// limit cuts it short (only the RAM limit can).
     pub fn effective_replay_seconds(&self, system_ram_mb: u64) -> u32 {
         let per_second = (self.video.bitrate_mbps as u64 * 1_000_000 + 3 * 192_000) / 8;
-        let fits = self.buffer_ram_limit_mb(system_ram_mb) * 1_000_000 / per_second.max(1);
+        let fits = self.buffer_limit_mb(system_ram_mb) * 1_000_000 / per_second.max(1);
         fits.min(self.replay.seconds as u64) as u32
     }
 }
@@ -297,6 +352,7 @@ mod tests {
     #[test]
     fn replay_length_sizes_the_ram_limit() {
         let mut cfg = Config::default(); // 120 Mbps, 120 s
+        cfg.replay.storage = "memory".into();
         // 64 GB PC: the auto limit covers the full length with VBR headroom.
         assert_eq!(cfg.buffer_ram_limit_mb(65_536), cfg.estimated_buffer_mb() * 3 / 2 + 64);
         assert_eq!(cfg.effective_replay_seconds(65_536), 120);
@@ -314,6 +370,43 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.replay.max_ram_mb = 0;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn storage_setting() {
+        // SSD by default; settings files from before the setting still load.
+        let cfg = Config::default();
+        assert_eq!(cfg.storage().unwrap(), ReplayStorage::Disk);
+        assert_eq!(Config::from_toml("[replay]\nseconds = 60\n").unwrap().storage().unwrap(), ReplayStorage::Disk);
+        let mem = Config::from_toml("[replay]\nstorage = \"memory\"\n").unwrap();
+        assert_eq!(mem.storage().unwrap(), ReplayStorage::Memory);
+        assert_eq!(Config::from_toml(&mem.to_toml()).unwrap(), mem);
+        assert_eq!(Config::from_toml("[replay]\nstorage = \"Disk\"\n").unwrap().storage().unwrap(), ReplayStorage::Disk);
+        assert!(Config::from_toml("[replay]\nstorage = \"ssd\"\n").is_err());
+        assert!(Config::from_toml("[replay]\nstorage = \"\"\n").is_err());
+        assert!(Config::from_toml("[replay]\nstorage = 1\n").is_err(), "not a string");
+        assert!(Config::from_toml("[replay]\nstorag = \"disk\"\n").is_err(), "typo");
+        assert_eq!(ReplayStorage::Memory.as_str(), "memory");
+        assert_eq!(ReplayStorage::Disk.as_str(), "disk");
+        // Changing it restarts capture (and so clears the buffer).
+        assert!(cfg.needs_capture_restart(&mem));
+    }
+
+    #[test]
+    fn disk_buffer_size() {
+        let mut cfg = Config::default(); // 120 Mbps, 120 s: ~1.8 GB of data
+        // Same formula as the automatic RAM limit...
+        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 3 / 2 + 64);
+        // ...but never capped by the PC's RAM, and max_ram_mb doesn't apply.
+        cfg.replay.seconds = 1200;
+        cfg.replay.max_ram_mb = 2048;
+        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 3 / 2 + 64);
+        assert_eq!(cfg.buffer_limit_mb(16_384), cfg.disk_buffer_mb());
+        assert_eq!(cfg.effective_replay_seconds(16_384), 1200);
+        // In memory mode the RAM limit still cuts a long buffer short.
+        cfg.replay.storage = "memory".into();
+        assert_eq!(cfg.buffer_limit_mb(16_384), 2048);
+        assert!(cfg.effective_replay_seconds(16_384) < 1200);
     }
 
     #[test]

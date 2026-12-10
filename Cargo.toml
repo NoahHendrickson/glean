@@ -2,7 +2,7 @@
 name = "rewind"
 description = "Always-on, low-overhead replay buffer for Windows"
 license = "MIT"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -41,6 +41,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Media_Multimedia",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

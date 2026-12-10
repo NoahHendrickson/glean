@@ -55,6 +55,11 @@ const TIMER_UPDATE_CHECK: usize = 1;
 const FIRST_CHECK_MS: u32 = 30_000;
 const CHECK_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
 
+/// Replay buffer housekeeping (`App::tick`): retrying the SSD after a
+/// fallback, the hourly write summary, notifying a fallback.
+const TIMER_TICK: usize = 2;
+const TICK_MS: u32 = 60_000;
+
 const HK_SAVE: i32 = 1;
 const HK_RECORD: i32 = 2;
 const HK_OVERLAY: i32 = 3;
@@ -163,6 +168,9 @@ pub fn run(app: App, updated: bool) -> Result<()> {
         // Checks run only if enabled when the timer fires, so turning them
         // on or off needs no timer changes.
         SetTimer(Some(hwnd), TIMER_UPDATE_CHECK, FIRST_CHECK_MS, None);
+        SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
+        // A buffer that started in RAM instead of on the SSD says so now.
+        tick(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -269,6 +277,12 @@ fn add_icon(hwnd: HWND) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn tick(hwnd: HWND) {
+    if let Some(Some(notice)) = with_state(|st| st.app.tick()) {
+        notify(hwnd, "Replay buffer in RAM", &notice, true);
+    }
 }
 
 fn tooltip() -> String {
@@ -727,6 +741,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_UPDATE_DOWNLOADED => {
             let result = unsafe { Box::from_raw(lparam.0 as *mut Downloaded) };
             install_downloaded(hwnd, *result);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TICK => {
+            tick(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_UPDATE_CHECK => {

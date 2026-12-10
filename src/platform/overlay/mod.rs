@@ -44,6 +44,23 @@ pub struct ClipEntry {
     pub duration: Option<Duration>,
 }
 
+/// Where the running replay buffer lives, and what it has written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StorageInfo {
+    /// Capture is running (false while stopped for an update).
+    pub running: bool,
+    /// In the SSD file; otherwise in RAM.
+    pub on_disk: bool,
+    /// The file's size, or the RAM limit.
+    pub size_bytes: u64,
+    /// The SSD was chosen but the buffer is in RAM.
+    pub fallback: bool,
+    /// Bytes written to the SSD buffer file today (local time) and since
+    /// rewind started.
+    pub written_today: u64,
+    pub written_session: u64,
+}
+
 /// Everything the overlay displays. Cheap to build; requested about four
 /// times a second while the overlay is open.
 #[derive(Clone, Debug)]
@@ -53,7 +70,7 @@ pub struct Model {
     /// Seconds of history currently buffered, and the configured maximum.
     pub buffered: Duration,
     pub buffer_max: Duration,
-    /// Approximate RAM held by the buffer.
+    /// Bytes the buffer holds right now, in RAM or on the SSD.
     pub buffer_bytes: u64,
     /// Elapsed time of the full recording in progress, if any.
     pub recording: Option<Duration>,
@@ -72,6 +89,8 @@ pub struct Model {
     pub notice: Option<String>,
     /// Installed RAM in MB, for the Settings tab's buffer RAM estimate.
     pub system_ram_mb: u64,
+    /// Where the running buffer lives, for the Settings tab.
+    pub storage: StorageInfo,
     /// Active playback and recording devices, for the Settings tab's
     /// "System audio" and "Microphone" pickers. Listed when the overlay
     /// opens and refreshed every few seconds, not on every model.

@@ -15,6 +15,7 @@ use rewind::mux::aac::split_adts;
 use rewind::mux::av1::{is_sync_sample, split_temporal_units, tu_to_sample};
 use rewind::mux::hevc::{annexb_to_sample, split_access_units};
 use rewind::mux::{Clip, Mp4Recorder, write_mp4};
+use rewind::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
 use rewind::ring::ReplayRing;
 
 /// Pretend the clip was captured an arbitrary time after boot, like QPC.
@@ -332,6 +333,70 @@ both_codecs!(recorder_full_source_decodes_identically: recorder_full_source_deco
 both_codecs!(recorder_started_mid_stream_is_clean: recorder_started_mid_stream_is_clean_hevc, recorder_started_mid_stream_is_clean_av1);
 both_codecs!(recorder_writes_moov_after_mdat: recorder_writes_moov_after_mdat_hevc, recorder_writes_moov_after_mdat_av1);
 both_codecs!(clip_ends_with_its_audio: clip_ends_with_its_audio_hevc, clip_ends_with_its_audio_av1);
+both_codecs!(disk_clip_is_byte_identical: disk_clip_is_byte_identical_hevc, disk_clip_is_byte_identical_av1);
+
+/// A clip saved from the SSD buffer is the same file, byte for byte, as one
+/// saved from the RAM ring that saw the same packets: with the buffer file
+/// wrapped, and with the clip's newest packets still in RAM (staging) or
+/// on disk.
+fn disk_clip_is_byte_identical(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("disk", codec);
+    let packets = live_order(&fx.packets);
+    let total: usize = packets.iter().map(|p| p.size()).sum();
+    // Small blocks, and a file holding about 3 of the source's 4 s: it
+    // wraps, but still holds the 1.5 s ring plus a GOP.
+    let block = 4096;
+    let capacity = ((total * 3 / 4).div_ceil(block) * block) as u64;
+    let path = fx.dir.join("replay.buf");
+    let writer = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    let reader = std::fs::File::open(&path).unwrap();
+    let store = Arc::new(FileStore::new(writer, reader, capacity, 4096));
+    let stats = Arc::new(WriteStats::new(|| 0));
+    let opts = DiskOptions { block, queue_blocks: 1 << 16 };
+    let dur = HNS_PER_SECOND * 3 / 2;
+    let mut disk = DiskRing::new(store, dur, opts, stats.clone()).unwrap();
+    let mut ram = ReplayRing::new(dur, usize::MAX);
+
+    let audio = tracks();
+    let video = params(codec);
+    let mp4 = |clip: &[Packet]| {
+        let mut out = Vec::new();
+        write_mp4(&mut out, &Clip { video: &video, audio: &audio, packets: clip }).unwrap();
+        out
+    };
+    let mut compared = 0;
+    for (i, p) in packets.iter().enumerate() {
+        disk.push(p).unwrap();
+        ram.push(p.clone());
+        // Every so often, once there is video to clip: once straight away
+        // (newest blocks still queued or staged), once after the writer
+        // caught up.
+        if i > 0 && i % 150 == 0 {
+            let want = ram.snapshot(HNS_PER_SECOND);
+            if !want.iter().any(|p| p.stream == StreamId::Video) {
+                continue;
+            }
+            let from_ram = mp4(&want);
+            assert!(mp4(&disk.clip(HNS_PER_SECOND).read().unwrap()) == from_ram, "differs at packet {i}");
+            disk.wait_written();
+            assert!(mp4(&disk.clip(HNS_PER_SECOND).read().unwrap()) == from_ram, "differs at packet {i}");
+            compared += 1;
+        }
+    }
+    assert!(compared >= 3, "{compared}");
+    assert!(stats.session() > capacity, "the buffer file should have wrapped");
+    disk.wait_written();
+    let out = fx.dir.join("disk.mp4");
+    let bytes = mp4(&disk.clip(HNS_PER_SECOND).read().unwrap());
+    assert!(bytes == mp4(&ram.snapshot(HNS_PER_SECOND)));
+    std::fs::write(&out, &bytes).unwrap();
+    assert_eq!(decode_errors(&out), "");
+    disk.shutdown();
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
 
 fn full_clip_decodes_identically(codec: VideoCodec) {
     if !can_test(codec) {

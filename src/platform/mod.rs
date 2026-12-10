@@ -7,6 +7,7 @@ mod app;
 mod audio;
 mod capture;
 mod clock;
+mod disk;
 mod game;
 mod http;
 mod logger;
@@ -50,17 +51,20 @@ pub fn run() -> Result<()> {
         log::info!("already running; exiting");
         return Ok(());
     };
-    // Only now, holding the lock, is it safe to delete what an update left.
+    // Only now, holding the lock, is it safe to delete what an update left,
+    // or a replay buffer file a power cut left.
     updater::clean_up(after_update);
+    disk::remove_stale(&dirs.replay_buffer);
 
     let cfg = paths::load_or_create_config(&dirs.config_file)?;
     log::info!(
-        "settings: {}, {} fps, {} Mbps, {} s buffer (~{} MB RAM), save {}, record {}, overlay {}",
+        "settings: {}, {} fps, {} Mbps, {} s buffer (~{} MB) in {}, save {}, record {}, overlay {}",
         cfg.video.codec,
         cfg.video.fps,
         cfg.video.bitrate_mbps,
         cfg.replay.seconds,
         cfg.estimated_buffer_mb(),
+        cfg.replay.storage,
         cfg.hotkeys.save_clip,
         cfg.hotkeys.record,
         cfg.hotkeys.overlay,
