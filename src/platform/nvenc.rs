@@ -234,7 +234,11 @@ impl Encoder {
         rc.version = RC_PARAMS_VER;
         rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         rc.averageBitRate = settings.bitrate_bps;
-        rc.maxBitRate = settings.bitrate_bps.saturating_mul(3) / 2;
+        // The bitrate the user sets is a ceiling, not a target to overshoot:
+        // busy scenes run at it, and easy ones (the desktop) use less.
+        // With a one-second VBV buffer at that rate, no second of video is
+        // bigger than the setting allows.
+        rc.maxBitRate = settings.bitrate_bps;
         rc.vbvBufferSize = settings.bitrate_bps; // one second
         rc.vbvInitialDelay = settings.bitrate_bps;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED; // no extra GPU passes

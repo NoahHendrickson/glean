@@ -83,10 +83,10 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
 `replay.storage` in Settings ("Replay buffer: SSD / Memory") or in `rewind.toml`:
 
 - **SSD (`"disk"`, the default).** The buffer is one file, `%LOCALAPPDATA%\rewind\replay.buf`, created at capture start and used as a loop: new video overwrites the oldest in place.
-  - Its size is the same formula as the automatic RAM limit, 1.5x the estimate plus 64 MB, so VBR peaks fit. At the default 120 Mbps and 2 minutes, that is about a 2.8 GB file. There is no half-of-RAM cap, but rewind refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
+  - Its size is the same formula as the automatic RAM limit, 1.25x the estimate plus 64 MB. The encoder never goes above the bitrate you set (busy scenes run at it, easy ones like the desktop use less), so the margin only covers the extra keyframe interval kept and audio. At the default 120 Mbps and 2 minutes, that is about a 2.4 GB file. There is no half-of-RAM cap, but rewind refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
   - RAM use is the packet index (about 40 bytes per packet, roughly 1.3 MB for 2 minutes at 120 fps) plus a 1 MB staging block and a couple of spare blocks: about 5 MB at the defaults. If the SSD is briefly slow, up to 32 MB more queues while it catches up.
   - Writes are whole 1 MB blocks, unbuffered (they bypass the Windows file cache, so the buffer doesn't come back as cached RAM). The file is deleted when rewind closes it, crash or not; a leftover from a power cut is deleted at the next start.
-  - It writes continuously while the buffer runs: about 15 MB/s, or 54 GB an hour, at 120 Mbps. Settings shows "Replay buffer: SSD (2.8 GB file) · X written today, Y this session", and the log has a summary every hour. Pausing the replay stops the writes.
+  - It writes continuously while the buffer runs: at most 15 MB/s, or 54 GB an hour, at 120 Mbps, and less on easy scenes like the desktop. Settings shows "Replay buffer: SSD (2.4 GB file) · X written today, Y this session", and the log has a summary every hour. Pausing the replay stops the writes.
   - Saving a clip reads it back from the file on the save's own thread, through a second handle, so capture never waits.
 - **Memory (`"memory"`).** Everything in RAM, as before 0.2.0: nothing is written to the SSD until you save. `replay.max_ram_mb` caps it (0 = automatic, never more than half the RAM).
 

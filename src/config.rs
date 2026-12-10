@@ -362,8 +362,9 @@ impl Config {
     }
 
     /// The RAM the replay buffer may use, in MB, on a PC with
-    /// `system_ram_mb` of memory. Automatic mode allows 1.5x the estimate,
-    /// because VBR peaks reach 1.5x the average bitrate. Never more than half
+    /// `system_ram_mb` of memory. Automatic mode allows 1.25x the estimate:
+    /// the encoder never exceeds the bitrate setting, so the margin only
+    /// covers the extra keyframe interval the buffer keeps and audio. Never more than half
     /// of the PC's RAM, so a long buffer can't starve games of memory.
     pub fn buffer_ram_limit_mb(&self, system_ram_mb: u64) -> u64 {
         let wanted = match self.replay.max_ram_mb {
@@ -373,9 +374,9 @@ impl Config {
         wanted.min((system_ram_mb / 2).max(64))
     }
 
-    /// The automatic buffer size: 1.5x the estimate plus 64 MB.
+    /// The automatic buffer size: 1.25x the estimate plus 64 MB.
     fn auto_buffer_mb(&self) -> u64 {
-        self.estimated_buffer_mb() * 3 / 2 + 64
+        self.estimated_buffer_mb() * 5 / 4 + 64
     }
 
     /// Size of the SSD buffer file, in MB: the automatic RAM formula
@@ -481,7 +482,7 @@ mod tests {
         let mut cfg = Config::default(); // 120 Mbps, 120 s
         cfg.replay.storage = "memory".into();
         // 64 GB PC: the auto limit covers the full length with VBR headroom.
-        assert_eq!(cfg.buffer_ram_limit_mb(65_536), cfg.estimated_buffer_mb() * 3 / 2 + 64);
+        assert_eq!(cfg.buffer_ram_limit_mb(65_536), cfg.estimated_buffer_mb() * 5 / 4 + 64);
         assert_eq!(cfg.effective_replay_seconds(65_536), 120);
         // 20 minutes needs ~18 GB; on a 16 GB PC it is capped at 8 GB.
         cfg.replay.seconds = 1200;
@@ -523,11 +524,11 @@ mod tests {
     fn disk_buffer_size() {
         let mut cfg = Config::default(); // 120 Mbps, 120 s: ~1.8 GB of data
         // Same formula as the automatic RAM limit...
-        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 3 / 2 + 64);
+        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 5 / 4 + 64);
         // ...but never capped by the PC's RAM, and max_ram_mb doesn't apply.
         cfg.replay.seconds = 1200;
         cfg.replay.max_ram_mb = 2048;
-        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 3 / 2 + 64);
+        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 5 / 4 + 64);
         assert_eq!(cfg.buffer_limit_mb(16_384), cfg.disk_buffer_mb());
         assert_eq!(cfg.effective_replay_seconds(16_384), 1200);
         // In memory mode the RAM limit still cuts a long buffer short.

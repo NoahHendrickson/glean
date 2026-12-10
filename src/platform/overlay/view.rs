@@ -912,7 +912,7 @@ impl Panel {
         y + ROW_H
     }
 
-    /// What the running buffer is doing, e.g. "2.8 GB SSD file · 14.2 GB
+    /// What the running buffer is doing, e.g. "2.4 GB SSD file · 14.2 GB
     /// written today, 3.1 GB this session", or its RAM size in memory mode.
     /// True when it is a warning: the SSD was chosen but can't be used.
     fn storage_status(&self) -> Option<(String, bool)> {
