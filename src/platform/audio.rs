@@ -55,7 +55,7 @@ use windows::core::{HSTRING, IUnknown, Interface, PWSTR, implement};
 
 use super::aac::{AacEncoder, CHANNELS, SAMPLE_RATE, startup};
 use super::clock::now_hns;
-use super::game::{self, Game};
+use super::game::{Game, GameDetector};
 use super::video::Shared;
 use crate::audio_timeline::{FRAME, Timeline, mix_into};
 use crate::config::Config;
@@ -579,6 +579,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
     let mut game_in = Input::new("game");
     let mut others_in = Input::new("PC sounds");
     let mut game: Option<Game> = None;
+    let mut games = GameDetector::default();
     let mut last_game_check = Instant::now() - Duration::from_secs(10);
     let mut last_device_check = Instant::now();
     let mut next_k: Option<i64> = None;
@@ -627,12 +628,12 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         // Follow the foreground game once a second.
         if last_game_check.elapsed() >= Duration::from_secs(1) {
             last_game_check = Instant::now();
-            let fg = game::foreground_game();
+            let fg = games.foreground_game();
             let switch = match (&fg, &game) {
                 (Some(new), Some(old)) => new.pid != old.pid,
                 (Some(_), None) => true,
                 // Alt-tabbed away: keep the game's audio while it still runs.
-                (None, Some(old)) => !game::is_running(old.pid),
+                (None, Some(old)) => !games.is_running(old),
                 (None, None) => false,
             };
             if switch {
@@ -646,6 +647,10 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
                     input.retry_at = Instant::now();
                 }
                 *current_game.lock().unwrap() = game.clone();
+            } else if fg.is_some() {
+                // The same game, perhaps with a new window: keep the newest,
+                // which `is_running` checks while it is in the background.
+                game = fg;
             }
         }
 

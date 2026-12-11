@@ -3,7 +3,13 @@
 //! Per ANTICHEAT.md this never opens a handle to another process:
 //! - the process ID comes from the foreground window (`GetWindowThreadProcessId`);
 //! - the executable name comes from a Toolhelp32 process list snapshot, which
-//!   is a system-wide list read from the kernel, not from the game.
+//!   is a system-wide list read from the kernel, not from the game;
+//! - whether the game still runs, while it isn't in the foreground, comes
+//!   from its window (`IsWindow`), with the snapshot only once that is gone.
+//!
+//! The snapshot is the costly part, so `GameDetector` takes one only when
+//! a fullscreen window of a process it hasn't just looked up comes to the
+//! foreground.
 
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
@@ -12,7 +18,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId,
+    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +26,9 @@ pub struct Game {
     pub pid: u32,
     /// Executable name without ".exe", for clip file names.
     pub name: String,
+    /// The window that made it the foreground game, as its handle value.
+    /// Only ever asked whether it still exists and whose it is.
+    window: isize,
 }
 
 /// Fullscreen apps that are not games.
@@ -28,27 +37,62 @@ const NOT_GAMES: &[&str] = &[
     "applicationframehost", "searchhost", "startmenuexperiencehost", "shellexperiencehost", "lockapp", "rewind",
 ];
 
-/// The foreground window's process, if it covers its whole monitor
-/// (borderless or fullscreen) and isn't on the not-a-game list.
-pub fn foreground_game() -> Option<Game> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() || hwnd == GetShellWindow() || is_shell_class(hwnd) {
-            return None;
+/// Finds the foreground game, remembering the last process it looked up.
+#[derive(Default)]
+pub struct GameDetector {
+    /// The (window, process) last looked up, and the executable name the
+    /// snapshot gave (None: not in it).
+    last: Option<((isize, u32), Option<String>)>,
+}
+
+impl GameDetector {
+    /// The foreground window's process, if it covers its whole monitor
+    /// (borderless or fullscreen) and isn't on the not-a-game list. The
+    /// process snapshot runs only for a window or process other than the
+    /// last one looked up; the other checks run every time.
+    pub fn foreground_game(&mut self) -> Option<Game> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_invalid() || hwnd == GetShellWindow() || is_shell_class(hwnd) {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == GetCurrentProcessId() {
+                return None;
+            }
+            if !covers_monitor(hwnd) {
+                return None;
+            }
+            // The window is part of the key so a recycled process ID (a new
+            // process, so a new window) is looked up again.
+            let key = (hwnd.0 as isize, pid);
+            let name = match &self.last {
+                Some((k, name)) if *k == key => name.clone(),
+                _ => {
+                    let name = process_name(pid);
+                    self.last = Some((key, name.clone()));
+                    name
+                }
+            }?;
+            if NOT_GAMES.contains(&name.to_ascii_lowercase().as_str()) {
+                return None;
+            }
+            Some(Game { pid, name, window: key.0 })
         }
+    }
+
+    /// Whether `game` is still running: its window still exists and still
+    /// belongs to it, or, once that window is gone, the process snapshot
+    /// still lists it.
+    pub fn is_running(&self, game: &Game) -> bool {
+        let hwnd = HWND(game.window as _);
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == GetCurrentProcessId() {
-            return None;
+        let window_alive = unsafe { IsWindow(Some(hwnd)).as_bool() && GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0 };
+        if window_alive && pid == game.pid {
+            return true;
         }
-        if !covers_monitor(hwnd) {
-            return None;
-        }
-        let name = process_name(pid)?;
-        if NOT_GAMES.contains(&name.to_ascii_lowercase().as_str()) {
-            return None;
-        }
-        Some(Game { pid, name })
+        is_running(game.pid)
     }
 }
 
