@@ -1,0 +1,2 @@
+# The update tests verify signatures over these exact bytes, even on Windows.
+tests/fixtures/update/fixture.bin -text

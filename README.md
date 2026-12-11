@@ -146,9 +146,13 @@ From macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
 
 On Windows: `cargo build --release`.
 
-Tests (any OS; the MP4 round-trip test needs `ffmpeg`/`ffprobe` on PATH):
+Run the tests on any OS with `cargo test --locked`. Local runs skip MP4 round trips when `ffmpeg` or `ffprobe` is missing and skip AV1 checks without `libsvtav1`.
 
-    cargo test
+Every pull request and push to `main` builds `glean.exe` and runs the tests on Windows. CI requires the media checks to run. To reproduce that locally, install FFmpeg with `libx265`, `libsvtav1`, HEVC and AV1 decoding, and put both `ffmpeg` and `ffprobe` on PATH.
+
+    GLEAN_REQUIRE_MEDIA=1 cargo test --locked
+
+In PowerShell, set `$env:GLEAN_REQUIRE_MEDIA = '1'` before running `cargo test --locked`. The tests use software codecs and need no NVIDIA GPU.
 
 The NVENC bindings in `src/platform/nvenc_sys.rs` are generated from `third_party/nvenc/nvEncodeAPI.h`. To regenerate them, run `scripts/gen-nvenc-bindings.sh`.
 

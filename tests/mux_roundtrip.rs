@@ -3,7 +3,7 @@
 //! the encoder wrapper does, feed them through the replay ring and the
 //! muxer, then verify ffmpeg decodes our file to the exact same frames and
 //! samples. The streaming recorder is held to the same bar.
-//! Every check runs for both codecs. Skipped (passes with a note) if
+//! Every check runs for both codecs. Outside CI, skipped with a note if
 //! ffmpeg/ffprobe aren't installed; the AV1 checks also need ffmpeg built
 //! with libsvtav1 (encode) and an AV1 decoder.
 
@@ -26,17 +26,18 @@ const CLOCK_OFFSET: i64 = 123_456_789_012;
 /// video whose pts is this much later.
 const AUDIO_LAG: i64 = HNS_PER_SECOND * 150 / 1000;
 
-fn have_ffmpeg() -> bool {
-    ["ffmpeg", "ffprobe"]
-        .iter()
-        .all(|t| Command::new(t).arg("-version").output().is_ok_and(|o| o.status.success()))
-}
-
-/// Whether this machine can run the round trip for `codec`; prints why not.
+/// Local runs can opt out of media coverage by leaving the tools off PATH.
+/// In CI always run the real encode, probe and decode commands. A missing
+/// binary, encoder or decoder then fails at the command that needs it.
 fn can_test(codec: VideoCodec) -> bool {
-    if !have_ffmpeg() {
-        eprintln!("ffmpeg not found; skipping");
-        return false;
+    if std::env::var("GLEAN_REQUIRE_MEDIA").as_deref() == Ok("1") {
+        return true;
+    }
+    for tool in ["ffmpeg", "ffprobe"] {
+        if !Command::new(tool).arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("{tool} unavailable; skipping");
+            return false;
+        }
     }
     if codec == VideoCodec::Av1 {
         let encoders = Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output().unwrap();
@@ -49,7 +50,7 @@ fn can_test(codec: VideoCodec) -> bool {
 }
 
 fn run(cmd: &mut Command) -> String {
-    let out = cmd.output().expect("spawn");
+    let out = cmd.output().unwrap_or_else(|e| panic!("could not run {cmd:?}: {e}"));
     assert!(
         out.status.success(),
         "{cmd:?} failed:\n{}",

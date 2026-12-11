@@ -1,0 +1,45 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build glean.exe
+        run: cargo build --locked
+
+      - name: Install FFmpeg and FFprobe
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $url = 'https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/ffmpeg-8.1.2-full_build.7z'
+          $sha256 = '0fff188997a499b5382e0f66e845d4556c48c54f0113ebed4853d556dbdd7059'
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.7z -MaximumRetryCount 3
+          if ((Get-FileHash ffmpeg.7z -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'FFmpeg archive checksum mismatch'
+          }
+          7z e ffmpeg.7z -r -oMediaTools ffmpeg.exe ffprobe.exe
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg extraction failed' }
+          foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+            if (!(Test-Path "MediaTools\$tool")) { throw "Missing $tool in FFmpeg archive" }
+          }
+          "$PWD\MediaTools" >> $env:GITHUB_PATH
+
+      - name: Run Rust tests including HEVC and AV1 round trips
+        env:
+          GLEAN_REQUIRE_MEDIA: '1'
+        run: cargo test --locked
