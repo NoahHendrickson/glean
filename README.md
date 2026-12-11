@@ -1,4 +1,6 @@
-# rewind
+# glean
+
+glean was called rewind until 0.4.0.
 
 An always-on replay buffer and recorder for Windows and NVIDIA GPUs. It sits in the tray from login, keeps the last N seconds of your screen in a fixed-size file on the SSD (or in RAM, if you prefer), and saves them as an MP4 when you press a hotkey. It can also record full-length videos, and Alt+P opens a panel over whatever you're doing.
 
@@ -21,16 +23,16 @@ It is built to fix three problems with NVIDIA Instant Replay:
   - The replay buffer keeps only the Clip audio tracks, captured all the time. Tracks only recordings use, and any capture only they need (with the defaults: Game, PC sounds and Mic, and the two per-process captures), start with a recording and stop with it. They can begin a few tens of ms after the recording's first frame; they stay in sync, starting with that much silence. Settings files from 0.2.x (`mix_track`, `system_track` and so on) still load: a Two tracks setup carries over to Clip audio, and recordings get Mix + separate.
 - **The buffer barely touches RAM.** By default it lives in one preallocated file on the SSD that loops in place, with only a small index in RAM (a few MB). If you'd rather not write to the SSD, `replay.storage = "memory"` keeps it all in RAM instead. See [Where the buffer lives](#where-the-buffer-lives).
 
-Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), rewind falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
+Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), glean falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
 
-**Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what rewind never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
+**Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what glean never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
 - No input simulation, no admin rights, no drivers.
 - No in-game overlay. The Alt+P panel is an ordinary window, like alt-tabbing to another app. It is never drawn into the game, never kept on top, and uses the normal Windows cursor.
 
 ## Status
 
-rewind has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table says what has been checked there and what is only tested on macOS.
+glean has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table says what has been checked there and what is only tested on macOS.
 
 | Part | State |
 |---|---|
@@ -52,82 +54,95 @@ rewind has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table sa
 
 ## Using it
 
-1. Copy `rewind.exe` anywhere, for example `C:\Tools\rewind\`, and run it. A tray icon appears.
+1. Copy `glean.exe` anywhere, for example `C:\Tools\glean\`, and run it. glean's logo appears in the tray (white on a dark taskbar, dark on a light one).
 2. The hotkeys:
 
    | Key | Does |
    |---|---|
-   | **Alt+F10** | Save the last 2 minutes to `Videos\rewind\` |
+   | **Alt+F10** | Save the last minute (or the length you set) to `Videos\glean\` |
    | **Alt+F9** | Start or stop a full-length recording |
    | **Alt+P** | Open or close the overlay |
 
-   If NVIDIA's overlay still owns one of these, rewind shows a notification; change it in Settings.
+   If NVIDIA's overlay still owns one of these, glean shows a notification; change it in Settings.
 
-   Saves and recordings are confirmed silently, with a small card in a corner of a monitor rewind isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, rewind confirms with a tray notification when nothing is fullscreen, and over a game it stays quiet: the clip appears in the overlay.
+   Saves and recordings are confirmed with a short, quiet chime and a small card in a corner of a monitor glean isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, glean confirms with a tray notification when nothing is fullscreen, and over a game only the chime plays: the clip appears in the overlay. The chime plays once the file is written, so it is never in the clip it confirms, but the PC sound tracks of a later clip or of a running recording can pick it up. Turn it off with `notice.sound = false` in the settings file.
 3. **The overlay (Alt+P)** is a panel centered on your primary monitor (or, under Settings > Screens, on the monitor you're using) with:
-   - a header with a pause/resume button for the replay buffer, its status and how much is buffered, and the game rewind detected;
+   - a header with a pause/resume button for the replay buffer, its status and how much is buffered, and the game glean detected;
    - a Save clip button;
    - Start/Stop recording with the running time;
    - your recent clips with thumbnails (click to play; right-click to show in folder or delete to the Recycle Bin);
-   - quick settings: bitrate, fps, the codec (AV1 or HEVC, beside the resolution being captured), where the replay buffer lives (SSD or Memory; hover the info button beside it to see its size and how much it has written), the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and replay length (presets from 30 s to 10 min, or any custom length up to 30 min). Saving capture settings (video, audio, the replay buffer) restarts capture, which clears the buffer. Hotkeys, the clips folder, the notice and overlay settings and the update settings apply without a restart.
+   - a settings menu (the gear beside the close button) with "Start with Windows", the clips folder, and "Check for updates" or "Update to X.Y.Z";
+   - quick settings: Quality (frame rate and bitrate in one row), the codec (AV1 or HEVC, beside the resolution being captured), the replay buffer (its length, 1 minute by default: step it with - and +, or click it and type any length up to 30 min, like 3:30 or 90s; and where it lives, SSD or Memory; hover the info button to see its size and how much it has written), the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and which monitor the overlay and the "Clip saved" card use. Changes save on their own a moment after you make them ("Saved" shows beside the tabs); capture settings (video, audio, the replay buffer) restart capture when they save, which clears the buffer. Hotkeys, the clips folder, the notice and overlay settings and the update settings apply without a restart.
 
-   The replay buffer's length costs space: about 0.9 GB per minute at 120 Mbps. On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and rewind never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
+   The replay buffer's length costs space: about 0.9 GB per minute at 120 Mbps. On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and glean never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
 
    It takes focus like any window, so press Alt+P or Esc, or click back into the game, to close it.
-4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
-5. **Updates.** About 30 s after startup and then once a day, rewind quietly checks GitHub for a new version (turn this off in Settings > About, or with `updates.check_automatically = false`). When one is out, the overlay header says "Update available", and Settings and the tray menu offer "Update to X.Y.Z". Nothing installs until you click it, and never during a recording. Updating restarts rewind, which clears the replay buffer. rewind must be in a folder your account can write to (not Program Files); it never asks for admin rights.
-6. Settings live in `%APPDATA%\rewind\rewind.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time rewind starts.
-7. The log is at `%LOCALAPPDATA%\rewind\rewind.log`.
+4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it; replay is on from the moment glean starts), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
+5. **Updates.** About 30 s after startup and then once a day, glean quietly checks GitHub for a new version (to turn this off, set `updates.check_automatically = false` in the settings file). When one is out, the overlay header says "Update available", and the overlay's settings menu and the tray menu offer "Update to X.Y.Z". Nothing installs until you click it, and never during a recording. Updating restarts glean, which clears the replay buffer. glean must be in a folder your account can write to (not Program Files); it never asks for admin rights.
+6. Settings live in `%APPDATA%\glean\glean.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time glean starts.
+7. The log is at `%LOCALAPPDATA%\glean\glean.log`.
 
 ## When something goes wrong
 
-rewind watches itself, so a failure shows up in the tray instead of in a clip you needed.
+glean watches itself, so a failure shows up in the tray instead of in a clip you needed.
 
-- **The tray icon turns into a warning sign** while something is wrong, and its tooltip and the overlay say what: capture restarting or not started, audio off, the buffer in RAM instead of on the SSD, a chosen audio device missing, or a hotkey taken by another app. It goes back to normal by itself once the problem clears. Nothing pops up for these.
+- **The tray icon turns amber** while something is wrong, and its tooltip and the overlay say what: capture restarting or not started, audio off, the buffer in RAM instead of on the SSD, a chosen audio device missing, or a hotkey taken by another app. It goes back to normal by itself once the problem clears. Nothing pops up for these.
 - **Capture restarts on its own.** If the recorded monitor goes away (powered off, unplugged, a display mode change), or the GPU or driver resets, capture starts again every 2 seconds until it works. If another monitor stood in as the primary meanwhile, capture moves back to the right one within 2 seconds of it returning. The replay buffer starts over from then.
-- **A crashed thread is restarted.** If the video or audio thread crashes, rewind restarts capture within a few seconds and says so with a card. If it crashes again within 10 minutes, rewind tries once a minute instead, without more cards, and the tray icon shows capture is down. If rewind itself crashes, it starts again, and so does Windows after a hard crash or a hang (`RegisterApplicationRestart`). Neither happens if it crashed within a minute of starting, so a crash at startup can't loop. Crashes are logged with a backtrace.
-- **A recording survives a crash or a power cut.** While recording, rewind keeps a small journal next to the file (`<name>.mp4.journal`) with each sample's place in it, updated every second. If the recording never finishes, rewind makes it playable at the next start, up to the last second or so it wrote, and says so with a card. A recording that hits a write error is saved the same way right away.
+- **A crashed thread is restarted.** If the video or audio thread crashes, glean restarts capture within a few seconds and says so with a card. If it crashes again within 10 minutes, glean tries once a minute instead, without more cards, and the tray icon shows capture is down. If glean itself crashes, it starts again, and so does Windows after a hard crash or a hang (`RegisterApplicationRestart`). Neither happens if it crashed within a minute of starting, so a crash at startup can't loop. Crashes are logged with a backtrace.
+- **A recording survives a crash or a power cut.** While recording, glean keeps a small journal next to the file (`<name>.mp4.journal`) with each sample's place in it, updated every second. If the recording never finishes, glean makes it playable at the next start, up to the last second or so it wrote, and says so with a card. A recording that hits a write error is saved the same way right away.
 - **A recording stops before the drive fills up.** A recording needs at least 5 GB free on the clips folder's drive to start, and it stops and saves itself if free space falls below 2 GB, with a card saying why.
 - **A recording stops if the drive can't keep up.** Video and audio waiting to be written to a recording are capped (16,384 packets, over a minute at 120 fps). If the drive falls that far behind, the recording stops and saves what it has, with a card saying why, instead of filling RAM. The replay buffer carries on.
 - **Stuck capture and GPU resets show up.** If the video loop stops running for 5 seconds, the tray icon and overlay say capture is stuck. A GPU or driver reset (TDR) is caught within 2 seconds and capture restarts.
-- **Audio after sleep.** When the PC wakes from sleep, or the audio thread was held up, rewind skips the audio it missed instead of filling the gap with minutes of silence, and logs how much it skipped. A gap in the audio itself is never filled with more than a second of silence.
-- **A broken settings file doesn't stop rewind.** If `rewind.toml` can't be read, rewind moves it to `rewind.toml.bad`, starts with the default settings, and says so with a card. Settings also refuses hotkeys that would fire while typing (a letter without a modifier) or close windows (Alt+F4), and a clips folder that isn't a full path.
-- **A missing clips folder doesn't stop rewind.** If the clips folder is on a drive that isn't there yet, the replay buffer still starts, a card says saves will fail, and each save or recording tries to create the folder again. If rewind can't start at all, the log says why.
+- **Audio after sleep.** When the PC wakes from sleep, or the audio thread was held up, glean skips the audio it missed instead of filling the gap with minutes of silence, and logs how much it skipped. A gap in the audio itself is never filled with more than a second of silence.
+- **A broken settings file doesn't stop glean.** If `glean.toml` can't be read, glean moves it to `glean.toml.bad`, starts with the default settings, and says so with a card. Settings also refuses hotkeys that would fire while typing (a letter without a modifier) or close windows (Alt+F4), and a clips folder that isn't a full path.
+- **A missing clips folder doesn't stop glean.** If the clips folder is on a drive that isn't there yet, the replay buffer still starts, a card says saves will fail, and each save or recording tries to create the folder again. If glean can't start at all, the log says why.
 - **Files are never overwritten.** A clip or recording that would get the name of an existing file gets " (2)", " (3)" and so on, and so does a recovered recording.
 - **Deleting a clip from the overlay sends it to the Recycle Bin.** If it can't (a network drive, or a full bin), Windows asks before deleting it for good.
 - **The log has a health line once a minute**: how many frames were new, repeated, late or skipped, encoder and capture restarts, audio buffers that arrived too late, clock drift corrections and lost audio captures, and where the buffer is. For example: `health: video 7200 ticks (6950 new frames, 250 repeats, 0 late, 0 skips), 0 encoder starts, 0 pipeline restarts; audio 0 late buffers, 12 drift fixes, 0 captures lost; buffer on the SSD (2316 MB file)`.
 
 ## Where the buffer lives
 
-`replay.storage` in Settings ("Replay buffer: SSD / Memory") or in `rewind.toml`:
+`replay.storage` in Settings ("Replay buffer: SSD / Memory") or in `glean.toml`:
 
-- **SSD (`"disk"`, the default).** The buffer is one file, `%LOCALAPPDATA%\rewind\replay.buf`, created at capture start and used as a loop: new video overwrites the oldest in place.
-  - Its size is the same formula as the automatic RAM limit, 1.25x the estimate plus 64 MB. The encoder never goes above the bitrate you set (busy scenes run at it, easy ones like the desktop use less), so the margin only covers the extra keyframe interval kept and audio. At the default 120 Mbps and 2 minutes, that is about a 2.4 GB file. There is no half-of-RAM cap, but rewind refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
-  - RAM use is the packet index (about 40 bytes per packet, roughly 1.3 MB for 2 minutes at 120 fps) plus a 1 MB staging block and a couple of spare blocks: about 5 MB at the defaults. If the SSD is briefly slow, up to 32 MB more queues while it catches up.
-  - Writes are whole 1 MB blocks, unbuffered (they bypass the Windows file cache, so the buffer doesn't come back as cached RAM). The file is deleted when rewind closes it, crash or not; a leftover from a power cut is deleted at the next start.
+- **SSD (`"disk"`, the default).** The buffer is one file, `%LOCALAPPDATA%\glean\replay.buf`, created at capture start and used as a loop: new video overwrites the oldest in place.
+  - Its size is the same formula as the automatic RAM limit, 1.25x the estimate plus 64 MB. The encoder never goes above the bitrate you set (busy scenes run at it, easy ones like the desktop use less), so the margin only covers the extra keyframe interval kept and audio. At the default 120 Mbps and 1 minute, that is about a 1.2 GB file (2.4 GB for 2 minutes). There is no half-of-RAM cap, but glean refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
+  - RAM use is the packet index (about 40 bytes per packet, roughly 0.7 MB for a minute at 120 fps) plus a 1 MB staging block and a couple of spare blocks: about 5 MB at the defaults. If the SSD is briefly slow, up to 32 MB more queues while it catches up.
+  - Writes are whole 1 MB blocks, unbuffered (they bypass the Windows file cache, so the buffer doesn't come back as cached RAM). The file is deleted when glean closes it, crash or not; a leftover from a power cut is deleted at the next start.
   - It writes continuously while the buffer runs: at most 15 MB/s, or 54 GB an hour, at 120 Mbps, and less on easy scenes like the desktop. Settings shows "Replay buffer: SSD (2.4 GB file) · X written today, Y this session", and the log has a summary every hour. Pausing the replay stops the writes.
   - Saving a clip reads it back from the file on the save's own thread, through a second handle, so capture never waits. It streams the clip straight into the MP4 through a cache of a few 1 MB blocks (8 MB, up to 32 MB at very high bitrates), so a save adds only that much RAM however long the clip. Saving from Memory writes straight from the buffer, without a second copy.
 - **Memory (`"memory"`).** Everything in RAM, as before 0.2.0: nothing is written to the SSD until you save. `replay.max_ram_mb` caps it (0 = automatic, never more than half the RAM).
 
-The SSD can never stop the buffer. If a write or read fails, the disk fills up, or the SSD falls more than 32 MB behind, rewind moves the buffer to RAM at the RAM limit, logs why, and shows a notice (in the overlay and as a tray notification). The stream carries on; only the history from before the switch is lost. Every minute it tries the SSD again; when the file works, it fills alongside the RAM buffer and takes over once it holds the full replay length, so switching back loses nothing. Saving settings or restarting rewind also starts on the SSD again.
+The SSD can never stop the buffer. If a write or read fails, the disk fills up, or the SSD falls more than 32 MB behind, glean moves the buffer to RAM at the RAM limit, logs why, and shows a notice (in the overlay and as a tray notification). The stream carries on; only the history from before the switch is lost. Every minute it tries the SSD again; when the file works, it fills alongside the RAM buffer and takes over once it holds the full replay length, so switching back loses nothing. Saving settings or restarting glean also starts on the SSD again.
 
-Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which rewind will never do.
+Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which glean will never do.
 
-To remove rewind: untick "Start with Windows", exit, then delete the folder, `%APPDATA%\rewind` and `%LOCALAPPDATA%\rewind`.
+To remove glean: untick "Start with Windows", exit, then delete the folder, `%APPDATA%\glean` and `%LOCALAPPDATA%\glean`.
+
+### Coming from rewind
+
+Updating rewind 0.3.x installs glean 0.4.0. On its first start, glean:
+
+- renames its exe from `rewind.exe` to `glean.exe`, in the same folder, and restarts from it (the folder keeps its name). If `glean.exe` already exists there, or the folder can't be written, it stays `rewind.exe` and runs as normal.
+- copies `%APPDATA%\rewind\rewind.toml` to `%APPDATA%\glean\glean.toml`, unless glean already has settings. Your clips folder comes with it, so clips keep going to `Videos\rewind` (new installs use `Videos\glean`). The old file stays as a backup.
+- moves the gallery thumbnails to `%LOCALAPPDATA%\glean`, and deletes a replay buffer file a power cut left in `%LOCALAPPDATA%\rewind`.
+- turns rewind's "Start with Windows" entry into glean's, if it was on.
+- says "rewind is now glean" with a card.
+
+rewind and glean never run at the same time. Once glean is running, `%APPDATA%\rewind` and `%LOCALAPPDATA%\rewind` (the old settings and log) can be deleted.
 
 ## Staying out of the game's way
 
-- **Capture asks for no more frames than it records.** Windows hands over a frame every time the screen updates, up to the monitor's refresh rate. On a monitor at least twice as fast as the recording (240 Hz and 120 fps, say), rewind asks Windows 11 24H2 for at most one frame per recorded frame, so the compositor stops copying frames that would be thrown away. If rewind's encoder timer lines up with the frame arrivals and starts missing frames, it moves its timer half a frame. If frames still go missing, which happens with variable refresh (G-Sync) while a game runs between the recording rate and the refresh rate, it takes every frame again for the rest of the session. The log says which of these happened (`capture:` lines).
+- **Capture asks for no more frames than it records.** Windows hands over a frame every time the screen updates, up to the monitor's refresh rate. On a monitor at least twice as fast as the recording (240 Hz and 120 fps, say), glean asks Windows 11 24H2 for at most one frame per recorded frame, so the compositor stops copying frames that would be thrown away. If glean's encoder timer lines up with the frame arrivals and starts missing frames, it moves its timer half a frame. If frames still go missing, which happens with variable refresh (G-Sync) while a game runs between the recording rate and the refresh rate, it takes every frame again for the rest of the session. The log says which of these happened (`capture:` lines).
 - **Chores run in background mode.** Saving clips, update checks and downloads, and re-creating the SSD buffer run at Windows' background priority: low CPU, disk and memory priority. Writing a recording runs one step below normal. Capture, encoding and audio stay at normal priority, so frames are never dropped.
 
-Measured in Destiny 2 with v0.1.0 (PresentMon, 1440p, 120 fps AV1, NVIDIA Instant Replay also running): average and 1% low frame rates with rewind on and off were within run-to-run noise. rewind used about 14 points of the video encoder, about 6 points of GPU, and 5-7% of one CPU core.
+Measured in Destiny 2 with v0.1.0 (PresentMon, 1440p, 120 fps AV1, NVIDIA Instant Replay also running): average and 1% low frame rates with glean on and off were within run-to-run noise. glean used about 14 points of the video encoder, about 6 points of GPU, and 5-7% of one CPU core.
 
 ## Building
 
 From macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
 
     cargo xwin build --release --target x86_64-pc-windows-msvc
-    # -> target/x86_64-pc-windows-msvc/release/rewind.exe
+    # -> target/x86_64-pc-windows-msvc/release/glean.exe
 
 On Windows: `cargo build --release`.
 
@@ -144,24 +159,26 @@ To publish a release:
 1. Bump `version` in `Cargo.toml`, commit and push.
 2. Run `scripts/release.sh notes.md` (or pass the notes as text: `scripts/release.sh "Fixes audio drift."`).
 
-The script refuses if the tree is dirty, the commit isn't pushed, or the tag `v<version>` already exists. It runs the tests, builds `dist/rewind.exe`, signs it with the minisign key at `~/.config/rewind-release/rewind.key` (trusted comment `rewind <version>`), checks the signature against the public key in `src/update.rs`, writes `dist/latest.json`, and creates the GitHub release with all three files.
+The script refuses if the tree is dirty, the commit isn't pushed, or the tag `v<version>` already exists. It runs the tests, builds `dist/glean.exe`, signs it with the minisign key at `~/.config/rewind-release/rewind.key` (trusted comment `glean <version>`), checks the signature against the public key in `src/update.rs`, writes `dist/latest.json`, and creates the GitHub release with all three files.
 
-How a running rewind updates (`src/update.rs`, `src/platform/updater.rs`):
+0.4.0 is the bridge from rewind: copies of rewind only install a download from `github.com/NoahHendrickson/rewind/releases/download/` signed `rewind <version>`. So the script signs 0.4.0 that way and gives it a URL under the old repo name, which GitHub redirects to the renamed repo. glean accepts both forms.
 
-1. It fetches `https://github.com/NoahHendrickson/rewind/releases/latest/download/latest.json` over HTTPS (WinHTTP, User-Agent `rewind-updater/<version>`).
-2. If that version is newer than its own, it offers the update. On your click it downloads `rewind.exe` (at most 50 MB) and checks it: the SHA-256 must match, the minisign signature must verify against the key built into rewind, and the signature's trusted comment must be exactly `rewind <version>`, so an old signed build can't pose as a new one. Only then is it written to `rewind.exe.new`.
-3. It stops capture, renames the running `rewind.exe` to `rewind.exe.old`, moves `rewind.exe.new` into place, starts it with `--after-update`, and exits. The new version waits up to 10 s for the old one to exit, then deletes `rewind.exe.old`.
+How a running glean updates (`src/update.rs`, `src/platform/updater.rs`):
+
+1. It fetches `https://github.com/NoahHendrickson/glean/releases/latest/download/latest.json` over HTTPS (WinHTTP, User-Agent `glean-updater/<version>`).
+2. If that version is newer than its own, it offers the update. On your click it downloads `glean.exe` (at most 50 MB) and checks it: the SHA-256 must match, the minisign signature must verify against the key built into glean, and the signature's trusted comment must be exactly `glean <version>` (or `rewind <version>`, from before the rename), so an old signed build can't pose as a new one. Only then is it written to `glean.exe.new`.
+3. It stops capture, renames the running `glean.exe` to `glean.exe.old`, moves `glean.exe.new` into place, starts it with `--after-update`, and exits. The new version waits up to 30 s for the old one to exit, then deletes `glean.exe.old` (and a `rewind.exe.old` the update from rewind left).
 4. If any step fails, the renames are undone and the old version keeps running, with a notice. Every step is logged.
 
 The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in the .exe from `third_party/fonts/` (the Regular, Medium and SemiBold static instances, about 300 KB). It is licensed under the SIL Open Font License 1.1; see `third_party/fonts/OFL.txt`. If it fails to load, the panel falls back to Segoe UI Variable Text, then Segoe UI.
 
-The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for rewind.
+The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for glean.
 
 ## First run on the PC: what to check
 
 These are the build plan's milestones M1 to M5. Do them in order, at the desktop first, then in a game's menus, then in real play.
 
-1. **It starts.** The tray icon appears, and the log shows "replay buffer: 120 s on the SSD, ... MB file ... RAM overhead about 5 MB", the GPU, "starting encoder WxH @ 120 fps ... AV1", "NVENC AV1: ... B-frame(s)" (no "using HEVC instead" warning) and "audio: system = ..." and "audio: mic = ..." naming the devices in use. A line "NVENC AV1: a ...-byte buffer ... regrouping" is fine; it records how the driver packs AV1 output.
+1. **It starts.** The tray icon appears, and the log shows "replay buffer: 60 s on the SSD, ... MB file ... RAM overhead about 5 MB", the GPU, "starting encoder WxH @ 120 fps ... AV1", "NVENC AV1: ... B-frame(s)" (no "using HEVC instead" warning) and "audio: system = ..." and "audio: mic = ..." naming the devices in use. A line "NVENC AV1: a ...-byte buffer ... regrouping" is fine; it records how the driver packs AV1 output.
 2. **A desktop clip.** Move some windows around, then press Alt+F10. The "Clip saved" card should appear on the other monitor, and a file in the clips folder.
    - Check it with `ffprobe`: AV1 (`av01`) at native resolution and `avg_frame_rate=120/1`, `color_range=tv`, `color_primaries=bt709`, plus one AAC track named Mix (with the default Clip audio). A recording has Mix, Game, PC sounds and Mic, in that order, with only Mix enabled. `ffmpeg -v error -i clip.mp4 -f null -` should print nothing.
    - Check the colours look right. The encoder is told BT.709, so verify it.
@@ -174,6 +191,6 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
    - your password manager
    - the lock screen
 5. **Game and PC sounds tracks.** Record in a borderless game with Discord or a browser playing: the Game track should contain only the game, and PC sounds everything but the game. Switch to another game during the recording; both should follow it.
-6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then rewind. Once a minute the log has `nvenc: lock wait avg X ms, max Y ms over N outputs`: how long the video thread waits for each encoded frame, which decides whether NVENC's async mode is worth adding.
+6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then glean. Once a minute the log has `nvenc: lock wait avg X ms, max Y ms over N outputs`: how long the video thread waits for each encoded frame, which decides whether NVENC's async mode is worth adding.
 7. **Recording.** Press Alt+F9, play for a few minutes with an alt-tab in the middle, then press Alt+F9 again. The file should play from start to end with its audio, and the replay buffer should keep working throughout.
 8. **Overlay and the mouse.** In a game's menus, open and close Alt+P a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.

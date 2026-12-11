@@ -1,5 +1,5 @@
-//! User settings, stored as `rewind.toml` next to the executable (or in
-//! `%APPDATA%\rewind\` on Windows). Every field has a default, so a missing
+//! User settings, stored as `glean.toml` next to the executable (or in
+//! `%APPDATA%\glean\` on Windows). Every field has a default, so a missing
 //! or partial file still loads.
 
 use anyhow::{Context, Result, bail};
@@ -25,7 +25,7 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct VideoConfig {
-    /// "av1" (the default) or "hevc". If the GPU can't encode AV1, rewind
+    /// "av1" (the default) or "hevc". If the GPU can't encode AV1, glean
     /// falls back to HEVC. "h264" is not supported.
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
@@ -47,7 +47,7 @@ pub struct ReplayConfig {
     /// How much history the replay buffer keeps.
     pub seconds: u32,
     /// Where the buffer lives: "disk" (the default), a fixed-size file on
-    /// the SSD, or "memory", in RAM. If the SSD can't be used, rewind keeps
+    /// the SSD, or "memory", in RAM. If the SSD can't be used, glean keeps
     /// the buffer in RAM instead and says so.
     pub storage: String,
     /// RAM cap for the buffer when it is in RAM (in memory mode, or after a
@@ -67,7 +67,7 @@ pub enum ReplayStorage {
 }
 
 impl ReplayStorage {
-    /// The value written to rewind.toml.
+    /// The value written to glean.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             ReplayStorage::Disk => "disk",
@@ -97,7 +97,7 @@ impl TrackLayout {
     pub const CLIP_DEFAULT: TrackLayout = TrackLayout::One;
     pub const RECORDING_DEFAULT: TrackLayout = TrackLayout::MixSeparate;
 
-    /// The value written to rewind.toml.
+    /// The value written to glean.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             TrackLayout::One => "one",
@@ -210,6 +210,8 @@ pub struct NoticeConfig {
     /// "top_right", or "off" for no card (then a tray notification, only
     /// while nothing is fullscreen).
     pub corner: String,
+    /// A short chime once a clip or a recording is saved (`crate::chime`).
+    pub sound: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -231,7 +233,7 @@ impl OverlayMonitor {
     pub const ALL: [OverlayMonitor; 2] = [OverlayMonitor::Primary, OverlayMonitor::Focused];
     pub const DEFAULT: OverlayMonitor = OverlayMonitor::Primary;
 
-    /// The value written to rewind.toml.
+    /// The value written to glean.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             OverlayMonitor::Primary => "primary",
@@ -255,7 +257,7 @@ impl NoticeCorner {
         [NoticeCorner::BottomLeft, NoticeCorner::BottomRight, NoticeCorner::TopLeft, NoticeCorner::TopRight, NoticeCorner::Off];
     pub const DEFAULT: NoticeCorner = NoticeCorner::BottomLeft;
 
-    /// The value written to rewind.toml.
+    /// The value written to glean.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             NoticeCorner::BottomLeft => "bottom_left",
@@ -283,7 +285,7 @@ impl Default for VideoConfig {
 
 impl Default for ReplayConfig {
     fn default() -> Self {
-        Self { seconds: 120, storage: "disk".into(), max_ram_mb: 0 }
+        Self { seconds: 60, storage: "disk".into(), max_ram_mb: 0 }
     }
 }
 
@@ -312,13 +314,13 @@ impl Default for HotkeyConfig {
 
 impl Default for OutputConfig {
     fn default() -> Self {
-        Self { folder: "%USERPROFILE%\\Videos\\rewind".into() }
+        Self { folder: "%USERPROFILE%\\Videos\\glean".into() }
     }
 }
 
 impl Default for NoticeConfig {
     fn default() -> Self {
-        Self { corner: NoticeCorner::DEFAULT.as_str().into() }
+        Self { corner: NoticeCorner::DEFAULT.as_str().into(), sound: true }
     }
 }
 
@@ -336,7 +338,7 @@ impl Default for UpdatesConfig {
 
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self> {
-        let mut cfg: Config = toml::from_str(text).context("reading rewind.toml")?;
+        let mut cfg: Config = toml::from_str(text).context("reading glean.toml")?;
         // A 0.2.x file: its clip layout carries over if the old switches
         // describe one; recordings get the new default either way.
         let a = &mut cfg.audio;
@@ -391,7 +393,7 @@ impl Config {
         }
         if !folder_is_absolute(&self.output.folder) {
             bail!(
-                "output.folder must be a full path like C:\\Users\\you\\Videos\\rewind or %USERPROFILE%\\Videos\\rewind, got {:?}",
+                "output.folder must be a full path like C:\\Users\\you\\Videos\\glean or %USERPROFILE%\\Videos\\glean, got {:?}",
                 self.output.folder
             );
         }
@@ -629,7 +631,8 @@ mod tests {
 
     #[test]
     fn replay_length_sizes_the_ram_limit() {
-        let mut cfg = Config::default(); // 120 Mbps, 120 s
+        let mut cfg = Config::default(); // 120 Mbps
+        cfg.replay.seconds = 120;
         cfg.replay.storage = "memory".into();
         // 64 GB PC: the auto limit covers the full length with VBR headroom.
         assert_eq!(cfg.buffer_ram_limit_mb(65_536), cfg.estimated_buffer_mb() * 5 / 4 + 64);
@@ -672,7 +675,8 @@ mod tests {
 
     #[test]
     fn disk_buffer_size() {
-        let mut cfg = Config::default(); // 120 Mbps, 120 s: ~1.8 GB of data
+        let mut cfg = Config::default(); // 120 Mbps
+        cfg.replay.seconds = 120; // ~1.8 GB of data
         // Same formula as the automatic RAM limit...
         assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 5 / 4 + 64);
         // ...but never capped by the PC's RAM, and max_ram_mb doesn't apply.
@@ -709,7 +713,7 @@ mod tests {
         assert_eq!(cfg.video.bitrate_mbps, 200);
         assert_eq!(cfg.video.fps, 120);
         assert_eq!(cfg.video.codec, "av1");
-        assert_eq!(cfg.replay.seconds, 120);
+        assert_eq!(cfg.replay.seconds, 60);
     }
 
     #[test]
@@ -769,7 +773,7 @@ mod tests {
             ("clips", false),
             ("\\\\nas\\clips", true),
             ("D:\\Clips", true),
-            ("%USERPROFILE%\\Videos\\rewind", true),
+            ("%USERPROFILE%\\Videos\\glean", true),
         ] {
             let mut c = base.clone();
             c.output.folder = folder.into();
@@ -811,9 +815,9 @@ mod tests {
 
     #[test]
     fn buffer_estimate() {
-        // 120 Mbps for 120 s is 1.8 GB of video.
+        // 120 Mbps for the default minute is 0.9 GB of video.
         let mb = Config::default().estimated_buffer_mb();
-        assert!((1800..1820).contains(&mb), "{mb}");
+        assert!((900..910).contains(&mb), "{mb}");
     }
 
     #[test]

@@ -59,7 +59,7 @@ use super::thumbnails::Thumbnails;
 use super::{Action, Model, dialogs};
 use crate::config::OverlayMonitor;
 
-const CLASS_NAME: PCWSTR = w!("rewind_overlay");
+const CLASS_NAME: PCWSTR = w!("glean_overlay");
 const TIMER_REFRESH: usize = 1;
 /// Model refresh interval: often enough for the buffer and recording
 /// clocks to tick smoothly by the second.
@@ -174,7 +174,7 @@ fn create_window(instance: HINSTANCE, r: RECT) -> Result<HWND> {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS_NAME,
-            w!("rewind"),
+            w!("glean"),
             WS_POPUP,
             r.left,
             r.top,
@@ -346,11 +346,19 @@ impl Shared {
         if let Ok(mut thumbs) = self.thumbs.try_borrow_mut() {
             thumbs.retain(model.clips.iter().filter_map(|c| c.thumbnail.as_deref()));
         }
-        if let Ok(mut p) = self.panel.try_borrow_mut() {
-            p.set_model(model);
-            p.tick();
-        }
+        let effects = match self.panel.try_borrow_mut() {
+            Ok(mut p) => {
+                p.set_model(model);
+                p.tick()
+            }
+            Err(_) => Vec::new(),
+        };
         self.relayout();
+        // An autosave, sent once the panel is no longer borrowed. `run`
+        // refreshes again; by then nothing is pending, so this ends.
+        if !effects.is_empty() {
+            self.run(effects);
+        }
     }
 
     fn send(&self, action: Action) {

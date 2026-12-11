@@ -1,6 +1,6 @@
 //! The overlay's icons: path data from the free Hugeicons set (Stroke
 //! Rounded, MIT; see `third_party/hugeicons/LICENSE.md`), the same paths
-//! Clipster uses, plus a few drawn for rewind in its Figma file, and a
+//! Clipster uses, plus a few drawn for glean in its Figma file, and a
 //! parser for the SVG path syntax they're written in.
 //!
 //! Every icon is drawn in a 24 x 24 box: stroked with round caps and joins,
@@ -26,7 +26,9 @@ pub enum Icon {
     Chevron,
     /// `Tick02Icon`: the selected row in a dropdown list.
     Check,
-    /// Two solid rounded bars, drawn for rewind (not from Hugeicons). Filled,
+    /// `Settings01Icon`: the gear that opens the settings menu.
+    Settings,
+    /// Two solid rounded bars, drawn for glean (not from Hugeicons). Filled,
     /// not stroked: see `filled`.
     Pause,
     /// `PlayIcon`'s rounded triangle, filled to match `Pause`.
@@ -40,13 +42,14 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 11] = [
+    pub const ALL: [Icon; 12] = [
         Icon::Close,
         Icon::Minus,
         Icon::Plus,
         Icon::Folder,
         Icon::Chevron,
         Icon::Check,
+        Icon::Settings,
         Icon::Pause,
         Icon::Play,
         Icon::Info,
@@ -70,7 +73,26 @@ impl Icon {
             }
             Icon::Chevron => "M18 9.00005C18 9.00005 13.5811 15 12 15C10.4188 15 6 9 6 9",
             Icon::Check => "M5 14L8.5 17.5L19 6.5",
-            // Drawn for rewind in its Figma file (16 x 16), scaled to the 24 grid.
+            Icon::Settings => {
+                "M15.5 12C15.5 13.933 13.933 15.5 12 15.5C10.067 15.5 8.5 13.933 8.5 12C8.5 10.067 10.067 8.5 12 8.5\
+                 C13.933 8.5 15.5 10.067 15.5 12Z\
+                 M21.011 14.0965C21.5329 13.9558 21.7939 13.8854 21.8969 13.7508C22 13.6163 22 13.3998 22 12.9669\
+                 V11.0332C22 10.6003 22 10.3838 21.8969 10.2493C21.7938 10.1147 21.5329 10.0443 21.011 9.90358\
+                 C19.0606 9.37759 17.8399 7.33851 18.3433 5.40087C18.4817 4.86799 18.5509 4.60156 18.4848 4.44529\
+                 C18.4187 4.28902 18.2291 4.18134 17.8497 3.96596L16.125 2.98673C15.7528 2.77539 15.5667 2.66972 15.3997 2.69222\
+                 C15.2326 2.71472 15.0442 2.90273 14.6672 3.27873C13.208 4.73448 10.7936 4.73442 9.33434 3.27864\
+                 C8.95743 2.90263 8.76898 2.71463 8.60193 2.69212C8.43489 2.66962 8.24877 2.77529 7.87653 2.98663\
+                 L6.15184 3.96587C5.77253 4.18123 5.58287 4.28891 5.51678 4.44515C5.45068 4.6014 5.51987 4.86787 5.65825 5.4008\
+                 C6.16137 7.3385 4.93972 9.37763 2.98902 9.9036C2.46712 10.0443 2.20617 10.1147 2.10308 10.2492\
+                 C2 10.3838 2 10.6003 2 11.0332V12.9669C2 13.3998 2 13.6163 2.10308 13.7508\
+                 C2.20615 13.8854 2.46711 13.9558 2.98902 14.0965C4.9394 14.6225 6.16008 16.6616 5.65672 18.5992\
+                 C5.51829 19.1321 5.44907 19.3985 5.51516 19.5548C5.58126 19.7111 5.77092 19.8188 6.15025 20.0341\
+                 L7.87495 21.0134C8.24721 21.2247 8.43334 21.3304 8.6004 21.3079C8.76746 21.2854 8.95588 21.0973 9.33271 20.7213\
+                 C10.7927 19.2644 13.2088 19.2643 14.6689 20.7212C15.0457 21.0973 15.2341 21.2853 15.4012 21.3078\
+                 C15.5682 21.3303 15.7544 21.2246 16.1266 21.0133L17.8513 20.034C18.2307 19.8187 18.4204 19.711 18.4864 19.5547\
+                 C18.5525 19.3984 18.4833 19.132 18.3448 18.5991C17.8412 16.6616 19.0609 14.6226 21.011 14.0965Z"
+            }
+            // Drawn for glean in its Figma file (16 x 16), scaled to the 24 grid.
             Icon::Pause => {
                 "M8.25 4.5C9.3105 4.5 9.8409 4.4999 10.1704 4.9116C10.4999 5.3235 10.5 5.9867 10.5 7.3125\
                  V16.6875C10.5 18.0134 10.4999 18.6765 10.1704 19.0884C9.8409 19.5 9.3105 19.5 8.25 19.5\
@@ -306,6 +328,100 @@ impl Tokens<'_> {
     }
 }
 
+/// Fills a filled icon's path at `size` x `size` pixels: one coverage value
+/// per pixel (0 to 255, row by row from the top), with the even-odd rule
+/// Direct2D uses for these paths. 4 x 4 samples per pixel smooth the edges.
+/// For images that aren't drawn by Direct2D, like the tray icon.
+pub fn coverage(segs: &[Seg], size: usize) -> Vec<u8> {
+    const SAMPLES: usize = 4;
+    let edges = flatten(segs);
+    let scale = 24.0 / size as f32;
+    let mut out = vec![0u8; size * size];
+    let mut hits = vec![0u16; size];
+    let mut xs: Vec<f32> = Vec::new();
+    for row in 0..size {
+        hits.fill(0);
+        for sub in 0..SAMPLES {
+            // The sample row's height, in the icon's 24-unit box.
+            let y = (row as f32 + (sub as f32 + 0.5) / SAMPLES as f32) * scale;
+            xs.clear();
+            for &([x0, y0], [x1, y1]) in &edges {
+                if (y0 <= y) != (y1 <= y) {
+                    xs.push(x0 + (y - y0) / (y1 - y0) * (x1 - x0));
+                }
+            }
+            xs.sort_by(f32::total_cmp);
+            for span in xs.as_chunks::<2>().0 {
+                // Sample columns whose centres fall inside the span.
+                let first = (span[0] / scale * SAMPLES as f32 - 0.5).ceil().max(0.0) as usize;
+                let end = ((span[1] / scale * SAMPLES as f32 - 0.5).floor() + 1.0).clamp(0.0, (size * SAMPLES) as f32) as usize;
+                for col in first..end {
+                    hits[col / SAMPLES] += 1;
+                }
+            }
+        }
+        for (px, &n) in out[row * size..][..size].iter_mut().zip(&hits) {
+            *px = (n as u32 * 255 / (SAMPLES * SAMPLES) as u32) as u8;
+        }
+    }
+    out
+}
+
+/// The path as straight edges, every figure closed (as a fill closes it).
+fn flatten(segs: &[Seg]) -> Vec<([f32; 2], [f32; 2])> {
+    const STEPS: usize = 16;
+    let mut edges = Vec::new();
+    let (mut start, mut at) = ([0.0f32; 2], [0.0f32; 2]);
+    let close = |edges: &mut Vec<_>, at: [f32; 2], start: [f32; 2]| {
+        if at != start {
+            edges.push((at, start));
+        }
+    };
+    for seg in segs {
+        match *seg {
+            Seg::Move(x, y) => {
+                close(&mut edges, at, start);
+                start = [x, y];
+                at = start;
+            }
+            Seg::Line(x, y) => {
+                edges.push((at, [x, y]));
+                at = [x, y];
+            }
+            Seg::Cubic(c1, c2, end) => {
+                let p0 = at;
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    let point = |k: usize| {
+                        u * u * u * p0[k] + 3.0 * u * u * t * c1[k] + 3.0 * u * t * t * c2[k] + t * t * t * end[k]
+                    };
+                    let next = [point(0), point(1)];
+                    edges.push((at, next));
+                    at = next;
+                }
+            }
+            Seg::Quad(c, end) => {
+                let p0 = at;
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    let point = |k: usize| u * u * p0[k] + 2.0 * u * t * c[k] + t * t * end[k];
+                    let next = [point(0), point(1)];
+                    edges.push((at, next));
+                    at = next;
+                }
+            }
+            Seg::Close => {
+                close(&mut edges, at, start);
+                at = start;
+            }
+        }
+    }
+    close(&mut edges, at, start);
+    edges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +475,40 @@ mod tests {
         assert!(parse("M0 0A1 1 0 0 1 2 2").is_err());
         assert!(parse("M0").is_err());
         assert!(parse("1 2").is_err());
+    }
+
+    #[test]
+    fn coverage_fills_inside_and_smooths_edges() {
+        // A square from 6 to 18: the middle half of a 24-pixel image.
+        let square = parse("M6 6H18V18H6Z").unwrap();
+        let px = coverage(&square, 24);
+        assert_eq!(px[12 * 24 + 12], 255);
+        assert_eq!(px[2 * 24 + 2], 0);
+        assert_eq!(px.iter().filter(|&&a| a == 255).count(), 12 * 12);
+        // Half a pixel in from each side at 48 pixels: an edge straddling
+        // pixels comes out half covered.
+        let half = parse("M6.25 6.25H17.75V17.75H6.25Z").unwrap();
+        let px = coverage(&half, 48);
+        assert_eq!(px[24 * 48 + 12], 127);
+        // Even-odd: a hole stays empty.
+        let ring = parse("M2 2H22V22H2Z M8 8H16V16H8Z").unwrap();
+        let px = coverage(&ring, 24);
+        assert_eq!(px[12 * 24 + 12], 0);
+        assert_eq!(px[4 * 24 + 4], 255);
+    }
+
+    #[test]
+    fn the_logo_rasterizes() {
+        for size in [16, 20, 24, 32, 48] {
+            let px = coverage(&Icon::Logo.segments(), size);
+            let covered: u32 = px.iter().map(|&a| a as u32).sum::<u32>() / 255;
+            let share = covered as f32 / (size * size) as f32;
+            // The two chevrons cover roughly a third of the box.
+            assert!((0.2..0.45).contains(&share), "{size}: {share}");
+            // The big chevron's solid middle; the notch between the two.
+            let at = |x: f32, y: f32| px[(y / 24.0 * size as f32) as usize * size + (x / 24.0 * size as f32) as usize];
+            assert!(at(16.0, 12.0) > 200, "{size}");
+            assert!(at(10.5, 12.0) < 60, "{size}");
+        }
     }
 }

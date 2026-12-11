@@ -1,9 +1,9 @@
-//! Where rewind keeps its files, and small helpers around them.
+//! Where glean keeps its files, and small helpers around them.
 //!
-//! - Settings: `%APPDATA%\rewind\rewind.toml` (created with defaults on first run)
-//! - Log: `%LOCALAPPDATA%\rewind\rewind.log`
-//! - Replay buffer file (SSD mode): `%LOCALAPPDATA%\rewind\replay.buf`,
-//!   deleted when rewind closes it, even after a crash
+//! - Settings: `%APPDATA%\glean\glean.toml` (created with defaults on first run)
+//! - Log: `%LOCALAPPDATA%\glean\glean.log`
+//! - Replay buffer file (SSD mode): `%LOCALAPPDATA%\glean\replay.buf`,
+//!   deleted when glean closes it, even after a crash
 
 use std::path::{Path, PathBuf};
 
@@ -25,16 +25,24 @@ pub struct Dirs {
 
 impl Dirs {
     pub fn resolve() -> Result<Self> {
-        let roaming = PathBuf::from(expand("%APPDATA%")).join("rewind");
-        let local = PathBuf::from(expand("%LOCALAPPDATA%")).join("rewind");
+        let roaming = PathBuf::from(expand("%APPDATA%")).join("glean");
+        let local = PathBuf::from(expand("%LOCALAPPDATA%")).join("glean");
         std::fs::create_dir_all(&roaming).context("creating settings folder")?;
         std::fs::create_dir_all(&local).context("creating log folder")?;
         Ok(Self {
-            config_file: roaming.join("rewind.toml"),
-            log_file: local.join("rewind.log"),
+            config_file: roaming.join("glean.toml"),
+            log_file: local.join("glean.log"),
             thumbs: local.join("thumbs"),
             replay_buffer: local.join("replay.buf"),
         })
+    }
+}
+
+/// The folders glean used under its name before the rename, rewind.
+pub fn legacy() -> crate::rename::Legacy {
+    crate::rename::Legacy {
+        roaming: PathBuf::from(expand("%APPDATA%")).join("rewind"),
+        local: PathBuf::from(expand("%LOCALAPPDATA%")).join("rewind"),
     }
 }
 
@@ -49,8 +57,8 @@ pub fn expand(s: &str) -> String {
 }
 
 const HEADER: &str = "\
-# rewind settings. Change them here or in the overlay (Alt+P > Settings).
-# Edits made in this file apply the next time rewind starts.
+# glean settings. Change them here or in the overlay (Alt+P > Settings).
+# Edits made in this file apply the next time glean starts.
 #
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
@@ -69,14 +77,15 @@ const HEADER: &str = "\
 # output.folder        where clips are saved
 # notice.corner        where the \"Clip saved\" card shows on the monitor that isn't recorded:
 #                      \"bottom_left\" (default), \"bottom_right\", \"top_left\", \"top_right\" or \"off\"
+# notice.sound         a short chime once a clip or recording is saved (default true)
 # overlay.monitor      where the overlay opens: \"primary\" (default) or \"focused\" (the monitor you're using)
 # updates.check_automatically  look for a new version at startup and daily; installs only on your click
 
 ";
 
 /// Also returns a problem to tell the user about: a settings file that
-/// doesn't load (a typo in a hand edit, say) is renamed to `rewind.toml.bad`
-/// and replaced with the defaults, so rewind still starts.
+/// doesn't load (a typo in a hand edit, say) is renamed to `glean.toml.bad`
+/// and replaced with the defaults, so glean still starts.
 pub fn load_or_create_config(path: &Path) -> Result<(Config, Option<String>)> {
     match std::fs::read_to_string(path) {
         Ok(text) => match Config::from_toml(&text) {
@@ -89,7 +98,7 @@ pub fn load_or_create_config(path: &Path) -> Result<(Config, Option<String>)> {
                 std::fs::write(path, format!("{HEADER}{}", cfg.to_toml()))
                     .with_context(|| format!("writing {}", path.display()))?;
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                Ok((cfg, Some(format!("{} had an error ({e:#}), so rewind is using the default settings. The old file is {}.", name(path), name(&bad)))))
+                Ok((cfg, Some(format!("{} had an error ({e:#}), so glean is using the default settings. The old file is {}.", name(path), name(&bad)))))
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

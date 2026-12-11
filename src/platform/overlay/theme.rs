@@ -96,20 +96,19 @@ pub const DISABLED: f32 = 0.45;
 /// warnings, no update on offer):
 ///
 /// ```text
-///   136  header (64), tabs and the space around them
-/// + 130  5 section headings x (18 + 8); the folder row has none
-/// + 816  17 rows x (40 + 8): 5 video, 4 audio, 3 hotkeys, 1 folder,
-///        2 screens, 2 about
-/// + 160  5 dividers x 32
+///   128  header (64), tabs and the space around them
+/// +  96  4 section headings x (16 + 8)
+/// + 480  12 rows x (32 + 8): 3 video (quality, codec, replay buffer),
+///        4 audio, 3 hotkeys, 2 screens
+/// +  72  3 dividers x 24
 /// +   8  below the last row
-/// +  80  footer
-/// = 1330
+/// = 784
 /// ```
 ///
-/// rounded up to the grid: 1336. Rarer states (warnings, an update with
-/// release notes) scroll a little; monitors shorter than this scroll too.
+/// Rarer states (warnings, a custom length's hint) scroll a little;
+/// monitors shorter than this scroll too.
 pub const PANEL_WIDTH: f32 = 920.0;
-pub const PANEL_HEIGHT: f32 = 1336.0;
+pub const PANEL_HEIGHT: f32 = 784.0;
 
 /// The spacing grid. Most gaps and insets are multiples of this; control
 /// internals follow Clipster's exact paddings.

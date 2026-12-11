@@ -432,12 +432,12 @@ impl App {
             match Engine::start(&self.cfg, &self.dirs, &self.write_stats) {
                 Ok(engine) => {
                     self.engine = Some(engine);
-                    self.note("Capture restarted", format!("rewind's {name} thread crashed, so the replay buffer started over.{saved}"), true);
+                    self.note("Capture restarted", format!("glean's {name} thread crashed, so the replay buffer started over.{saved}"), true);
                 }
                 Err(e) => {
                     log::error!("restarting capture failed: {e:#}");
                     self.last_engine_try = Instant::now();
-                    self.note("Capture stopped", format!("rewind's {name} thread crashed and capture couldn't restart: {e:#}.{saved}"), true);
+                    self.note("Capture stopped", format!("glean's {name} thread crashed and capture couldn't restart: {e:#}.{saved}"), true);
                 }
             }
             return;
@@ -460,7 +460,7 @@ impl App {
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
         match &self.engine {
-            None if !self.held => out.push("Capture isn't running. rewind tries again every minute.".to_string()),
+            None if !self.held => out.push("Capture isn't running. glean tries again every minute.".to_string()),
             None => {}
             Some(engine) => {
                 let shared = &engine.shared;
@@ -872,6 +872,7 @@ impl App {
             game,
             clips,
             clips_bytes,
+            autostart: super::tray::autostart_enabled(),
             settings: self.cfg.clone(),
             system_ram_mb: system_ram_mb(),
             storage: StorageInfo {
@@ -961,13 +962,13 @@ fn replay_fit_notice(cfg: &Config) -> Option<String> {
     // Allow a little slack: VBR averages wander a few percent either way.
     (fits + 5 < cfg.replay.seconds).then(|| {
         format!(
-            "At {} Mbps, a {} replay needs more RAM than rewind will use ({}). It will hold about {}. Lower the bitrate or the length to fit.",
+            "At {} Mbps, a {} replay needs more RAM than glean will use ({}). It will hold about {}. Lower the bitrate or the length to fit.",
             cfg.video.bitrate_mbps,
             mins_secs(cfg.replay.seconds),
             if cfg.replay.max_ram_mb == 0 {
                 "half of this PC's".to_string()
             } else {
-                format!("the {} MB limit in rewind.toml", cfg.replay.max_ram_mb)
+                format!("the {} MB limit in glean.toml", cfg.replay.max_ram_mb)
             },
             mins_secs(fits)
         )

@@ -5,7 +5,7 @@
 //! `<name>.mp4.journal` (see `crate::mux::recover_recording`). A finished
 //! recording is renamed to `<name>.mp4` and its journal deleted, so a
 //! journal found at startup means the recording never finished. Only files
-//! in rewind's own clips folder, with these names, are ever touched.
+//! in glean's own clips folder, with these names, are ever touched.
 
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;

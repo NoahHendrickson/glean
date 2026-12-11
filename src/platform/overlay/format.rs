@@ -14,7 +14,7 @@ pub fn clock_secs(total: u64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// The game name from a clip's file stem. rewind names files
+/// The game name from a clip's file stem. glean names files
 /// "<game> <YYYY-MM-DD HH-MM-SS>" and recordings
 /// "<game> <YYYY-MM-DD HH-MM-SS> recording" (see `App::new_path`). Any
 /// other stem is returned whole.
@@ -135,7 +135,7 @@ pub fn megabytes(mb: u64) -> String {
 }
 
 /// The key part of a hotkey, spelled the way `Hotkey::parse` accepts it.
-/// Returns None for keys rewind can't register (see `config::Key`).
+/// Returns None for keys glean can't register (see `config::Key`).
 pub fn key_name(vk: u16) -> Option<String> {
     Some(match vk {
         // VK_F1..VK_F24

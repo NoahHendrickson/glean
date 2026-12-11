@@ -16,6 +16,7 @@ use anyhow::Result;
 
 use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
 use crate::media::VideoCodec;
+use crate::update::Tone;
 
 use super::format::{self, Mods};
 use super::render::Text;
@@ -27,6 +28,14 @@ const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
 /// How long "Up to date" shows after a check.
 const UP_TO_DATE_FOR: Duration = Duration::from_secs(4);
+/// Settings save this long after the last change, so a few clicks on the
+/// bitrate stepper restart capture once, not once per click.
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
+/// How long "Saved" stays in the footer.
+const SAVED_FOR: Duration = Duration::from_secs(4);
+/// A save the app hasn't reported back by then failed (its notice says
+/// why): the draft is dropped so the panel shows the settings in effect.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Scroll distance for one wheel notch, in DIPs (six grid units).
 const WHEEL_STEP: f32 = 48.0;
@@ -34,11 +43,9 @@ const WHEEL_STEP: f32 = 48.0;
 pub const FPS_CHOICES: [u32; 4] = [60, 120, 144, 240];
 /// (min, max, step) in Mbps.
 pub const BITRATE_RANGE: (u32, u32, u32) = (20, 400, 10);
-/// Replay length presets, in seconds.
-pub const LENGTH_PRESETS: [u32; 5] = [30, 60, 120, 300, 600];
 /// What `Config::validate` accepts for `replay.seconds`.
 pub const LENGTH_RANGE: (u32, u32) = (5, 1800);
-/// The custom length field holds at most this many characters.
+/// The replay length field holds at most this many characters.
 const LENGTH_MAX_CHARS: usize = 12;
 
 const VK_BACK: u16 = 0x08;
@@ -157,6 +164,11 @@ pub struct DeviceOption {
 /// A pick-one setting shown as a dropdown button with a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Select {
+    /// The menu behind the gear in the header: app-wide things that aren't
+    /// capture settings (see `MenuItem`).
+    Menu,
+    /// The frame rate.
+    Fps,
     /// AV1 or HEVC.
     Codec,
     /// SSD or Memory for the replay buffer.
@@ -209,17 +221,32 @@ pub struct Choice {
     pub label: String,
     /// A few words in tertiary text at the right of the row.
     pub detail: Option<String>,
+    /// False for a menu action that can't be done right now (an update
+    /// during a recording): drawn faded, and choosing it does nothing.
+    pub enabled: bool,
 }
 
 impl Choice {
     fn new(label: impl Into<String>) -> Self {
-        Self { label: label.into(), detail: None }
+        Self { label: label.into(), detail: None, enabled: true }
     }
 
     /// A choice from a table; an empty detail means none.
     fn detailed<T>(&(_, label, detail): &(T, &str, &str)) -> Self {
-        Self { label: label.into(), detail: (!detail.is_empty()).then(|| detail.into()) }
+        Self { label: label.into(), detail: (!detail.is_empty()).then(|| detail.into()), enabled: true }
     }
+}
+
+/// The rows of the settings menu (`Select::Menu`), in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuItem {
+    /// Checked when on. Changes the Run entry at once.
+    Autostart,
+    /// Opens the folder picker; the choice saves like any setting.
+    ChangeFolder,
+    /// Only while an update is offered.
+    InstallUpdate,
+    CheckUpdates,
 }
 
 /// An open dropdown.
@@ -250,13 +277,10 @@ pub enum Id {
     Delete(usize),
     BitrateDown,
     BitrateUp,
-    /// A frame rate segment.
-    Fps(u32),
-    /// A replay length preset segment.
-    Length(u32),
-    /// The "Custom" replay length segment: opens the field.
-    LengthCustom,
-    /// The custom replay length field.
+    /// The replay length's - and + (see `step_length`).
+    LengthDown,
+    LengthUp,
+    /// The replay length field, which can be typed into.
     LengthField,
     /// The info button beside the replay buffer: hovering or focusing it
     /// shows what the running buffer is doing.
@@ -267,16 +291,9 @@ pub enum Id {
     Choice(Select, usize),
     Hotkey(HotkeyField),
     HotkeyReset(HotkeyField),
-    ChangeFolder,
-    /// "Check for updates automatically".
-    AutoUpdate,
-    CheckUpdates,
-    /// "Update to X.Y.Z".
-    InstallUpdate,
-    /// "Update available" in the header: shows the Updates section.
+    /// "Update available" in the header: opens the settings menu, where
+    /// the update is installed.
     UpdateLink,
-    Apply,
-    Revert,
 }
 
 impl Id {
@@ -329,8 +346,14 @@ pub struct Panel {
     /// Text typed into the custom replay length field, while editing.
     pub length_edit: Option<String>,
     pub length_error: Option<String>,
-    /// Shown next to Save.
+    /// Shown in the footer: the last save's result.
     pub status: Option<Status>,
+    /// When the shown status was set; "Saved" goes away after a while.
+    status_at: Option<Instant>,
+    /// When the pending change saves (`AUTOSAVE_DELAY` after the last).
+    save_at: Option<Instant>,
+    /// When the last save was sent, until the app reports it back.
+    sent_at: Option<Instant>,
     /// The open dropdown, if any.
     pub dropdown: Option<Dropdown>,
     /// Rows the open dropdown shows at once; set by layout.
@@ -365,6 +388,9 @@ impl Panel {
             dropdown: None,
             dropdown_rows: usize::MAX,
             check_finished: None,
+            status_at: None,
+            save_at: None,
+            sent_at: None,
         }
     }
 
@@ -408,9 +434,65 @@ impl Panel {
         options.iter().position(|o| o.id == id).unwrap_or(0)
     }
 
+    /// The frame rates offered: the usual ones, plus a rate set by hand in
+    /// the settings file, at the end.
+    pub fn fps_choices(&self) -> Vec<u32> {
+        let mut choices = FPS_CHOICES.to_vec();
+        let fps = self.settings().video.fps;
+        if !choices.contains(&fps) {
+            choices.push(fps);
+        }
+        choices
+    }
+
+    pub fn menu_items(&self) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::Autostart, MenuItem::ChangeFolder];
+        if self.model.update.available.is_some() {
+            items.push(MenuItem::InstallUpdate);
+        }
+        items.push(MenuItem::CheckUpdates);
+        items
+    }
+
+    /// The update check's status worth showing: work in progress, an
+    /// update, or an error. "Up to date" (the only quiet status that isn't
+    /// work in progress) shows only briefly.
+    pub fn update_status(&self) -> Option<(String, Tone)> {
+        let update = &self.model.update;
+        update.status_line().filter(|(_, tone)| *tone != Tone::Normal || update.busy() || self.show_up_to_date())
+    }
+
+    fn menu_choice(&self, item: MenuItem) -> Choice {
+        let update = &self.model.update;
+        let recording = self.model.recording.is_some();
+        let (label, detail, enabled) = match item {
+            MenuItem::Autostart => ("Start with Windows".to_string(), Some("replay on from sign-in".to_string()), true),
+            MenuItem::ChangeFolder => {
+                let folder = super::view::short_folder(&crate::platform::paths::expand(&self.settings().output.folder));
+                ("Change clips folder\u{2026}".to_string(), Some(folder), true)
+            }
+            MenuItem::InstallUpdate => {
+                let version = update.available.as_ref().map(|r| r.version.clone()).unwrap_or_default();
+                // glean never updates during a recording.
+                let detail = if recording { "stop recording first" } else { "restarts glean" };
+                (format!("Update to {version}"), Some(detail.to_string()), !recording && !update.busy())
+            }
+            MenuItem::CheckUpdates => {
+                let detail = match self.update_status() {
+                    Some((s, _)) => s,
+                    None => format!("glean {}", crate::update::CURRENT_VERSION),
+                };
+                ("Check for updates".to_string(), Some(detail), !update.busy())
+            }
+        };
+        Choice { label, detail, enabled }
+    }
+
     /// The rows of a dropdown's list.
     pub fn choices(&self, select: Select) -> Vec<Choice> {
         match select {
+            Select::Menu => self.menu_items().into_iter().map(|i| self.menu_choice(i)).collect(),
+            Select::Fps => self.fps_choices().into_iter().map(|f| Choice::new(format!("{f} fps"))).collect(),
             Select::Codec => CODEC_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
             Select::ClipAudio | Select::RecordingAudio => TRACK_CHOICES.iter().map(Choice::detailed).collect(),
@@ -428,6 +510,9 @@ impl Panel {
             TRACK_CHOICES.iter().position(|c| c.0 == l)
         };
         match select {
+            // The only row with a check mark.
+            Select::Menu => self.model.autostart.then(|| self.menu_items().iter().position(|&i| i == MenuItem::Autostart)).flatten(),
+            Select::Fps => self.fps_choices().iter().position(|&f| f == cfg.video.fps),
             Select::Codec => {
                 let codec = cfg.codec().unwrap_or(VideoCodec::Av1);
                 CODEC_CHOICES.iter().position(|c| c.0 == codec)
@@ -454,17 +539,6 @@ impl Panel {
     pub fn select_label(&self, select: Select) -> String {
         let i = self.chosen(select).unwrap_or(0);
         self.choices(select).into_iter().nth(i).map(|c| c.label).unwrap_or_default()
-    }
-
-    /// The saved replay length isn't one of the presets.
-    pub fn custom_length(&self) -> bool {
-        !LENGTH_PRESETS.contains(&self.settings().replay.seconds)
-    }
-
-    /// "Custom" is the selected length segment and its field is on screen:
-    /// being typed into, or holding a length that isn't a preset.
-    pub fn length_field_shown(&self) -> bool {
-        self.length_edit.is_some() || self.custom_length()
     }
 
     /// Whether "Up to date" (the one quiet update status) should still
@@ -498,10 +572,26 @@ impl Panel {
         }
     }
 
-    /// Pick row `index` of a dropdown's list and close it.
-    fn choose(&mut self, select: Select, index: usize) {
+    /// Pick row `index` of a dropdown's list and close it. A disabled row
+    /// does nothing.
+    fn choose(&mut self, select: Select, index: usize, out: &mut Vec<Effect>) {
+        if self.choices(select).get(index).is_some_and(|c| !c.enabled) {
+            return;
+        }
         self.close_dropdown();
         match select {
+            Select::Menu => match self.menu_items().get(index) {
+                Some(MenuItem::Autostart) => out.push(Effect::Send(Action::SetAutostart(!self.model.autostart))),
+                Some(MenuItem::ChangeFolder) => out.push(Effect::PickFolder),
+                Some(MenuItem::InstallUpdate) => out.push(Effect::Send(Action::InstallUpdate)),
+                Some(MenuItem::CheckUpdates) => out.push(Effect::Send(Action::CheckForUpdates)),
+                None => {}
+            },
+            Select::Fps => {
+                if let Some(fps) = self.fps_choices().get(index).copied() {
+                    self.edit(|c| c.video.fps = fps);
+                }
+            }
             Select::Codec => {
                 if let Some(&(codec, ..)) = CODEC_CHOICES.get(index) {
                     self.edit(|c| c.video.codec = codec.config_name().into());
@@ -544,13 +634,13 @@ impl Panel {
 
     /// Keys while a dropdown is open: it takes them all, so Esc closes
     /// the list rather than the panel.
-    fn dropdown_key(&mut self, d: Dropdown, vk: u16, mods: Mods) {
+    fn dropdown_key(&mut self, d: Dropdown, vk: u16, mods: Mods, out: &mut Vec<Effect>) {
         let count = self.choices(d.select).len();
         let last = count.saturating_sub(1);
         let page = self.dropdown_rows.clamp(1, count.max(1));
         let highlight = match vk {
             VK_ESCAPE => return self.close_dropdown(),
-            VK_RETURN | VK_SPACE => return self.choose(d.select, d.highlight),
+            VK_RETURN | VK_SPACE => return self.choose(d.select, d.highlight, out),
             VK_TAB => {
                 self.close_dropdown();
                 return self.move_focus(!mods.shift);
@@ -576,6 +666,11 @@ impl Panel {
         self.draft.as_ref().is_some_and(|d| *d != self.model.settings)
     }
 
+    /// A change is waiting to be saved.
+    pub fn save_pending(&self) -> bool {
+        self.save_at.is_some()
+    }
+
     pub fn set_model(&mut self, model: Model) {
         if self.model.update.checking && !model.update.checking {
             self.check_finished = Some(Instant::now());
@@ -593,6 +688,7 @@ impl Panel {
         // once they match, the draft has done its job.
         if self.draft.as_ref() == Some(&self.model.settings) {
             self.draft = None;
+            self.sent_at = None;
         }
         if let Some((path, _)) = &self.confirm_delete
             && !self.model.clips.iter().any(|c| &c.path == path)
@@ -601,22 +697,52 @@ impl Panel {
         }
     }
 
-    /// Time-based state. Called from the refresh timer.
-    pub fn tick(&mut self) {
+    /// Time-based state, including the autosave. Called from the refresh
+    /// timer.
+    pub fn tick(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        let now = Instant::now();
         if let Some((_, at)) = &self.confirm_delete
             && at.elapsed() >= CONFIRM_WINDOW
         {
             self.confirm_delete = None;
         }
+        if matches!(self.status, Some(Status::Info(_))) && self.status_at.is_some_and(|at| at.elapsed() >= SAVED_FOR) {
+            self.status = None;
+        }
+        // Not while something is half-done: a hotkey field listening, a
+        // length being typed, a list open. Those save once finished.
+        let busy = self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some();
+        if self.save_at.is_some_and(|at| now >= at) && !busy {
+            self.save(&mut out);
+        }
+        if self.sent_at.is_some_and(|at| at.elapsed() >= SAVE_TIMEOUT) && self.save_at.is_none() {
+            self.sent_at = None;
+            if self.dirty() {
+                self.draft = None;
+                self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
+            }
+        }
+        out
     }
 
     /// The overlay is closing: release the global hotkeys if a field still
-    /// holds them.
+    /// holds them, and save what's pending (a length still being typed is
+    /// kept only if it's valid).
     pub fn on_close(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
         self.set_capture(None, &mut out);
         self.dropdown = None;
+        self.commit_length(false);
+        if self.save_at.is_some() {
+            self.save(&mut out);
+        }
         out
+    }
+
+    fn set_status(&mut self, status: Status) {
+        self.status = Some(status);
+        self.status_at = Some(Instant::now());
     }
 
     pub fn set_output_folder(&mut self, folder: String) {
@@ -794,7 +920,7 @@ impl Panel {
             return Some(out);
         }
         if let Some(d) = self.dropdown {
-            self.dropdown_key(d, vk, mods);
+            self.dropdown_key(d, vk, mods, &mut out);
             return Some(out);
         }
         if self.length_edit.is_some() {
@@ -815,11 +941,6 @@ impl Panel {
                 }
                 // Typed characters arrive as WM_CHAR; see `char_input`.
                 _ => {}
-            }
-            // A preset was set or the edit cancelled, and the field went
-            // away: focus the Custom segment instead.
-            if self.focus == Some(Id::LengthField) && !self.length_field_shown() {
-                self.focus = Some(Id::LengthCustom);
             }
             return Some(out);
         }
@@ -939,11 +1060,13 @@ impl Panel {
         }
     }
 
-    /// Edit the draft, creating it from the current settings on first use.
+    /// Edit the draft, creating it from the current settings on first use,
+    /// and save it shortly (see `tick`).
     fn edit(&mut self, f: impl FnOnce(&mut Config)) {
         let draft = self.draft.get_or_insert_with(|| self.model.settings.clone());
         f(draft);
         self.status = None;
+        self.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
     }
 
     fn move_focus(&mut self, forward: bool) {
@@ -1015,18 +1138,13 @@ impl Panel {
             }
             Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
             Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
-            Id::Fps(v) => self.edit(|c| c.video.fps = v),
-            Id::Length(secs) => {
+            // A length being typed is dropped (a click commits it first;
+            // see `mouse_down`), then the saved one steps.
+            Id::LengthDown | Id::LengthUp => {
                 self.length_edit = None;
                 self.length_error = None;
-                self.edit(|c| c.replay.seconds = secs);
-            }
-            // "Custom": select it, show the field and type into it.
-            Id::LengthCustom => {
-                if self.length_edit.is_none() {
-                    self.length_edit = Some(String::new());
-                }
-                self.focus = Some(Id::LengthField);
+                let up = id == Id::LengthUp;
+                self.edit(|c| c.replay.seconds = step_length(c.replay.seconds, up));
             }
             Id::LengthField => {
                 if self.length_edit.is_none() {
@@ -1042,7 +1160,7 @@ impl Panel {
                     self.open_dropdown(select);
                 }
             }
-            Id::Choice(select, i) => self.choose(select, i),
+            Id::Choice(select, i) => self.choose(select, i, &mut out),
             Id::Hotkey(field) => {
                 let next = if self.capture == Some(field) { None } else { Some(field) };
                 self.hotkey_error = None;
@@ -1053,44 +1171,28 @@ impl Panel {
                 self.edit(|c| *field.get_mut(c) = field.default_value());
                 self.hotkey_error = duplicate_hotkeys(self.settings());
             }
-            Id::ChangeFolder => out.push(Effect::PickFolder),
-            Id::AutoUpdate => self.edit(|c| c.updates.check_automatically = !c.updates.check_automatically),
-            Id::CheckUpdates => out.push(Effect::Send(Action::CheckForUpdates)),
-            Id::InstallUpdate => out.push(Effect::Send(Action::InstallUpdate)),
-            Id::UpdateLink => {
-                self.switch_tab(Tab::Settings, &mut out);
-                // The Updates section is last: scroll to the end (layout
-                // clamps it). Focus is deliberately not moved to "Update to
-                // X.Y.Z", so a stray Enter can't start an install.
-                self.scroll[Tab::Settings.index()] = f32::MAX;
-            }
-            Id::Apply => self.apply(&mut out),
-            Id::Revert => {
-                self.draft = None;
-                self.dropdown = None;
-                self.set_capture(None, &mut out);
-                self.length_edit = None;
-                self.length_error = None;
-                self.hotkey_error = None;
-                self.status = None;
-            }
+            // "Update to X.Y.Z" is in the menu. The highlight starts on
+            // the first row, never on it, so a stray Enter can't start an
+            // install.
+            Id::UpdateLink => self.open_dropdown(Select::Menu),
         }
         out
     }
 
-    fn apply(&mut self, out: &mut Vec<Effect>) {
-        self.set_capture(None, out);
-        self.dropdown = None;
-        self.commit_length(true);
-        if self.length_edit.is_some() {
-            return; // invalid length: its error is showing under the field
+    /// Validate the draft and send it to the app, which saves and applies
+    /// it. A problem is shown where it can be fixed, and nothing is sent
+    /// until the next change.
+    fn save(&mut self, out: &mut Vec<Effect>) {
+        self.save_at = None;
+        if !self.dirty() {
+            return;
         }
         let cfg = self.settings().clone();
         // Checked first for a friendlier message than `validate`'s, shown
         // where it can be fixed.
         if let Some(e) = duplicate_hotkeys(&cfg) {
             self.hotkey_error = Some(e);
-            self.status = Some(Status::Error("Fix the hotkeys before saving.".into()));
+            self.set_status(Status::Error("Not saved: fix the hotkeys.".into()));
             return;
         }
         match cfg.validate() {
@@ -1100,18 +1202,18 @@ impl Panel {
                 } else {
                     "Saved."
                 };
-                self.status = Some(Status::Info(note.into()));
+                self.set_status(Status::Info(note.into()));
                 self.hotkey_error = None;
-                self.draft = Some(cfg.clone());
+                self.sent_at = Some(Instant::now());
                 out.push(Effect::Send(Action::ApplySettings(Box::new(cfg))));
             }
             Err(e) => {
                 let msg = sentence(&format!("{e:#}"));
                 if msg.to_ascii_lowercase().contains("hotkey") {
                     self.hotkey_error = Some(msg);
-                    self.status = Some(Status::Error("Fix the hotkeys before saving.".into()));
+                    self.set_status(Status::Error("Not saved: fix the hotkeys.".into()));
                 } else {
-                    self.status = Some(Status::Error(msg));
+                    self.set_status(Status::Error(format!("Not saved: {msg}")));
                 }
             }
         }
@@ -1140,6 +1242,29 @@ pub fn duplicate_hotkeys(cfg: &Config) -> Option<String> {
 
 /// One step up or down a (min, max, step) range. Values off the grid snap
 /// to the neighbouring grid value in the chosen direction.
+/// The replay length's - and +: to the next length on a grid of 15 s
+/// below a minute, 30 s up to 5 minutes and whole minutes above, within
+/// `LENGTH_RANGE`. A typed length off the grid steps to the grid.
+pub fn step_length(secs: u32, up: bool) -> u32 {
+    let (min, max) = LENGTH_RANGE;
+    let next = if up {
+        let grid = match secs {
+            ..60 => 15,
+            60..300 => 30,
+            _ => 60,
+        };
+        (secs / grid + 1) * grid
+    } else {
+        let grid = match secs {
+            ..=60 => 15,
+            61..=300 => 30,
+            _ => 60,
+        };
+        (secs - 1) / grid * grid
+    };
+    next.clamp(min, max)
+}
+
 pub fn step(v: u32, (min, max, step): (u32, u32, u32), up: bool) -> u32 {
     let next = if up {
         (v / step + 1) * step
@@ -1177,6 +1302,7 @@ mod tests {
             game: None,
             clips: Vec::new(),
             clips_bytes: 0,
+            autostart: false,
             settings: cfg,
             notice: None,
             system_ram_mb: 32_768,
@@ -1196,45 +1322,49 @@ mod tests {
     }
 
     #[test]
-    fn length_presets_then_custom() {
-        let mut p = panel(with_length(120));
-        assert!(!p.length_field_shown());
-        p.activate(Id::Length(300));
-        assert_eq!(p.settings().replay.seconds, 300);
-        assert!(!p.custom_length());
+    fn length_steps() {
+        let up = |s| step_length(s, true);
+        let down = |s| step_length(s, false);
+        assert_eq!((up(5), up(45), up(60), up(290), up(300), up(1800)), (15, 60, 90, 300, 360, 1800));
+        assert_eq!((down(5), down(15), down(20), down(60), down(90), down(300), down(330)), (5, 5, 15, 45, 60, 270, 300));
     }
 
     #[test]
-    fn choosing_custom_opens_and_focuses_the_field() {
-        let mut p = panel(with_length(120));
-        p.activate(Id::LengthCustom);
-        assert_eq!(p.length_edit.as_deref(), Some(""));
-        assert_eq!(p.focus, Some(Id::LengthField));
-        assert!(p.length_field_shown());
+    fn minus_and_plus_step_the_length() {
+        let mut p = panel(with_length(60));
+        p.activate(Id::LengthUp);
+        assert_eq!(p.settings().replay.seconds, 90);
+        p.activate(Id::LengthDown);
+        p.activate(Id::LengthDown);
+        assert_eq!(p.settings().replay.seconds, 45);
+    }
 
+    #[test]
+    fn typing_a_length() {
+        let mut p = panel(with_length(120));
+        p.activate(Id::LengthField);
+        assert_eq!(p.length_edit.as_deref(), Some(""));
         for c in "3:30".chars() {
             p.char_input(c);
         }
         p.key_down(VK_RETURN, Mods::default());
         assert_eq!(p.settings().replay.seconds, 210);
-        assert!(p.custom_length() && p.length_field_shown());
     }
 
     #[test]
-    fn cancelling_custom_hands_focus_back_to_the_segment() {
+    fn escape_drops_a_length_being_typed() {
         let mut p = panel(with_length(120));
-        p.activate(Id::LengthCustom);
+        p.activate(Id::LengthField);
+        p.char_input('5');
         p.key_down(VK_ESCAPE, Mods::default());
         assert!(p.length_edit.is_none());
-        assert!(!p.length_field_shown());
-        assert_eq!(p.focus, Some(Id::LengthCustom));
         assert_eq!(p.settings().replay.seconds, 120);
     }
 
     #[test]
-    fn a_bad_custom_length_keeps_the_field_with_an_error() {
+    fn a_bad_length_keeps_the_field_with_an_error() {
         let mut p = panel(with_length(120));
-        p.activate(Id::LengthCustom);
+        p.activate(Id::LengthField);
         p.char_input('9');
         p.char_input('9');
         p.char_input('h');
@@ -1279,15 +1409,85 @@ mod tests {
     }
 
     #[test]
-    fn storage_dropdown_and_fps_segments() {
+    fn storage_and_fps_dropdowns() {
         let mut p = panel(Config::default());
         let storage = p.choices(Select::Storage);
         assert_eq!(storage[0].detail.as_deref(), Some("a few MB of RAM"));
         p.activate(Id::Choice(Select::Storage, 1));
         assert_eq!(p.settings().storage().unwrap(), ReplayStorage::Memory);
 
-        p.activate(Id::Fps(FPS_CHOICES[2]));
+        assert_eq!(p.select_label(Select::Fps), "120 fps");
+        p.activate(Id::Choice(Select::Fps, 2));
         assert_eq!(p.settings().video.fps, FPS_CHOICES[2]);
+
+        // A rate set by hand in the settings file is listed, and chosen.
+        let mut odd = Config::default();
+        odd.video.fps = 90;
+        let p = panel(odd);
+        assert_eq!(p.fps_choices().last(), Some(&90));
+        assert_eq!(p.select_label(Select::Fps), "90 fps");
+    }
+
+    fn sends_settings(effects: &[Effect]) -> bool {
+        effects.iter().any(|e| matches!(e, Effect::Send(Action::ApplySettings(_))))
+    }
+
+    #[test]
+    fn changes_save_after_a_pause() {
+        let mut p = panel(Config::default());
+        p.activate(Id::BitrateUp);
+        p.activate(Id::BitrateUp);
+        assert!(p.save_pending());
+        assert!(!sends_settings(&p.tick()), "saved before the delay");
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(sends_settings(&p.tick()));
+        assert!(!p.save_pending());
+        assert!(!sends_settings(&p.tick()), "saved twice");
+    }
+
+    #[test]
+    fn no_save_while_typing_a_length_and_on_close_it_flushes() {
+        let mut p = panel(Config::default());
+        p.activate(Id::Choice(Select::Fps, 0));
+        p.activate(Id::LengthField);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!sends_settings(&p.tick()), "saved while the field was open");
+        assert!(sends_settings(&p.on_close()));
+    }
+
+    #[test]
+    fn duplicate_hotkeys_are_not_saved() {
+        let mut p = panel(Config::default());
+        let save = Config::default().hotkeys.save_clip;
+        p.edit(|c| c.hotkeys.record = save);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!sends_settings(&p.tick()));
+        assert!(p.hotkey_error.is_some());
+        assert!(matches!(p.status, Some(Status::Error(_))));
+    }
+
+    #[test]
+    fn settings_menu() {
+        let mut p = panel(Config::default());
+        assert_eq!(p.menu_items(), vec![MenuItem::Autostart, MenuItem::ChangeFolder, MenuItem::CheckUpdates]);
+        assert_eq!(p.chosen(Select::Menu), None);
+        p.model.autostart = true;
+        assert_eq!(p.chosen(Select::Menu), Some(0));
+
+        p.activate(Id::Select(Select::Menu));
+        let out = p.activate(Id::Choice(Select::Menu, 0));
+        assert!(out.iter().any(|e| matches!(e, Effect::Send(Action::SetAutostart(false)))));
+        assert!(p.dropdown.is_none());
+
+        let out = p.activate(Id::Choice(Select::Menu, 1));
+        assert!(out.iter().any(|e| matches!(e, Effect::PickFolder)));
+        let out = p.activate(Id::Choice(Select::Menu, 2));
+        assert!(out.iter().any(|e| matches!(e, Effect::Send(Action::CheckForUpdates))));
+
+        // A check in progress greys out "Check for updates".
+        p.model.update.checking = true;
+        assert!(!p.choices(Select::Menu)[2].enabled);
+        assert!(p.activate(Id::Choice(Select::Menu, 2)).is_empty());
     }
 
     #[test]

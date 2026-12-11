@@ -104,7 +104,7 @@ impl ReplayBuffer {
                     );
                     // Two lines: the overlay shows each on one line.
                     self.notice = Some(format!(
-                        "The replay buffer moved to RAM because {e}.\nHistory before that was cleared. rewind tries the SSD again every minute."
+                        "The replay buffer moved to RAM because {e}.\nHistory before that was cleared. glean tries the SSD again every minute."
                     ));
                 }
             }
@@ -256,7 +256,7 @@ impl ReplayBuffer {
 }
 
 fn unavailable_notice(reason: &str) -> String {
-    format!("The replay buffer is in RAM, not on the SSD: {reason}.\nrewind tries the SSD again every minute.")
+    format!("The replay buffer is in RAM, not on the SSD: {reason}.\nglean tries the SSD again every minute.")
 }
 
 impl ClipSource {

@@ -34,7 +34,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 /// Puts the calling thread in background mode: low CPU, disk and memory
 /// priority. For chores that can take as long as they need (saving a clip,
 /// update checks), so they never compete with the game. Only ever applied to
-/// rewind's own threads.
+/// glean's own threads.
 pub(crate) fn background_thread() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
@@ -52,9 +52,9 @@ pub(crate) fn below_normal_thread() {
 
 pub fn run() -> Result<()> {
     let result = start();
-    // There is no console: an error that ends rewind must reach the log.
+    // There is no console: an error that ends glean must reach the log.
     if let Err(e) = &result {
-        log::error!("rewind couldn't run: {e:#}");
+        log::error!("glean couldn't run: {e:#}");
     }
     result
 }
@@ -69,7 +69,7 @@ fn start() -> Result<()> {
 
     let dirs = paths::Dirs::resolve()?;
     logger::init(&dirs.log_file);
-    log::info!("rewind {} starting", env!("CARGO_PKG_VERSION"));
+    log::info!("glean {} starting", env!("CARGO_PKG_VERSION"));
     crash::install();
 
     // Started by the previous version at the end of an update, or after a
@@ -81,7 +81,7 @@ fn start() -> Result<()> {
     let wait = if after_update {
         log::info!("started by an update; waiting for the previous version to exit");
         // Generous: the files are already swapped, so giving up here would
-        // leave no rewind running.
+        // leave no glean running.
         Duration::from_secs(30)
     } else if after_crash {
         log::warn!("restarted after a crash; waiting for the crashed process to exit");
@@ -93,6 +93,17 @@ fn start() -> Result<()> {
         log::info!("already running; exiting");
         return Ok(());
     };
+    // glean installed over rewind.exe by rewind's updater: become glean.exe.
+    if updater::rename_legacy_exe() {
+        crash::exiting();
+        return Ok(());
+    }
+    // rewind's startup entry and files come across (see `crate::rename`).
+    tray::migrate_autostart();
+    let renamed = crate::rename::migrate(
+        &paths::legacy(),
+        &crate::rename::Targets { config_file: &dirs.config_file, thumbs: &dirs.thumbs },
+    );
     // Only now, holding the lock, is it safe to delete a replay buffer
     // file a power cut left.
     disk::remove_stale(&dirs.replay_buffer);
@@ -119,9 +130,13 @@ fn start() -> Result<()> {
         app.note("Settings reset", problem, true);
     }
     if after_crash {
-        app.note("rewind restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
+        app.note("glean restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
     }
-    let result = tray::run(app, after_update);
-    log::info!("rewind stopped");
+    if renamed.settings {
+        app.note("rewind is now glean", "Same app, new name. Your settings came across, and clips still save where they did.", false);
+    }
+    // The rename's card stands in for "glean updated".
+    let result = tray::run(app, after_update && !renamed.settings);
+    log::info!("glean stopped");
     result
 }

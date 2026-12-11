@@ -5,18 +5,24 @@
 //! Windows hotkey API; nothing hooks the keyboard.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_DWORD, RegCloseKey,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
     VK_END, VK_F1, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR, VK_SNAPSHOT,
@@ -26,7 +32,7 @@ use windows::Win32::UI::Shell::{
     NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, HICON, ICONINFO, SM_CXSMICON, WM_SETTINGCHANGE, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, IDI_APPLICATION, IDI_WARNING, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
@@ -37,6 +43,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 use super::app::{self, App, SaveResult};
 use super::overlay::{Action, Model, Overlay, clip_detail, show_notice};
 use super::updater;
+use crate::chime::Chime;
 use crate::config::{Hotkey, Key, NoticeCorner};
 use crate::update::{CURRENT_VERSION, Release};
 
@@ -75,35 +82,57 @@ const ID_OVERLAY: usize = 9;
 const ID_UPDATE: usize = 10;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("rewind");
+const RUN_VALUE: PCWSTR = w!("glean");
+/// The Run entry's name before the rename to glean.
+const LEGACY_RUN_VALUE: PCWSTR = w!("rewind");
 
-pub struct Instance(HANDLE);
+/// The single-instance lock: glean's mutex and the one rewind (glean's name
+/// before the rename) used, so a rewind and a glean never run together.
+pub struct Instance([HANDLE; 2]);
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
+        for h in self.0 {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
         }
     }
 }
 
-/// Returns None if another rewind is already running. With a `wait`, keeps
-/// trying for that long first: right after an update, the previous version
-/// is still exiting and holds the lock for a moment.
+/// Returns None if another glean, or a rewind, is already running. With a
+/// `wait`, keeps trying for that long first: right after an update, the
+/// previous version is still exiting and holds the lock for a moment.
 pub fn single_instance(wait: Duration) -> Result<Option<Instance>> {
     let deadline = Instant::now() + wait;
     loop {
-        unsafe {
-            let h = CreateMutexW(None, true, w!("Local\\rewind-replay-buffer"))?;
-            if GetLastError() != ERROR_ALREADY_EXISTS {
-                return Ok(Some(Instance(h)));
+        if let Some(glean) = mutex(w!("Local\\glean-replay-buffer"))? {
+            match mutex(w!("Local\\rewind-replay-buffer")) {
+                Ok(Some(rewind)) => return Ok(Some(Instance([glean, rewind]))),
+                result => {
+                    unsafe {
+                        let _ = CloseHandle(glean);
+                    }
+                    result?;
+                }
             }
-            let _ = CloseHandle(h);
         }
         if Instant::now() >= deadline {
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Creates and owns the named mutex, or None if it already exists.
+fn mutex(name: PCWSTR) -> Result<Option<HANDLE>> {
+    unsafe {
+        let h = CreateMutexW(None, true, name)?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            return Ok(None);
+        }
+        Ok(Some(h))
     }
 }
 
@@ -133,7 +162,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 pub fn run(app: App, updated: bool) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = w!("rewind_tray");
+        let class = w!("glean_tray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
         if RegisterClassW(&wc) == 0 {
             bail!("RegisterClassW failed");
@@ -141,7 +170,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("rewind"),
+            w!("glean"),
             WS_OVERLAPPED,
             0,
             0,
@@ -165,7 +194,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
         add_icon(hwnd)?;
         register_hotkeys(hwnd);
         if updated {
-            notify(hwnd, "rewind updated", &format!("Now running rewind {CURRENT_VERSION}."), false);
+            notify(hwnd, "glean updated", &format!("Now running glean {CURRENT_VERSION}."), false);
         }
         // Checks run only if enabled when the timer fires, so turning them
         // on or off needs no timer changes.
@@ -268,9 +297,106 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
 
-/// The stock warning icon while something is wrong, else the plain one.
-fn icon(problem: bool) -> windows::core::Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    unsafe { LoadIconW(None, if problem { IDI_WARNING } else { IDI_APPLICATION }) }
+/// The tray icon: glean's logo at the taskbar's icon size, white on a dark
+/// taskbar and near-black on a light one, amber while something is wrong.
+/// The caller destroys it once the shell has copied it. If drawing it
+/// fails, the stock icons stand in (shared: never destroyed).
+fn icon(problem: bool) -> Option<TrayIcon> {
+    match logo_icon(problem) {
+        Ok(h) => Some(TrayIcon { handle: h, owned: true }),
+        Err(e) => {
+            log::warn!("tray: drawing the logo icon failed: {e}");
+            let stock = unsafe { LoadIconW(None, if problem { IDI_WARNING } else { IDI_APPLICATION }) };
+            stock.ok().map(|handle| TrayIcon { handle, owned: false })
+        }
+    }
+}
+
+struct TrayIcon {
+    handle: HICON,
+    owned: bool,
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe {
+                let _ = DestroyIcon(self.handle);
+            }
+        }
+    }
+}
+
+fn logo_icon(problem: bool) -> windows::core::Result<HICON> {
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.clamp(16, 64) as usize;
+    let alpha = crate::icons::coverage(&crate::icons::Icon::Logo.segments(), size);
+    let [r, g, b] = if problem {
+        // theme::NOTICE.
+        [0xc6, 0x8e, 0x2f]
+    } else if light_taskbar() {
+        [0x1c, 0x1c, 0x1c]
+    } else {
+        [0xff, 0xff, 0xff]
+    };
+    unsafe {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size as i32,
+                // Negative: rows from the top, as `coverage` gives them.
+                biHeight: -(size as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        // Straight (not premultiplied) alpha, as icons use.
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, size * size * 4);
+        for (px, &a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&alpha) {
+            px.copy_from_slice(&[b, g, r, a]);
+        }
+        // The AND mask is all zeros: the alpha channel decides.
+        let mask = CreateBitmap(size as i32, size as i32, 1, 1, None);
+        let icon = CreateIconIndirect(&ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: color, ..Default::default() });
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon
+    }
+}
+
+/// Whether the taskbar is light (Settings > Personalization > Colors).
+/// Read-only; dark when the value is missing.
+fn light_taskbar() -> bool {
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && value == 1
+}
+
+/// Redraws the tray icon (a problem came or went, or the theme changed).
+fn refresh_icon(hwnd: HWND) {
+    let problem = with_state(|st| st.problem.is_some()).unwrap_or(false);
+    let Some(icon) = icon(problem) else { return };
+    unsafe {
+        let mut nid = icon_data(hwnd);
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = icon.handle;
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 }
 
 fn add_icon(hwnd: HWND) -> Result<()> {
@@ -279,7 +405,8 @@ fn add_icon(hwnd: HWND) -> Result<()> {
         let mut nid = icon_data(hwnd);
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = icon(problem)?;
+        let icon = icon(problem).context("no tray icon")?;
+        nid.hIcon = icon.handle;
         nid.szTip = wide(&tooltip());
         if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
             bail!("could not add the tray icon");
@@ -314,8 +441,9 @@ fn tick(hwnd: HWND) {
         unsafe {
             let mut nid = icon_data(hwnd);
             nid.uFlags = NIF_ICON | NIF_TIP;
-            if let Ok(h) = icon(problem.is_some()) {
-                nid.hIcon = h;
+            let icon = icon(problem.is_some());
+            if let Some(icon) = &icon {
+                nid.hIcon = icon.handle;
             }
             nid.szTip = wide(&tooltip());
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -326,17 +454,17 @@ fn tick(hwnd: HWND) {
 fn tooltip() -> String {
     with_state(|st| {
         if let Some(p) = &st.problem {
-            return format!("rewind: {p}");
+            return format!("glean: {p}");
         }
         let recording = st.app.is_recording();
         let h = &st.app.cfg.hotkeys;
         match (st.app.paused(), recording) {
-            (_, true) => format!("rewind: recording. {} stops", h.record),
-            (true, false) => "rewind: replay paused".to_string(),
-            (false, false) => format!("rewind: {} saves a clip, {} opens the overlay", h.save_clip, h.overlay),
+            (_, true) => format!("glean: recording. {} stops", h.record),
+            (true, false) => "glean: replay paused".to_string(),
+            (false, false) => format!("glean: {} saves a clip, {} opens the overlay", h.save_clip, h.overlay),
         }
     })
-    .unwrap_or_else(|| "rewind".to_string())
+    .unwrap_or_else(|| "glean".to_string())
 }
 
 fn update_tip(hwnd: HWND) {
@@ -355,7 +483,24 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-/// Tells the user something without sound and without taking focus: as a
+/// A chime after a save, unless `notice.sound` is off. Asynchronous: Windows
+/// plays it from glean's own copy of the WAV (`crate::chime`), which must
+/// stay alive while it plays, hence the statics.
+fn chime(chime: Chime) {
+    if !with_state(|st| st.app.cfg.notice.sound).unwrap_or(false) {
+        return;
+    }
+    static WAVS: OnceLock<[Box<[u8]>; 2]> = OnceLock::new();
+    let wavs = WAVS.get_or_init(|| Chime::ALL.map(|c| c.wav().into_boxed_slice()));
+    let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
+    // SND_MEMORY takes the bytes through the string pointer.
+    let ok = unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+    if !ok.as_bool() {
+        log::warn!("chime: PlaySound failed");
+    }
+}
+
+/// Tells the user something without taking focus: as a
 /// card in the chosen corner of a monitor that isn't recorded and has no
 /// fullscreen window (see `overlay::notice`). With the card off or no such
 /// monitor, a tray notification, but
@@ -411,6 +556,9 @@ fn toggle_recording(hwnd: HWND) {
             } else {
                 ("Recording saved", "It's in the clips folder.")
             };
+            if !started {
+                chime(Chime::RecordingSaved);
+            }
             notify(hwnd, title, text, false);
         }
         Some((was_recording, Err(e))) => {
@@ -515,6 +663,7 @@ fn overlay_action(hwnd: HWND, action: Action) {
         }
         Action::SuspendHotkeys(false) => register_hotkeys(hwnd),
         Action::OpenClipsFolder => open_clips_folder(),
+        Action::SetAutostart(on) => change_autostart(hwnd, on),
         Action::CheckForUpdates => check_for_updates(hwnd, false),
         Action::InstallUpdate => install_update(hwnd),
         Action::ApplySettings(cfg) => {
@@ -722,16 +871,7 @@ fn command(hwnd: HWND, id: usize) {
         ID_RECORD => toggle_recording(hwnd),
         ID_OPEN_FOLDER => open_clips_folder(),
         ID_PAUSE => overlay_action(hwnd, Action::ToggleReplay),
-        ID_AUTOSTART => {
-            let on = !autostart_enabled();
-            match set_autostart(on) {
-                Ok(()) => log::info!("start with Windows: {on}"),
-                Err(e) => {
-                    log::error!("start with Windows: {e:#}");
-                    notify(hwnd, "Couldn't change startup setting", &format!("{e:#}"), true);
-                }
-            }
-        }
+        ID_AUTOSTART => change_autostart(hwnd, !autostart_enabled()),
         ID_SETTINGS => {
             if let Some(f) = with_state(|st| st.app.config_file()) {
                 app::open_in_notepad(&f);
@@ -775,7 +915,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SAVED => {
             let result = unsafe { Box::from_raw(lparam.0 as *mut SaveResult) };
             match *result {
-                Ok(path) => notify(hwnd, "Clip saved", &clip_detail(&path), false),
+                Ok(path) => {
+                    chime(Chime::ClipSaved);
+                    notify(hwnd, "Clip saved", &clip_detail(&path), false);
+                }
                 Err(e) => {
                     notify(hwnd, "Clip not saved", &e, true);
                 }
@@ -802,6 +945,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TIMER_TICK => {
             tick(hwnd);
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Light or dark taskbar: the icon follows.
+            refresh_icon(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER if wparam.0 == TIMER_UPDATE_CHECK => {
             // After the first, once a day (re-arming replaces the timer).
@@ -839,7 +987,10 @@ fn open_run_key(access: REG_SAM_FLAGS) -> Result<HKEY> {
     Ok(key)
 }
 
-fn autostart_enabled() -> bool {
+/// Whether the Run entry exists. Read from the registry each time, so the
+/// tray menu and the overlay agree even if it was removed elsewhere (Task
+/// Manager's Startup apps).
+pub(super) fn autostart_enabled() -> bool {
     let Ok(key) = open_run_key(KEY_READ) else { return false };
     let mut size = 0u32;
     let ok = unsafe { RegQueryValueExW(key, RUN_VALUE, None, None, None, Some(&mut size)) }.is_ok();
@@ -847,6 +998,42 @@ fn autostart_enabled() -> bool {
         let _ = RegCloseKey(key);
     }
     ok
+}
+
+/// A "Start with Windows" entry from before the rename to glean becomes
+/// glean's, pointing at this exe. Call once glean runs under its new name.
+pub fn migrate_autostart() {
+    let Ok(key) = open_run_key(KEY_READ) else { return };
+    let legacy = unsafe { RegQueryValueExW(key, LEGACY_RUN_VALUE, None, None, None, None) }.is_ok();
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if !legacy {
+        return;
+    }
+    let result = set_autostart(true).and_then(|()| {
+        let key = open_run_key(KEY_SET_VALUE)?;
+        let deleted = unsafe { RegDeleteValueW(key, LEGACY_RUN_VALUE) }.ok();
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        Ok(deleted?)
+    });
+    match result {
+        Ok(()) => log::info!("rename: the rewind startup entry is now glean's"),
+        Err(e) => log::error!("rename: moving the rewind startup entry to glean failed: {e:#}"),
+    }
+}
+
+/// From the tray menu or the overlay's Settings.
+fn change_autostart(hwnd: HWND, on: bool) {
+    match set_autostart(on) {
+        Ok(()) => log::info!("start with Windows: {on}"),
+        Err(e) => {
+            log::error!("start with Windows: {e:#}");
+            notify(hwnd, "Couldn't change startup setting", &format!("{e:#}"), true);
+        }
+    }
 }
 
 fn set_autostart(on: bool) -> Result<()> {

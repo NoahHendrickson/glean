@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use rewind::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
-use rewind::mux::aac::split_adts;
-use rewind::mux::av1::{is_sync_sample, split_temporal_units};
-use rewind::mux::hevc::split_access_units;
-use rewind::mux::{Clip, Mp4Recorder, SampleConverter, write_mp4};
-use rewind::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
-use rewind::ring::ReplayRing;
+use glean::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
+use glean::mux::aac::split_adts;
+use glean::mux::av1::{is_sync_sample, split_temporal_units};
+use glean::mux::hevc::split_access_units;
+use glean::mux::{Clip, Mp4Recorder, SampleConverter, write_mp4};
+use glean::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
+use glean::ring::ReplayRing;
 
 /// Pretend the clip was captured an arbitrary time after boot, like QPC.
 const CLOCK_OFFSET: i64 = 123_456_789_012;
@@ -84,7 +84,7 @@ fn tag(codec: VideoCodec) -> &'static str {
 }
 
 fn fixture(name: &str, codec: VideoCodec) -> Fixture {
-    let dir = std::env::temp_dir().join(format!("rewind-test-{name}-{}-{}", tag(codec), std::process::id()));
+    let dir = std::env::temp_dir().join(format!("glean-test-{name}-{}-{}", tag(codec), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("src.mp4");
     let video_args: &[&str] = match codec {
@@ -485,10 +485,10 @@ fn full_clip_decodes_identically(codec: VideoCodec) {
         // and a shown one), others only a show_existing_frame header.
         let units: Vec<&Packet> = fx.packets.iter().filter(|p| p.stream == StreamId::Video).collect();
         let frames = |p: &Packet| {
-            rewind::mux::av1::parse_obus(&p.data)
+            glean::mux::av1::parse_obus(&p.data)
                 .unwrap()
                 .iter()
-                .filter(|o| matches!(o.obu_type, rewind::mux::av1::OBU_FRAME | rewind::mux::av1::OBU_FRAME_HEADER))
+                .filter(|o| matches!(o.obu_type, glean::mux::av1::OBU_FRAME | glean::mux::av1::OBU_FRAME_HEADER))
                 .count()
         };
         assert!(units.iter().any(|p| frames(p) >= 2), "no hidden frames in the fixture");
@@ -660,7 +660,7 @@ fn recorder_writes_moov_after_mdat(codec: VideoCodec) {
 
     // The overlay's duration reader finds moov after mdat and agrees with
     // ffprobe (which reports the same mvhd value, rounded to microseconds).
-    let read = rewind::mux::mp4_duration(&out).expect("duration").as_secs_f64();
+    let read = glean::mux::mp4_duration(&out).expect("duration").as_secs_f64();
     let probed: f64 = run(Command::new("ffprobe")
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
         .arg(&out))
@@ -752,7 +752,7 @@ fn av1_regrouping_restores_temporal_units() {
     if !can_test(VideoCodec::Av1) {
         return;
     }
-    use rewind::mux::av1::{OBU_FRAME, OBU_FRAME_HEADER, TemporalUnits, parse_obus};
+    use glean::mux::av1::{OBU_FRAME, OBU_FRAME_HEADER, TemporalUnits, parse_obus};
     let fx = fixture("regroup", VideoCodec::Av1);
     let units = fx.raw.clone();
 
@@ -895,7 +895,7 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     let recover = |part: &Path| {
         let journal = std::fs::read(&journal_path).unwrap();
         let mut file = std::fs::OpenOptions::new().read(true).write(true).open(part).unwrap();
-        let r = rewind::mux::recover_recording(&mut file, &journal).unwrap().expect("video was kept");
+        let r = glean::mux::recover_recording(&mut file, &journal).unwrap().expect("video was kept");
         file.set_len(r.len).unwrap();
         r
     };
@@ -965,7 +965,7 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     std::mem::forget(rec);
     let journal = std::fs::read(&journal_path).unwrap();
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&empty).unwrap();
-    assert_eq!(rewind::mux::recover_recording(&mut file, &journal).unwrap(), None);
+    assert_eq!(glean::mux::recover_recording(&mut file, &journal).unwrap(), None);
 
     let _ = std::fs::remove_dir_all(&fx.dir);
 }

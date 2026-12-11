@@ -6,14 +6,14 @@
 //! - Game: WASAPI process loopback including the foreground game's process
 //!   tree (Windows 11).
 //! - Others: process loopback excluding the game's process tree, or
-//!   excluding rewind itself (which plays nothing) when no game is
+//!   excluding glean itself (which plays nothing) when no game is
 //!   detected. Process loopback is device-independent, so this ignores
 //!   `audio.system_device`.
 //! - Mic: the recording device chosen in Settings (`audio.mic_device`) or
 //!   the Windows default.
 //!
 //! Windows' audio service does the process loopback captures, by process
-//! ID; rewind never opens the game process (see ANTICHEAT.md).
+//! ID; glean never opens the game process (see ANTICHEAT.md).
 //!
 //! A chosen device that is missing or fails to open falls back to the
 //! Windows default with a notice, and is retried every few seconds so
@@ -735,7 +735,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             game_in.poll(|| Source::process_loopback(pid, Loopback::Include));
         }
         if needs_others {
-            // Everything but the game; with no game, everything but rewind,
+            // Everything but the game; with no game, everything but glean,
             // which plays nothing.
             let pid = game.as_ref().map_or_else(std::process::id, |g| g.pid);
             others_in.poll(|| Source::process_loopback(pid, Loopback::Exclude));

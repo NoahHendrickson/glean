@@ -1,4 +1,4 @@
-//! rewind: an always-on, low-overhead replay buffer for Windows.
+//! glean: an always-on, low-overhead replay buffer for Windows.
 //!
 //! The platform-independent core (settings, the replay buffer in RAM or on
 //! the SSD, the MP4 writer and the update checks) lives here and is tested on any OS.
@@ -7,6 +7,7 @@
 //! Read ANTICHEAT.md before changing anything that touches other processes.
 
 pub mod audio_timeline;
+pub mod chime;
 pub mod config;
 pub mod disk_ring;
 pub mod health;
@@ -14,6 +15,7 @@ pub mod icons;
 pub mod media;
 pub mod mux;
 pub mod pacing;
+pub mod rename;
 pub mod replay;
 pub mod ring;
 pub mod update;

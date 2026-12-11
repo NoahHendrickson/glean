@@ -1,4 +1,4 @@
-//! The "Clip saved" card: a small notice shown on a monitor rewind isn't
+//! The "Clip saved" card: a small notice shown on a monitor glean isn't
 //! recording, so it never covers the game or lands in a clip.
 //!
 //! Per ANTICHEAT.md it is an ordinary window, like the overlay, and never
@@ -37,7 +37,7 @@ use super::render::{EndResult, Renderer};
 use super::theme::{self, Align, Color, Font, Rect};
 use super::ui::{apply_dwm_style, monitor_dpi};
 
-const CLASS_NAME: PCWSTR = w!("rewind_notice");
+const CLASS_NAME: PCWSTR = w!("glean_notice");
 const TIMER_HIDE: usize = 1;
 /// How long a notice stays: long enough to glance at, and longer for an
 /// error, which has a reason to read.
@@ -139,7 +139,7 @@ fn create(monitor: HMONITOR, corner: NoticeCorner, title: &str, detail: &str, er
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS_NAME,
-            w!("rewind"),
+            w!("glean"),
             WS_POPUP,
             r.left,
             r.top,

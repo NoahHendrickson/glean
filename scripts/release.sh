@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds, signs and publishes a rewind release on GitHub, which running
-# copies of rewind then offer as an update.
+# Builds, signs and publishes a glean release on GitHub, which running
+# copies of glean then offer as an update.
 #
 # Usage:
 #   scripts/release.sh notes.md                # release notes from a file
@@ -9,13 +9,19 @@
 # Before running it: bump `version` in Cargo.toml, commit, and push.
 #
 # It uploads three files to the release v<version>:
-#   rewind.exe            the release build
-#   rewind.exe.minisig    its minisign signature, trusted comment "rewind <version>"
-#   latest.json           version, notes, date, download URL, signature, SHA-256
+#   glean.exe           the release build
+#   glean.exe.minisig   its minisign signature, trusted comment "glean <version>"
+#   latest.json         version, notes, date, download URL, signature, SHA-256
 #
 # The signing key is ~/.config/rewind-release/rewind.key (unencrypted, so no
-# password prompt). Its public key is built into rewind (src/update.rs);
-# rewind refuses any update not signed with it.
+# password prompt; it keeps the name from before glean was renamed). Its
+# public key is built into glean (src/update.rs); glean refuses any update
+# not signed with it.
+#
+# 0.4.0 is the bridge from rewind: copies of rewind 0.3.x install an update
+# only from a URL under github.com/NoahHendrickson/rewind, signed
+# "rewind <version>". So 0.4.0 is signed that way and its URL uses the old
+# repo name, which GitHub redirects to the renamed repo. glean accepts both.
 
 set -euo pipefail
 
@@ -28,7 +34,7 @@ cd "$(dirname "$0")/.."
 
 [ $# -eq 1 ] && [ -n "$1" ] || die "usage: scripts/release.sh <notes file | \"notes text\">"
 
-repo="NoahHendrickson/rewind"
+repo="NoahHendrickson/glean"
 key="$HOME/.config/rewind-release/rewind.key"
 target="x86_64-pc-windows-msvc"
 
@@ -41,6 +47,15 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
     die "Cargo.toml version \"$version\" isn't major.minor.patch"
 tag="v$version"
+
+# The bridge release (see the top of this file).
+if [ "$version" = "0.4.0" ]; then
+    signed_as="rewind"
+    url_repo="NoahHendrickson/rewind"
+else
+    signed_as="glean"
+    url_repo="$repo"
+fi
 
 # A clean tree, so the release is exactly the tagged commit.
 [ -z "$(git status --porcelain)" ] || die "the git tree is dirty; commit or stash first"
@@ -57,7 +72,7 @@ commit=$(git rev-parse HEAD)
 
 # Release notes: a file, or the text given.
 mkdir -p dist
-rm -f dist/rewind.exe dist/rewind.exe.minisig dist/latest.json dist/notes.md
+rm -f dist/glean.exe dist/glean.exe.minisig dist/latest.json dist/notes.md
 if [ -f "$1" ]; then
     cp "$1" dist/notes.md
 else
@@ -67,40 +82,40 @@ fi
 echo "release: testing"
 cargo test --quiet --locked
 
-echo "release: building rewind $version"
+echo "release: building glean $version"
 cargo xwin build --release --locked --target "$target"
-cp "target/$target/release/rewind.exe" dist/rewind.exe
+cp "target/$target/release/glean.exe" dist/glean.exe
 
 echo "release: signing"
-minisign -S -s "$key" -m dist/rewind.exe -t "rewind $version"
+minisign -S -s "$key" -m dist/glean.exe -t "$signed_as $version"
 
-# Check the signature with the public key built into rewind, so a release
+# Check the signature with the public key built into glean, so a release
 # signed with the wrong key never goes out.
 pubkey=$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";$/\1/p' src/update.rs)
 [ -n "$pubkey" ] || die "couldn't read PUBLIC_KEY from src/update.rs"
-minisign -V -P "$pubkey" -m dist/rewind.exe -x dist/rewind.exe.minisig >/dev/null ||
+minisign -V -P "$pubkey" -m dist/glean.exe -x dist/glean.exe.minisig >/dev/null ||
     die "the signature doesn't verify with the public key in src/update.rs"
 
-sha256=$(shasum -a 256 dist/rewind.exe | cut -d ' ' -f 1)
-size=$(wc -c < dist/rewind.exe | tr -d ' ')
-[ "$size" -le $((50 * 1024 * 1024)) ] || die "rewind.exe is over 50 MB; rewind would refuse it"
+sha256=$(shasum -a 256 dist/glean.exe | cut -d ' ' -f 1)
+size=$(wc -c < dist/glean.exe | tr -d ' ')
+[ "$size" -le $((50 * 1024 * 1024)) ] || die "glean.exe is over 50 MB; glean would refuse it"
 
 jq -n \
     --arg version "$version" \
     --rawfile notes dist/notes.md \
     --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --arg url "https://github.com/$repo/releases/download/$tag/rewind.exe" \
-    --rawfile signature dist/rewind.exe.minisig \
+    --arg url "https://github.com/$url_repo/releases/download/$tag/glean.exe" \
+    --rawfile signature dist/glean.exe.minisig \
     --arg sha256 "$sha256" \
     '{version: $version, notes: $notes, pub_date: $pub_date, url: $url, signature: $signature, sha256: $sha256}' \
     > dist/latest.json
 
-echo "release: rewind.exe $size bytes, SHA-256 $sha256"
+echo "release: glean.exe $size bytes, SHA-256 $sha256"
 echo "release: publishing $tag"
-gh release create "$tag" dist/rewind.exe dist/rewind.exe.minisig dist/latest.json \
+gh release create "$tag" dist/glean.exe dist/glean.exe.minisig dist/latest.json \
     --repo "$repo" \
     --target "$commit" \
-    --title "rewind $version" \
+    --title "glean $version" \
     --notes-file dist/notes.md \
     --latest
 

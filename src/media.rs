@@ -76,7 +76,7 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
-    /// The value `video.codec` takes in rewind.toml.
+    /// The value `video.codec` takes in glean.toml.
     pub fn config_name(self) -> &'static str {
         match self {
             VideoCodec::Hevc => "hevc",

@@ -1,4 +1,4 @@
-//! Minimal file logger: appends to rewind.log, trims it when it grows past
+//! Minimal file logger: appends to glean.log, trims it when it grows past
 //! a few MB.
 
 use std::io::Write;

@@ -1,5 +1,5 @@
 //! NVENC, driven directly through `nvEncodeAPI64.dll` from the installed
-//! NVIDIA driver. Frames stay on the GPU: rewind's own D3D11 textures are
+//! NVIDIA driver. Frames stay on the GPU: glean's own D3D11 textures are
 //! registered with the encoder and encoded in place.
 //!
 //! Synchronous mode: `encode` returns the packets that became ready, in
@@ -646,7 +646,7 @@ fn load_api() -> Result<NV_ENCODE_API_FUNCTION_LIST> {
         let have = (version >> 4, version & 0xf);
         if have < (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) {
             bail!(
-                "NVIDIA driver supports NVENC API {}.{}; rewind needs {}.{} (driver 570 or newer)",
+                "NVIDIA driver supports NVENC API {}.{}; glean needs {}.{} (driver 570 or newer)",
                 have.0,
                 have.1,
                 NVENCAPI_MAJOR_VERSION,

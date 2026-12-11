@@ -515,8 +515,8 @@ fn stbl_box(b: &mut Boxes, t: &Track) {
     match &t.kind {
         TrackKind::Video { width, height, entry, colour } => {
             let (fourcc, label, config_box, config): (&[u8; 4], &[u8], &[u8; 4], &[u8]) = match entry {
-                VideoEntry::Hevc { hvcc } => (b"hvc1", b"rewind HEVC", b"hvcC", hvcc),
-                VideoEntry::Av1 { av1c } => (b"av01", b"rewind AV1", b"av1C", av1c),
+                VideoEntry::Hevc { hvcc } => (b"hvc1", b"glean HEVC", b"hvcC", hvcc),
+                VideoEntry::Av1 { av1c } => (b"av01", b"glean AV1", b"av1C", av1c),
             };
             b.begin(fourcc);
             b.zeros(6);

@@ -58,7 +58,7 @@ pub struct StorageInfo {
     /// The SSD was chosen but the buffer is in RAM.
     pub fallback: bool,
     /// Bytes written to the SSD buffer file today (local time) and since
-    /// rewind started.
+    /// glean started.
     pub written_today: u64,
     pub written_session: u64,
 }
@@ -80,7 +80,7 @@ pub struct Model {
     /// when it isn't the one chosen (a GPU without AV1 encodes HEVC); or
     /// what capture is doing instead ("Starting capture").
     pub capture_label: String,
-    /// The game rewind detected, if any.
+    /// The game glean detected, if any.
     pub game: Option<String>,
     /// Up to 20 most recent clips and recordings.
     pub clips: Vec<ClipEntry>,
@@ -89,6 +89,10 @@ pub struct Model {
     pub clips_bytes: u64,
     /// Current settings (the Settings tab edits a copy).
     pub settings: Config,
+    /// glean starts when you sign in to Windows (its per-user Run entry).
+    /// Not part of `settings`: it lives in the registry, and the tray menu
+    /// changes it too.
+    pub autostart: bool,
     /// Things worth showing (e.g. a hotkey taken by another app, or a
     /// replay length that doesn't fit in RAM), one per line, joined with
     /// `\n`.
@@ -125,10 +129,12 @@ pub enum Action {
     /// before any window) don't fire instead of being captured. Always
     /// followed by a `false`, at the latest when the overlay closes.
     SuspendHotkeys(bool),
+    /// Add or remove the "Start with Windows" Run entry, right away.
+    SetAutostart(bool),
     /// Look for a new version now (the "Check for updates" button).
     CheckForUpdates,
     /// Download, verify and install the offered update, then restart
-    /// rewind. Only ever sent from a click on "Update to X.Y.Z".
+    /// glean. Only ever sent from a click on "Update to X.Y.Z".
     InstallUpdate,
     /// The window was destroyed (closed itself or was closed). The app
     /// drops its handle; ignore it if a newer overlay is already open.

@@ -3,11 +3,11 @@
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    rewind::platform::run()
+    glean::platform::run()
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("rewind only runs on Windows. On other systems, `cargo test` exercises the core.");
+    eprintln!("glean only runs on Windows. On other systems, `cargo test` exercises the core.");
     std::process::exit(1);
 }

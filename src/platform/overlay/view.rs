@@ -20,12 +20,11 @@
 use std::path::PathBuf;
 
 use super::format;
-use super::panel::{DeviceKind, FPS_CHOICES, HotkeyField, Id, LENGTH_PRESETS, Panel, Select, Status, Tab};
+use super::panel::{DeviceKind, HotkeyField, Id, Panel, Select, Status, Tab};
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
 use crate::config::ReplayStorage;
-use crate::update::Tone;
 
 pub struct Item {
     pub rect: Rect,
@@ -104,11 +103,7 @@ pub enum Kind {
         label: String,
         selected: bool,
     },
-    /// A switch on its own; the row label names it.
-    Toggle {
-        on: bool,
-    },
-    /// The custom replay length field.
+    /// The replay length field.
     Field {
         text: String,
         text_w: f32,
@@ -221,9 +216,6 @@ const SEG_PAD: f32 = 2.0;
 const SEG_GAP: f32 = 4.0;
 const SEG_INSET: f32 = 11.0;
 const SEG_RADIUS: f32 = 8.0;
-/// Toggle track.
-const TOGGLE_W: f32 = 32.0;
-const TOGGLE_H: f32 = 18.0;
 /// Clip grid gaps (Clipster's `.vgrid`).
 const GRID_COL_GAP: f32 = 14.0;
 const GRID_ROW_GAP: f32 = 16.0;
@@ -239,31 +231,25 @@ const CARD_OVERLAY_INSET: f32 = 6.0;
 const HEADER_H: f32 = 64.0;
 /// Space between the header, the notice banner and the tabs, and below
 /// the tabs.
-const TABS_GAP: f32 = 20.0;
-const NOTICE_GAP: f32 = 24.0;
+const TABS_GAP: f32 = 16.0;
+const NOTICE_GAP: f32 = 16.0;
 /// Status chips in the header: 8 padding beside a dot, 10 otherwise, 6
 /// between runs.
 const CHIP_GAP: f32 = 6.0;
-/// Height of the fixed footer on the Settings tab: 24 above and below the
-/// buttons.
-const FOOTER_H: f32 = 24.0 + CONTROL_H + 24.0;
-/// The footer's buttons and note are 12 apart.
-const FOOTER_GAP: f32 = 12.0;
 /// Settings label column width; controls start right after it.
 const LABEL_W: f32 = 168.0;
 const CONTROL_X: f32 = PAD + LABEL_W;
-/// Every settings row, hotkeys included (Clipster's `.hk` height), with
-/// its control centred: 4 above and below. Rows are 8 apart.
-const ROW_H: f32 = 40.0;
+/// Every settings row is as tall as its control; rows are 8 apart.
+const ROW_H: f32 = CONTROL_H;
 const ROW_GAP: f32 = 8.0;
 const CONTROL_DY: f32 = (ROW_H - CONTROL_H) / 2.0;
-/// Section headings (Video, Audio, ...): 18 high, 8 above the first row.
-const HEADING_H: f32 = 18.0;
+/// Section headings (Video, Audio, ...): 16 high, 8 above the first row.
+const HEADING_H: f32 = 16.0;
 const HEADING_GAP: f32 = 8.0;
 /// Sections are split by a hairline, inset 16 from the panel's sides, in
-/// the middle of a 24-high band with a row gap either side.
+/// the middle of a 16-high band with a row gap either side.
 const DIVIDER_INSET: f32 = PAD - GRID;
-const DIVIDER_BAND: f32 = 24.0;
+const DIVIDER_BAND: f32 = 16.0;
 /// A line under a row (warnings, errors): 16 high, in the row gap after
 /// it, with another gap after the last.
 const LINE_H: f32 = 16.0;
@@ -272,8 +258,8 @@ const HOTKEY_FIELD_MIN_W: f32 = 136.0;
 /// `DROPDOWN_MAX_W`. The chevron sits 8 from the right edge with 8 before
 /// it.
 const SELECT_W: f32 = 220.0;
-/// Short dropdowns (codec, replay buffer) and the read-only resolution
-/// beside the codec.
+/// Short dropdowns (frame rate, codec, replay buffer) and the read-only
+/// resolution beside the codec.
 const SHORT_SELECT_W: f32 = 104.0;
 const READ_ONLY_W: f32 = 220.0;
 /// Tooltips: 8 from their control, 10 padding beside the text, 6 above
@@ -292,8 +278,8 @@ const MENU_ROW_INSET: f32 = 8.0;
 const MENU_CHECK_GAP: f32 = 6.0;
 const MENU_MIN_W: f32 = 168.0;
 const MENU_DETAIL_GAP: f32 = 24.0;
-/// Shown beside the custom length field while it is typed into. Short, so
-/// it fits beside the presets, "Custom" and the field at the panel width.
+/// Shown at the end of the replay buffer row while the length is typed
+/// into. Short, so it fits there at the panel width.
 const LENGTH_HINT: &str = "Like 3:30, 90s or 4m.";
 /// Shown beside a hotkey field while it listens.
 const CAPTURE_HINT: &str = "Press the new combination. Esc cancels.";
@@ -365,8 +351,8 @@ fn lines(b: &mut Builder, y: &mut f32, x: f32, w: f32, lines: Vec<(String, Color
     *y += ROW_GAP;
 }
 
-/// The last two components of a folder path, as in "Videos\rewind".
-fn short_folder(path: &str) -> String {
+/// The last two components of a folder path, as in "Videos\glean".
+pub(super) fn short_folder(path: &str) -> String {
     let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
     parts[parts.len().saturating_sub(2)..].join("\\")
 }
@@ -393,6 +379,7 @@ impl Panel {
         match id {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
+            Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
             _ => None,
         }
     }
@@ -460,16 +447,19 @@ impl Panel {
                 Some(2.0 * MENU_PAD + lead + lw + 1.0 + MENU_DETAIL_GAP + dw + MENU_ROW_INSET)
             })
             .fold(anchor.w.max(MENU_MIN_W), f32::max);
-        let list_w = widest.min((w - GRID - anchor.x).max(anchor.w));
+        // Left-aligned with the button, or right-aligned when that would
+        // run past the panel (the settings menu, under the gear).
+        let list_w = widest.min(w - 2.0 * GRID);
+        let x = if anchor.x + list_w <= w - GRID { anchor.x } else { (anchor.right() - list_w).max(GRID) };
 
-        let r = Rect::new(anchor.x, top.max(GRID), list_w, list_h(rows));
+        let r = Rect::new(x, top.max(GRID), list_w, list_h(rows));
         b.push(r, None, true, Kind::Popover { scroll: (first, rows, n) });
         for (i, (c, label_w)) in choices.into_iter().zip(measured).enumerate().skip(first).take(rows) {
             let row = Rect::new(r.x + MENU_PAD, r.y + MENU_PAD + (i - first) as f32 * MENU_ROW_H, r.w - 2.0 * MENU_PAD, MENU_ROW_H);
             b.push(
                 row,
                 Some(Id::Choice(d.select, i)),
-                true,
+                c.enabled,
                 Kind::MenuRow {
                     label: c.label,
                     label_w,
@@ -487,20 +477,28 @@ impl Panel {
         let (w, _) = self.size;
         let mid = HEADER_H / 2.0;
         b.push(Rect::new(PAD, mid - 12.0, 24.0, 24.0), None, true, Kind::Glyph { icon: Icon::Logo, color: TEXT });
-        let name_w = text.measure("rewind", Font::ControlMedium);
+        let name_w = text.measure("glean", Font::ControlMedium);
         let name = Rect::new(PAD + 24.0 + GRID, mid - 16.0, name_w + 1.0, CONTROL_H);
-        b.label(name, "rewind", Font::ControlMedium, Align::Leading, TEXT);
+        b.label(name, "glean", Font::ControlMedium, Align::Leading, TEXT);
 
         // The close button's icon lines up with content at PAD.
         let close = Rect::new(w - PAD + GRID - CONTROL_H, mid - 16.0, CONTROL_H, CONTROL_H);
         b.push(close, Some(Id::Close), true, Kind::IconButton { icon: Icon::Close, framed: false });
 
-        // A quiet link when a check found a new version; it leads to the
-        // Updates section, where the update is installed.
-        let mut right = close.x - 2.0 * GRID;
+        // The settings menu: start with Windows, the clips folder, updates.
+        let gear = Rect { x: close.x - 4.0 - CONTROL_H, ..close };
+        let menu_open = self.dropdown.is_some_and(|d| d.select == Select::Menu);
+        if menu_open {
+            b.dropdown_anchor = Some(gear);
+        }
+        b.push(gear, Some(Id::Select(Select::Menu)), true, Kind::IconButton { icon: Icon::Settings, framed: false });
+
+        // A quiet link when a check found a new version; it opens the
+        // menu, where the update is installed.
+        let mut right = gear.x - 2.0 * GRID;
         if let Some(release) = &self.model.update.available {
             let (bw, kind) = button(text, &format!("Update available: {}", release.version), None, ButtonStyle::Link, None, None);
-            let link = Rect::new(close.x - GRID - bw, close.y, bw, CONTROL_H);
+            let link = Rect::new(gear.x - GRID - bw, close.y, bw, CONTROL_H);
             b.push(link, Some(Id::UpdateLink), true, kind);
             right = link.x - 2.0 * GRID;
         }
@@ -623,7 +621,7 @@ impl Panel {
         let (bw, kind) = button(text, "Open folder", None, ButtonStyle::Secondary, None, Some(Icon::Folder));
         b.push(Rect { x: (w - PAD - bw).max(x), w: bw, ..row }, Some(Id::OpenFolder), true, kind);
 
-        // "Recent clips in Videos\rewind · 48.2 GB", the size of every clip
+        // "Recent clips in Videos\glean · 48.2 GB", the size of every clip
         // in the folder, listed or not.
         let heading = Rect::new(PAD, row.bottom() + 20.0, 0.0, 16.0);
         let folder = short_folder(&crate::platform::paths::expand(&s.output.folder));
@@ -736,112 +734,99 @@ impl Panel {
         let select_w = SELECT_W.min(control_w);
         let control = |y: f32, width: f32| Rect::new(cx, y + CONTROL_DY, width, CONTROL_H);
         let pitch = ROW_H + ROW_GAP;
-        let footer_top = h - FOOTER_H;
-        let viewport = Rect::new(0.0, top - GRID, w, (footer_top - (top - GRID)).max(0.0));
+        let viewport = Rect::new(0.0, top - GRID, w, (h - (top - GRID)).max(0.0));
         let scroll = self.scroll[1];
         b.scrolled(viewport, scroll);
 
         let mut y = top;
         heading(b, &mut y, w, "Video");
 
-        // Frame rate: the choices, plus a value set by hand in rewind.toml
-        // as one more (selected) segment.
-        row_label(b, y, "Frame rate");
-        let fps = cfg.video.fps;
-        let mut choices: Vec<u32> = FPS_CHOICES.to_vec();
-        if !choices.contains(&fps) {
-            choices.push(fps);
-        }
-        let choices = choices.into_iter().map(|f| (Id::Fps(f), format!("{f} fps"), f == fps)).collect();
-        segmented(b, text, cx, y + CONTROL_DY, choices);
-        y += pitch;
+        // Quality, in one row: frame rate, then bitrate as - [value] +
+        // (the value in a raised box as wide as the largest, so the + doesn't
+        // move), 16 apart.
+        row_label(b, y, "Quality");
+        let fps = control(y, SHORT_SELECT_W);
+        self.select(b, fps, Select::Fps, false);
 
-        // Bitrate: - [value] +, the value in a raised box as wide as the
-        // largest, so the + doesn't move.
-        row_label(b, y, "Bitrate");
         let (min, max, _) = super::panel::BITRATE_RANGE;
         let v = cfg.video.bitrate_mbps;
-        let down = control(y, CONTROL_H);
+        let down = Rect { x: fps.right() + 2.0 * GRID, w: CONTROL_H, ..fps };
         b.push(down, Some(Id::BitrateDown), v > min, Kind::IconButton { icon: Icon::Minus, framed: true });
         let value_w = (text.measure(&format!("{max} Mbps"), Font::Control) + 2.0 * 9.0).ceil();
         let value = Rect { x: down.right() + GRID, w: value_w, ..down };
         b.push(value, None, true, Kind::Segment { label: format!("{v} Mbps"), selected: true });
         let up = Rect { x: value.right() + GRID, ..down };
         b.push(up, Some(Id::BitrateUp), v < max, Kind::IconButton { icon: Icon::Plus, framed: true });
+
         y += pitch;
 
         // Codec, with the resolution being captured beside it (read-only:
-        // rewind records the monitor as it is).
+        // glean records the monitor as it is).
         row_label(b, y, "Codec");
         let codec = control(y, SHORT_SELECT_W);
         self.select(b, codec, Select::Codec, false);
-        if !self.model.capture_label.is_empty() {
-            let res = Rect { x: codec.right() + GRID, w: READ_ONLY_W.min((right - codec.right() - GRID).max(0.0)), ..codec };
+        let res_x = codec.right() + GRID;
+        if !self.model.capture_label.is_empty() && res_x < right {
+            let res = Rect { x: res_x, w: READ_ONLY_W.min(right - res_x), ..codec };
             b.push(res, None, true, Kind::ReadOnly { text: self.model.capture_label.clone() });
         }
         y += pitch;
 
-        // Replay buffer: SSD or Memory, and an info button whose tooltip
-        // says what the running buffer is doing. When the SSD can't be
-        // used, the dropdown gets an amber ring and the reason goes under
-        // it.
+        // Replay buffer: its length as - [field] +, then SSD or Memory
+        // and an info button whose tooltip says what the running buffer is
+        // doing. The field shows the length ("1 min", "2 min 30 s") and
+        // can be typed into ("3:30", "90s", "4m"); its width is fixed so
+        // nothing after it moves. When the SSD can't be used, the dropdown
+        // gets an amber ring and the reason goes under the row.
         row_label(b, y, "Replay buffer");
-        let list = control(y, SHORT_SELECT_W);
+        let (min_len, max_len) = super::panel::LENGTH_RANGE;
+        let secs = cfg.replay.seconds;
+        let down = control(y, CONTROL_H);
+        b.push(down, Some(Id::LengthDown), secs > min_len, Kind::IconButton { icon: Icon::Minus, framed: true });
+        let editing = self.length_edit.is_some();
+        let current = format::short_length(secs as u64);
+        let (field_text, placeholder) = match &self.length_edit {
+            // Just opened: the current length as a placeholder.
+            Some(t) if t.is_empty() => (current, true),
+            Some(t) => (t.clone(), false),
+            None => (current, false),
+        };
+        let text_w = if placeholder { 0.0 } else { text.measure(&field_text, Font::Control) };
+        let field_w = (text.measure("29 min 30 s", Font::Control) + 2.0 * BUTTON_INSET + 2.0).ceil();
+        let field = Rect { x: down.right() + GRID, w: field_w, ..down };
+        b.push(field, Some(Id::LengthField), true, Kind::Field { text: field_text, text_w, placeholder, active: editing });
+        let up = Rect { x: field.right() + GRID, ..down };
+        b.push(up, Some(Id::LengthUp), secs < max_len, Kind::IconButton { icon: Icon::Plus, framed: true });
+
+        let list = Rect { x: up.right() + 2.0 * GRID, w: SHORT_SELECT_W, ..down };
         let warning = self.storage_warning();
         self.select(b, list, Select::Storage, warning.is_some());
+        let mut end = list.right();
         if self.storage_info().is_some() {
             let info = Rect { x: list.right() + GRID, w: CONTROL_H, ..list };
             b.push(info, Some(Id::BufferInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
+            end = info.right();
         }
-        y += pitch;
-        lines(b, &mut y, cx, control_w, warning.into_iter().map(|s| (s, AMBER)).collect());
 
-        // Replay length: the presets and "Custom", which shows a field
-        // right after the control (as does a saved length that isn't a
-        // preset).
-        row_label(b, y, "Replay length");
-        let secs = cfg.replay.seconds;
-        let custom = self.length_field_shown();
-        let choices = LENGTH_PRESETS
-            .iter()
-            .map(|&p| (Id::Length(p), format::short_length(p as u64), secs == p && !custom))
-            .chain([(Id::LengthCustom, "Custom".to_string(), custom)])
-            .collect();
-        let seg_w = segmented(b, text, cx, y + CONTROL_DY, choices);
-        let list = control(y, seg_w);
-        let mut below = self.ram_lines();
-        if custom {
-            let editing = self.length_edit.is_some();
-            let current = format::clock_secs(cfg.replay.seconds as u64);
-            let (field_text, placeholder) = match &self.length_edit {
-                Some(t) if t.is_empty() => (if self.custom_length() { current } else { "3:30".to_string() }, true),
-                Some(t) => (t.clone(), false),
-                None => (current, false),
-            };
-            let measured = text.measure(&field_text, Font::Control);
-            let text_w = if placeholder { 0.0 } else { measured };
-            let field = Rect {
-                x: list.right() + GRID,
-                w: (measured + 2.0 * BUTTON_INSET + 2.0).max(96.0),
-                ..list
-            };
-            b.push(field, Some(Id::LengthField), true, Kind::Field { text: field_text, text_w, placeholder, active: editing });
-            // While typing: the format, or what is wrong, beside the field;
-            // under it only if it doesn't fit there.
-            let note = match &self.length_error {
-                Some(e) => Some((e.clone(), RED)),
-                None if editing => Some((LENGTH_HINT.to_string(), TEXT_TERTIARY)),
-                None => None,
-            };
-            if let Some((s, color)) = note {
-                let x = field.right() + 2.0 * GRID;
-                if x + text.measure(&s, Font::Caption) <= right {
-                    status(b, x, y, right, s, color);
-                } else {
-                    below.insert(0, (s, color));
-                }
+        // While typing: the format, or what is wrong, at the end of the
+        // row; under it if it doesn't fit there. Then the RAM and SSD
+        // warnings.
+        let mut below: Vec<(String, Color)> = Vec::new();
+        let note = match &self.length_error {
+            Some(e) => Some((e.clone(), RED)),
+            None if editing => Some((LENGTH_HINT.to_string(), TEXT_TERTIARY)),
+            None => None,
+        };
+        if let Some((s, color)) = note {
+            let x = end + 2.0 * GRID;
+            if x + text.measure(&s, Font::Caption) <= right {
+                status(b, x, y, right, s, color);
+            } else {
+                below.push((s, color));
             }
         }
+        below.extend(self.ram_lines());
+        below.extend(warning.map(|s| (s, AMBER)));
         y += pitch;
         lines(b, &mut y, cx, control_w, below);
 
@@ -897,25 +882,6 @@ impl Panel {
         problems.extend(self.hotkey_notices().into_iter().map(|n| (n.to_string(), AMBER)));
         lines(b, &mut y, cx, control_w, problems);
 
-        // Clips folder, no heading: a well holding the glyph, the path and
-        // "Change" as a link.
-        divider(b, &mut y, w);
-        row_label(b, y, "Folder");
-        let well = control(y, 0.0);
-        let (bw, kind) = button(text, "Change", None, ButtonStyle::Link, None, None);
-        let path_x = well.x + 6.0 + ICON + 4.0;
-        let path_room = (right - path_x - GRID - bw - 6.0).max(0.0);
-        let path_w = (text.measure(&cfg.output.folder, Font::Control) + 1.0).min(path_room);
-        let well = Rect { w: path_x + path_w + GRID + bw + 6.0 - well.x, ..well };
-        b.fill(well, RADIUS, CARD);
-        b.push(Rect::new(well.x + 6.0, well.center_y() - ICON / 2.0, ICON, ICON), None, true, Kind::Glyph {
-            icon: Icon::Folder,
-            color: TEXT_SECONDARY,
-        });
-        b.label(Rect { x: path_x, w: path_w, ..well }, cfg.output.folder.clone(), Font::Control, Align::Leading, TEXT);
-        b.push(Rect { x: path_x + path_w + GRID, w: bw, ..well }, Some(Id::ChangeFolder), true, kind);
-        y += pitch;
-
         // Which monitor the overlay opens on, and where the "Clip saved"
         // card shows (on a monitor that isn't recorded).
         divider(b, &mut y, w);
@@ -927,44 +893,11 @@ impl Panel {
         self.select(b, control(y, select_w), Select::Notice, false);
         y += pitch;
 
-        divider(b, &mut y, w);
-        heading(b, &mut y, w, "About");
-        y = self.build_updates(b, text, y);
-
         let content_h = y + GRID - viewport.y;
         let scroll_max = (content_h - viewport.h).max(0.0);
         b.unscrolled();
         scrollbar(b, w, viewport, content_h, scroll.min(scroll_max), scroll_max);
-
-        // Footer, outside the scroll area so Save is always reachable.
-        let row = Rect::new(PAD, footer_top + (FOOTER_H - CONTROL_H) / 2.0, 0.0, CONTROL_H);
-        let can_apply = self.dirty() || self.length_edit.is_some();
-        let can_revert = self.draft.is_some() || self.length_edit.is_some() || self.capture.is_some();
-        let (aw, kind) = button(text, "Save", None, ButtonStyle::Primary, None, None);
-        b.push(Rect { w: aw, ..row }, Some(Id::Apply), can_apply, kind);
-        let (rw, kind) = button(text, "Revert", None, ButtonStyle::Secondary, None, None);
-        let revert = Rect { x: row.x + aw + FOOTER_GAP, w: rw, ..row };
-        b.push(revert, Some(Id::Revert), can_revert, kind);
-
-        // Then, left to right: the last save's result (or "Unsaved
-        // changes"), and the note, dropped if it doesn't fit.
-        let status = match &self.status {
-            Some(Status::Error(e)) => Some((e.clone(), RED)),
-            Some(Status::Info(i)) => Some((i.clone(), TEXT_SECONDARY)),
-            None if self.dirty() => Some(("Unsaved changes".to_string(), ACCENT_TEXT)),
-            None => None,
-        };
-        let mut x = revert.right() + FOOTER_GAP;
-        if let Some((s, color)) = status {
-            let sw = text.measure(&s, Font::Caption).min((right - x).max(0.0));
-            b.label(Rect { x, w: sw, ..row }, s, Font::Caption, Align::Leading, color);
-            x += sw + 2.0 * GRID;
-        }
-        let note = "Saving restarts the replay buffer.";
-        let nw = text.measure(note, Font::Caption);
-        if x + nw <= right {
-            b.label(Rect { x, w: nw, ..row }, note, Font::Caption, Align::Leading, TEXT_TERTIARY);
-        }
+        self.build_save_status(b, text, top);
         scroll_max
     }
 
@@ -977,67 +910,23 @@ impl Panel {
         b.push(r, Some(Id::Select(select)), true, Kind::Dropdown { label: self.select_label(select), open, warn });
     }
 
-    /// The About section's rows: the version with the check and install
-    /// buttons and their status, then the automatic check. Returns the y
-    /// below.
-    fn build_updates(&self, b: &mut Builder, text: &Text, mut y: f32) -> f32 {
+    /// Whether the last change saved, at the right end of the tabs row
+    /// (Settings only): "Saving…", then "Saved." for a few seconds, or what
+    /// stopped it.
+    fn build_save_status(&self, b: &mut Builder, text: &Text, top: f32) {
         let (w, _) = self.size;
-        let cx = CONTROL_X;
-        let right = w - PAD;
-        let control_w = (right - cx).max(0.0);
-        let cfg = self.settings();
-        let update = &self.model.update;
-
-        // rewind X.Y.Z  [Update to X.Y.Z] [Check for updates]  status
-        row_label(b, y, "Version");
-        let version = format!("rewind {}", crate::update::CURRENT_VERSION);
-        let vw = text.measure(&version, Font::Control);
-        b.label(Rect::new(cx, y, vw + 1.0, ROW_H), version, Font::Control, Align::Leading, TEXT);
-        let mut x = cx + vw + 2.0 * GRID;
-        let recording = self.model.recording.is_some();
-        if let Some(release) = &update.available {
-            let (bw, kind) = button(text, &format!("Update to {}", release.version), None, ButtonStyle::Primary, None, None);
-            let enabled = !recording && !update.busy();
-            b.push(Rect::new(x, y + CONTROL_DY, bw, CONTROL_H), Some(Id::InstallUpdate), enabled, kind);
-            x += bw + GRID;
-        }
-        let (bw, kind) = button(text, "Check for updates", None, ButtonStyle::Secondary, None, None);
-        b.push(Rect::new(x, y + CONTROL_DY, bw, CONTROL_H), Some(Id::CheckUpdates), !update.busy(), kind);
-        x += bw + 2.0 * GRID;
-        // Work in progress, an update, or an error. "Up to date" (the only
-        // quiet status that isn't work in progress) shows only briefly.
-        let shown = update
-            .status_line()
-            .filter(|(_, tone)| *tone != Tone::Normal || update.busy() || self.show_up_to_date());
-        if let Some((s, tone)) = shown {
-            let color = match tone {
-                Tone::Normal => TEXT_SECONDARY,
-                Tone::Good => ACCENT_TEXT,
-                Tone::Error => RED,
-            };
-            status(b, x, y, right, s, color);
-        }
-        y += ROW_H + ROW_GAP;
-
-        let mut below: Vec<(String, Color)> = update.error_details().into_iter().map(|d| (d.to_string(), AMBER)).collect();
-        if let Some(release) = &update.available {
-            if let Some(summary) = release.summary() {
-                below.push((format!("What's new: {summary}"), TEXT_SECONDARY));
-            }
-            below.push(if recording {
-                ("Stop the recording to update. rewind never updates during a recording.".into(), AMBER)
-            } else {
-                ("Updating restarts rewind, which clears the replay buffer.".into(), TEXT_TERTIARY)
-            });
-        }
-        lines(b, &mut y, cx, control_w, below);
-
-        // A setting like the others: Save saves it (without restarting
-        // capture).
-        row_label(b, y, "Check automatically");
-        let on = cfg.updates.check_automatically;
-        b.push(Rect::new(cx, y + CONTROL_DY, TOGGLE_W, CONTROL_H), Some(Id::AutoUpdate), true, Kind::Toggle { on });
-        y + ROW_H + ROW_GAP
+        let status = match &self.status {
+            Some(Status::Error(e)) => (e.clone(), RED),
+            Some(Status::Info(i)) => (i.clone(), TEXT_SECONDARY),
+            None if self.save_pending() => ("Saving\u{2026}".to_string(), TEXT_TERTIARY),
+            None => return,
+        };
+        let tabs_y = top - TABS_GAP - CONTROL_H;
+        // Clear of the tabs (about 160 wide) at any panel width.
+        let room = (w - 2.0 * PAD - 200.0).max(0.0);
+        let sw = (text.measure(&status.0, Font::Caption) + 1.0).min(room);
+        let r = Rect::new(w - PAD - sw, tabs_y, sw, CONTROL_H);
+        b.label(r, status.0, Font::Caption, Align::Trailing, status.1);
     }
 
     /// What the running buffer is doing, for the info button's tooltip:
@@ -1082,9 +971,9 @@ impl Panel {
         }
         // Not blocking: the app still runs, with a shorter buffer.
         let why = if cfg.replay.max_ram_mb == 0 {
-            "Needs more RAM than rewind will use (half of this PC's).".to_string()
+            "Needs more RAM than glean will use (half of this PC's).".to_string()
         } else {
-            format!("Needs more RAM than the {} limit set in rewind.toml.", format::megabytes(cfg.replay.max_ram_mb as u64))
+            format!("Needs more RAM than the {} limit set in glean.toml.", format::megabytes(cfg.replay.max_ram_mb as u64))
         };
         vec![
             (why, AMBER),
@@ -1122,7 +1011,6 @@ impl Panel {
                 // outline-offset: 1px`: the stroke is centred 1.5 out.
                 let (shape, radius) = match item.kind {
                     Kind::Card { .. } => (item.rect, THUMB_RADIUS),
-                    Kind::Toggle { .. } => (toggle_track(item.rect), TOGGLE_H / 2.0),
                     _ => (item.rect, RADIUS),
                 };
                 t.stroke_round(shape.outset(1.5), radius + 1.5, 1.0, FOCUS);
@@ -1238,21 +1126,6 @@ impl Panel {
                 };
                 t.text(text, label, r, Font::Control, Align::Center, fg);
             }
-            Kind::Toggle { on } => {
-                let track = toggle_track(r);
-                let bg = match (*on, s.pressed, s.hover) {
-                    (true, true, _) => ACCENT_PRESSED,
-                    (true, false, true) => ACCENT_HOVER,
-                    (true, false, false) => ACCENT,
-                    (false, true, _) => Color::white(0.26),
-                    (false, false, true) => Color::white(0.22),
-                    (false, false, false) => Color::white(0.16),
-                };
-                t.halo(track, TOGGLE_H / 2.0);
-                t.fill_round(track, TOGGLE_H / 2.0, bg);
-                let knob_x = if *on { track.right() - 9.0 } else { track.x + 9.0 };
-                t.circle(knob_x, track.center_y(), 7.0, Color::rgb(0xf2, 0xf2, 0xf2));
-            }
             Kind::Field { text: value, text_w, placeholder, active } => {
                 field_well(t, r, s.hover && !*active);
                 if *active {
@@ -1360,7 +1233,9 @@ impl Panel {
                 }
             }
             Kind::MenuRow { label, label_w, detail, selected, highlighted } => {
-                if *highlighted {
+                let k = if s.enabled { 1.0 } else { DISABLED };
+                let (fg, fg_detail) = (TEXT.fade(k), TEXT_TERTIARY.fade(k));
+                if *highlighted && s.enabled {
                     t.fill_round(r, RADIUS, Color::white(if s.pressed { 0.12 } else { 0.08 }));
                 }
                 let check = Rect::new(r.x + MENU_ROW_INSET, r.center_y() - ICON / 2.0, ICON, ICON);
@@ -1370,15 +1245,15 @@ impl Panel {
                 let lx = check.right() + MENU_CHECK_GAP;
                 let end = r.right() - MENU_ROW_INSET;
                 let Some(detail) = detail else {
-                    t.text(text, label, Rect { x: lx, w: (end - lx).max(0.0), ..r }, Font::Body, Align::Leading, TEXT);
+                    t.text(text, label, Rect { x: lx, w: (end - lx).max(0.0), ..r }, Font::Body, Align::Leading, fg);
                     return;
                 };
                 // The label whole if it fits, then the detail at the right
                 // in what is left, ellipsised.
                 let lw = (label_w + 1.0).min(end - lx).max(0.0);
-                t.text(text, label, Rect { x: lx, w: lw, ..r }, Font::Body, Align::Leading, TEXT);
+                t.text(text, label, Rect { x: lx, w: lw, ..r }, Font::Body, Align::Leading, fg);
                 let dx = lx + lw + MENU_DETAIL_GAP;
-                t.text(text, detail, Rect { x: dx, w: (end - dx).max(0.0), ..r }, Font::Caption, Align::Trailing, TEXT_TERTIARY);
+                t.text(text, detail, Rect { x: dx, w: (end - dx).max(0.0), ..r }, Font::Caption, Align::Trailing, fg_detail);
             }
             Kind::CardButton { card, label, danger } => {
                 if !self.card_active(*card) {
@@ -1433,11 +1308,6 @@ fn raised(t: &Target, r: Rect, radius: f32, fill: Color, border: Color, k: f32) 
     }
     t.fill_round(r, radius, fill);
     t.border(r, radius, border);
-}
-
-/// A toggle's track, at the left of its rectangle and centred in it.
-fn toggle_track(r: Rect) -> Rect {
-    Rect::new(r.x, r.center_y() - TOGGLE_H / 2.0, TOGGLE_W, TOGGLE_H)
 }
 
 /// The sunken-looking (but flat) background of an input field.

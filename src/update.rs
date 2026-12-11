@@ -2,14 +2,15 @@
 //! any OS.
 //!
 //! Releases are published on GitHub (see `scripts/release.sh`) with three
-//! files: `rewind.exe`, its minisign signature, and `latest.json`, which
+//! files: `glean.exe`, its minisign signature, and `latest.json`, which
 //! names the version, the download URL, the signature and the SHA-256.
-//! rewind reads `latest.json` from the "latest release" link, and installs
+//! glean reads `latest.json` from the "latest release" link, and installs
 //! a download only if all of these hold:
 //! - the minisign signature verifies against the public key built into
 //!   this binary;
-//! - the signature's trusted comment is exactly `rewind <version>`, so an
-//!   older signed build can't be passed off as a newer one;
+//! - the signature's trusted comment is exactly `glean <version>` (or
+//!   `rewind <version>`, the name before the rename), so an older signed
+//!   build can't be passed off as a newer one;
 //! - the version is strictly newer than the running one;
 //! - the SHA-256 matches, and the file is at most `MAX_EXE_BYTES`.
 //!
@@ -26,16 +27,25 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Where the newest release's `latest.json` lives. GitHub redirects this to
 /// the newest non-draft, non-prerelease release's asset.
-pub const FEED_URL: &str = "https://github.com/NoahHendrickson/rewind/releases/latest/download/latest.json";
+pub const FEED_URL: &str = "https://github.com/NoahHendrickson/glean/releases/latest/download/latest.json";
 
 /// Every download URL must start with this: the project's own releases.
-pub const DOWNLOAD_PREFIX: &str = "https://github.com/NoahHendrickson/rewind/releases/download/";
+pub const DOWNLOAD_PREFIX: &str = "https://github.com/NoahHendrickson/glean/releases/download/";
+
+/// The same releases under the repo's name before it was renamed to glean.
+/// GitHub redirects it; the bridge release, 0.4.0, uses it, since copies of
+/// rewind accept no other address.
+pub const LEGACY_DOWNLOAD_PREFIX: &str = "https://github.com/NoahHendrickson/rewind/releases/download/";
+
+/// The names a release can be signed as (`<name> <version>`): glean, and
+/// rewind before the rename.
+const SIGNED_NAMES: [&str; 2] = ["glean", "rewind"];
 
 /// The release signing key (minisign key ID E2283F2416F3455C). Only the
-/// matching secret key can sign an update rewind will install.
+/// matching secret key can sign an update glean will install.
 pub const PUBLIC_KEY: &str = "RWRcRfMWJD8o4jnOWLeVc+doBZEN3cl0GKRxGwM7T2JhEgA1ppSnBQ0Q";
 
-/// The largest `rewind.exe` accepted. The real one is a few MB.
+/// The largest `glean.exe` accepted. The real one is a few MB.
 pub const MAX_EXE_BYTES: usize = 50 * 1024 * 1024;
 
 /// The largest `latest.json` accepted.
@@ -47,7 +57,7 @@ pub const AFTER_UPDATE_ARG: &str = "--after-update";
 
 /// A generic User-Agent with nothing about the user or the PC in it.
 pub fn user_agent() -> String {
-    format!("rewind-updater/{CURRENT_VERSION}")
+    format!("glean-updater/{CURRENT_VERSION}")
 }
 
 /// A `major.minor.patch` version. Nothing else (no pre-release or build
@@ -94,9 +104,9 @@ pub struct Release {
     #[serde(default)]
     pub pub_date: String,
     pub url: String,
-    /// The whole `rewind.exe.minisig` file.
+    /// The whole `glean.exe.minisig` file.
     pub signature: String,
-    /// SHA-256 of `rewind.exe`, as hex.
+    /// SHA-256 of `glean.exe`, as hex.
     pub sha256: String,
 }
 
@@ -111,8 +121,11 @@ impl Release {
         if Version::parse(&r.version).is_none() {
             bail!("the update feed has an invalid version {:?}", r.version);
         }
-        if !r.url.starts_with(DOWNLOAD_PREFIX) || r.url.len() == DOWNLOAD_PREFIX.len() {
-            bail!("the update feed points somewhere other than rewind's GitHub releases");
+        let ours = [DOWNLOAD_PREFIX, LEGACY_DOWNLOAD_PREFIX]
+            .iter()
+            .any(|prefix| r.url.starts_with(prefix) && r.url.len() > prefix.len());
+        if !ours {
+            bail!("the update feed points somewhere other than glean's GitHub releases");
         }
         if parse_hex32(&r.sha256).is_none() {
             bail!("the update feed has an invalid SHA-256");
@@ -151,7 +164,7 @@ pub fn check(json: &[u8], current: &str) -> Result<Option<Release>> {
     Ok(release.is_newer_than(current).then_some(release))
 }
 
-/// Checks a downloaded `rewind.exe` against its release entry. Every check
+/// Checks a downloaded `glean.exe` against its release entry. Every check
 /// must pass; see the module docs.
 pub fn verify(exe: &[u8], release: &Release, current: &str, public_key: &str) -> Result<()> {
     if exe.len() > MAX_EXE_BYTES {
@@ -177,12 +190,9 @@ pub fn verify(exe: &[u8], release: &Release, current: &str, public_key: &str) ->
     key.verify(exe, &sig, false).map_err(|e| anyhow::anyhow!("the download's signature is invalid: {e}"))?;
     // The trusted comment is covered by the signature, so this ties the
     // signed file to the version it claims to be.
-    let expected_comment = format!("rewind {}", release.version);
-    if sig.trusted_comment() != expected_comment {
-        bail!(
-            "the signature is for {:?}, not {expected_comment:?}",
-            sig.trusted_comment()
-        );
+    let comment = sig.trusted_comment();
+    if !SIGNED_NAMES.iter().any(|name| comment == format!("{name} {}", release.version)) {
+        bail!("the signature is for {comment:?}, not \"glean {}\"", release.version);
     }
     Ok(())
 }
@@ -345,12 +355,20 @@ mod tests {
     use super::*;
 
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/update/fixture.bin");
-    /// Signed by a throwaway test key with trusted comment "rewind 0.2.0".
+    /// Signed by a throwaway test key with trusted comment "rewind 0.2.0",
+    /// the name before the rename.
     const FIXTURE_SIG: &str = include_str!("../tests/fixtures/update/fixture.bin.minisig");
     const TEST_KEY_FILE: &str = include_str!("../tests/fixtures/update/test.pub");
+    /// The same file signed by another throwaway key as "glean 0.2.0".
+    const GLEAN_SIG: &str = include_str!("../tests/fixtures/update/fixture.bin.glean.minisig");
+    const GLEAN_KEY_FILE: &str = include_str!("../tests/fixtures/update/test-glean.pub");
 
     fn test_key() -> &'static str {
         TEST_KEY_FILE.lines().nth(1).unwrap().trim()
+    }
+
+    fn glean_key() -> &'static str {
+        GLEAN_KEY_FILE.lines().nth(1).unwrap().trim()
     }
 
     fn release(version: &str, bytes: &[u8]) -> Release {
@@ -358,7 +376,7 @@ mod tests {
             version: version.into(),
             notes: String::new(),
             pub_date: "2026-12-10T12:00:00Z".into(),
-            url: format!("{DOWNLOAD_PREFIX}v{version}/rewind.exe"),
+            url: format!("{DOWNLOAD_PREFIX}v{version}/glean.exe"),
             signature: FIXTURE_SIG.into(),
             sha256: sha256_hex(bytes),
         }
@@ -406,7 +424,7 @@ mod tests {
     #[test]
     fn parses_feed() {
         let sha = sha256_hex(FIXTURE);
-        let url = format!("{DOWNLOAD_PREFIX}v0.2.0/rewind.exe");
+        let url = format!("{DOWNLOAD_PREFIX}v0.2.0/glean.exe");
         let r = Release::parse(feed("0.2.0", &url, &sha).as_bytes()).unwrap();
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.signature, FIXTURE_SIG);
@@ -422,9 +440,14 @@ mod tests {
 
         assert!(Release::parse(b"not json").is_err());
         assert!(Release::parse(feed("0.2", &url, &sha).as_bytes()).is_err());
-        assert!(Release::parse(feed("0.2.0", "http://github.com/NoahHendrickson/rewind/releases/download/v0.2.0/rewind.exe", &sha).as_bytes()).is_err());
-        assert!(Release::parse(feed("0.2.0", "https://example.com/rewind.exe", &sha).as_bytes()).is_err());
-        assert!(Release::parse(feed("0.2.0", "https://github.com/someone/else/releases/download/v0.2.0/rewind.exe", &sha).as_bytes()).is_err());
+        assert!(Release::parse(feed("0.2.0", "http://github.com/NoahHendrickson/glean/releases/download/v0.2.0/glean.exe", &sha).as_bytes()).is_err());
+        assert!(Release::parse(feed("0.2.0", "https://example.com/glean.exe", &sha).as_bytes()).is_err());
+        assert!(Release::parse(feed("0.2.0", "https://github.com/someone/else/releases/download/v0.2.0/glean.exe", &sha).as_bytes()).is_err());
+        assert!(Release::parse(feed("0.2.0", DOWNLOAD_PREFIX, &sha).as_bytes()).is_err());
+        // The bridge release's address, under the old repo name.
+        let legacy = format!("{LEGACY_DOWNLOAD_PREFIX}v0.4.0/glean.exe");
+        assert!(Release::parse(feed("0.4.0", &legacy, &sha).as_bytes()).is_ok());
+        assert!(Release::parse(feed("0.2.0", LEGACY_DOWNLOAD_PREFIX, &sha).as_bytes()).is_err());
         assert!(Release::parse(feed("0.2.0", &url, "abc").as_bytes()).is_err());
         assert!(Release::parse(feed("0.2.0", &url, &"g".repeat(64)).as_bytes()).is_err());
         let huge = " ".repeat(MAX_FEED_BYTES + 1);
@@ -438,6 +461,19 @@ mod tests {
         // Upper-case hex in the feed is fine too.
         let upper = Release { sha256: r.sha256.to_uppercase(), ..r.clone() };
         verify(FIXTURE, &upper, "0.1.0", test_key()).unwrap();
+    }
+
+    #[test]
+    fn accepts_both_names() {
+        // "rewind 0.2.0" above; "glean 0.2.0" here.
+        let r = Release { signature: GLEAN_SIG.into(), ..release("0.2.0", FIXTURE) };
+        verify(FIXTURE, &r, "0.1.0", glean_key()).unwrap();
+        // Still bound to its version and key.
+        let r = Release { signature: GLEAN_SIG.into(), ..release("0.3.0", FIXTURE) };
+        let e = verify(FIXTURE, &r, "0.1.0", glean_key()).unwrap_err();
+        assert!(e.to_string().contains("glean 0.2.0"), "{e}");
+        let r = Release { signature: GLEAN_SIG.into(), ..release("0.2.0", FIXTURE) };
+        assert!(verify(FIXTURE, &r, "0.1.0", test_key()).is_err());
     }
 
     #[test]
@@ -493,14 +529,14 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(split_https_url(FEED_URL), Some(("github.com", "/NoahHendrickson/rewind/releases/latest/download/latest.json")));
+        assert_eq!(split_https_url(FEED_URL), Some(("github.com", "/NoahHendrickson/glean/releases/latest/download/latest.json")));
         assert_eq!(split_https_url("https://example.com"), Some(("example.com", "/")));
         assert_eq!(split_https_url("https://a.b/c?d=e"), Some(("a.b", "/c?d=e")));
         assert_eq!(split_https_url("http://example.com/x"), None);
         assert_eq!(split_https_url("https://user@example.com/x"), None);
         assert_eq!(split_https_url("https://example.com:8443/x"), None);
         assert_eq!(split_https_url("https:///x"), None);
-        assert!(user_agent().starts_with("rewind-updater/"));
+        assert!(user_agent().starts_with("glean-updater/"));
     }
 
     #[test]
@@ -509,8 +545,8 @@ mod tests {
         assert_eq!(r.summary(), None);
         r.notes = "\n\n  - Faster saves\n- Other\n".into();
         assert_eq!(r.summary().as_deref(), Some("Faster saves"));
-        r.notes = "# rewind 0.2.0".into();
-        assert_eq!(r.summary().as_deref(), Some("rewind 0.2.0"));
+        r.notes = "# glean 0.2.0".into();
+        assert_eq!(r.summary().as_deref(), Some("glean 0.2.0"));
     }
 
     #[test]
@@ -547,9 +583,9 @@ mod tests {
         assert_eq!(s.status_line(), Some(("Not updated: a recording started".into(), Tone::Error)));
         assert_eq!(s.available, Some(r.clone()), "still offered after a failure");
         assert!(s.error_details().is_empty());
-        s.install_failed("the folder isn't writable\nMove rewind.exe.\n".into());
+        s.install_failed("the folder isn't writable\nMove glean.exe.\n".into());
         assert_eq!(s.status_line().unwrap().0, "Not updated: the folder isn't writable");
-        assert_eq!(s.error_details(), vec!["Move rewind.exe."]);
+        assert_eq!(s.error_details(), vec!["Move glean.exe."]);
 
         // Retrying clears the error.
         assert_eq!(s.begin_download(), Some(r.clone()));
