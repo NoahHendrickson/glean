@@ -65,6 +65,11 @@ use crate::media::{AudioStream, HNS_PER_SECOND, Packet};
 /// late still land in place.
 const MARGIN_HNS: i64 = 150 * HNS_PER_SECOND / 1000;
 const FRAME_HNS: i64 = FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
+/// The audio loop's wait between passes. Nothing depends on its length:
+/// each pass drains every capture and encodes every frame up to now minus
+/// `MARGIN_HNS` (about one 21 ms AAC frame a pass), and the 200 ms WASAPI
+/// buffers hold ten passes' worth.
+const TICK: Duration = Duration::from_millis(20);
 
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -378,9 +383,24 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
-fn default_device_id(render: bool) -> Option<String> {
-    let device = unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(flow(render), eConsole) }.ok()?;
+fn default_device_id(e: &IMMDeviceEnumerator, render: bool) -> Option<String> {
+    let device = unsafe { e.GetDefaultAudioEndpoint(flow(render), eConsole) }.ok()?;
     device_id(&device)
+}
+
+/// The audio thread's one device enumerator, created when first needed
+/// (and again only if that failed), for opening devices and the default
+/// device checks every `DEVICE_CHECK`.
+#[derive(Default)]
+struct Devices(Option<IMMDeviceEnumerator>);
+
+impl Devices {
+    fn get(&mut self) -> Result<&IMMDeviceEnumerator> {
+        if self.0.is_none() {
+            self.0 = Some(enumerator()?);
+        }
+        Ok(self.0.as_ref().expect("just set"))
+    }
 }
 
 /// The chosen device, if it is present and active.
@@ -438,10 +458,9 @@ impl Choice {
 
     /// Opens the chosen device, or the Windows default when none is chosen
     /// or the chosen one fails. Updates the notice for this input.
-    fn open(&mut self, notice: &Mutex<Option<String>>) -> Result<Source> {
-        let e = enumerator()?;
+    fn open(&mut self, notice: &Mutex<Option<String>>, e: &IMMDeviceEnumerator) -> Result<Source> {
         if !self.id.is_empty() {
-            let opened = chosen_device(&e, &self.id).and_then(|d| Source::endpoint(&d, self.render, false));
+            let opened = chosen_device(e, &self.id).and_then(|d| Source::endpoint(&d, self.render, false));
             match opened {
                 Ok(s) => {
                     self.fallback = false;
@@ -477,14 +496,14 @@ impl Choice {
     /// often, and every reopen can leave a short gap in the audio. Following
     /// the default, a change counts once the new default has held for
     /// `DEFAULT_SETTLE`.
-    fn should_reopen(&mut self, source: &Source, label: &str) -> bool {
+    fn should_reopen(&mut self, source: &Source, label: &str, e: &IMMDeviceEnumerator) -> bool {
         if !source.follows_default {
             return false;
         }
         if !self.id.is_empty() {
             if self.fallback && Instant::now() >= self.next_retry {
                 self.next_retry = Instant::now() + CHOSEN_RETRY;
-                if enumerator().and_then(|e| chosen_device(&e, &self.id)).is_ok() {
+                if chosen_device(e, &self.id).is_ok() {
                     log::info!("audio: the chosen {label} device is back");
                     return true;
                 }
@@ -492,7 +511,7 @@ impl Choice {
             return false;
         }
         let Some(current) = &source.device_id else { return false };
-        let default = default_device_id(self.render);
+        let default = default_device_id(e, self.render);
         match default {
             Some(new) if new != *current => match &self.pending_default {
                 Some((id, since)) if *id == new => {
@@ -574,6 +593,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
 
     let mut system = Input::new("system");
     let mut mic = Input::new("mic");
+    let mut devices = Devices::default();
     let mut system_choice = Choice::new(true, &cfg.audio.system_device, &cfg.audio.system_device_name);
     let mut mic_choice = Choice::new(false, &cfg.audio.mic_device, &cfg.audio.mic_device_name);
     let mut game_in = Input::new("game");
@@ -586,7 +606,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
     let silence = vec![0i16; FRAME as usize * CHANNELS as usize];
 
     while !shared.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(TICK);
 
         // A recording started or stopped: start or drop the encoders only it
         // uses (fresh ones each time, so a recording never begins with the
@@ -660,7 +680,8 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             last_device_check = Instant::now();
             for (input, choice) in [(&mut system, &mut system_choice), (&mut mic, &mut mic_choice)] {
                 if let Some(s) = &input.source
-                    && choice.should_reopen(s, input.label)
+                    && let Ok(e) = devices.get()
+                    && choice.should_reopen(s, input.label, e)
                 {
                     input.source = None;
                     input.retry_at = Instant::now();
@@ -671,10 +692,10 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         // An input that is needed but can't open (or has no game to
         // follow) stays silent.
         if needs_system {
-            system.poll(|| system_choice.open(&notices.system));
+            system.poll(|| system_choice.open(&notices.system, devices.get()?));
         }
         if needs_mic {
-            mic.poll(|| mic_choice.open(&notices.mic));
+            mic.poll(|| mic_choice.open(&notices.mic, devices.get()?));
         }
         if needs_game && let Some(g) = &game {
             let pid = g.pid;
