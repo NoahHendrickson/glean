@@ -63,7 +63,6 @@ const CODEC_AV1: GUID = guid(0x0a352289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15
 const AV1_PROFILE_MAIN: GUID = guid(0x5f2a39f5, 0xf14e, 0x4f95, [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97]);
 const CODEC_HEVC: GUID = guid(0x790cdc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]);
 const HEVC_PROFILE_MAIN: GUID = guid(0xb514c39a, 0xb55b, 0x40fa, [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec]);
-const HEVC_PROFILE_MAIN10: GUID = guid(0xfa4d2b6c, 0x3a5b, 0x411a, [0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0xe5]);
 const PRESET_P4: GUID = guid(0x90a7b826, 0xdf06, 0x4862, [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]);
 const PRESET_P5: GUID = guid(0x21c6e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]);
 
@@ -83,7 +82,6 @@ pub struct EncoderSettings {
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u32,
-    pub ten_bit: bool,
     /// Keyframe interval in frames. Clips start on a keyframe, so this is
     /// the granularity of the clip start.
     pub gop: u32,
@@ -282,9 +280,7 @@ impl Encoder {
         let mut cfg = preset_cfg.presetCfg;
         cfg.version = CONFIG_VER;
         cfg.profileGUID = match enc.codec {
-            // AV1 Main covers 8- and 10-bit 4:2:0.
             VideoCodec::Av1 => AV1_PROFILE_MAIN,
-            _ if settings.ten_bit => HEVC_PROFILE_MAIN10,
             _ => HEVC_PROFILE_MAIN,
         };
         cfg.gopLength = settings.gop;
@@ -578,7 +574,7 @@ unsafe fn configure_hevc(hevc: &mut NV_ENC_CONFIG_HEVC, settings: &EncoderSettin
     hevc.set_repeatSPSPPS(1); // every IDR carries VPS/SPS/PPS, so any clip is self-contained
     hevc.set_chromaFormatIDC(1);
     hevc.inputBitDepth = NV_ENC_BIT_DEPTH_8;
-    hevc.outputBitDepth = if settings.ten_bit { NV_ENC_BIT_DEPTH_10 } else { NV_ENC_BIT_DEPTH_8 };
+    hevc.outputBitDepth = NV_ENC_BIT_DEPTH_8;
     if b_ref_middle {
         hevc.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_MIDDLE;
     }
@@ -592,7 +588,7 @@ unsafe fn configure_hevc(hevc: &mut NV_ENC_CONFIG_HEVC, settings: &EncoderSettin
     vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
 }
 
-/// AV1: 8- or 10-bit 4:2:0, a key frame every GOP with the sequence header
+/// AV1: 8-bit 4:2:0, a key frame every GOP with the sequence header
 /// repeated on it (so any clip is self-contained), BT.709 limited range,
 /// low-overhead OBUs (not Annex B). Level, tier, tiles and partition sizes
 /// stay at the preset's automatic choices: at 1440p one tile is legal, and
@@ -605,7 +601,7 @@ unsafe fn configure_av1(av1: &mut NV_ENC_CONFIG_AV1, settings: &EncoderSettings,
     av1.set_enableIntraRefresh(0);
     av1.set_chromaFormatIDC(1);
     av1.inputBitDepth = NV_ENC_BIT_DEPTH_8;
-    av1.outputBitDepth = if settings.ten_bit { NV_ENC_BIT_DEPTH_10 } else { NV_ENC_BIT_DEPTH_8 };
+    av1.outputBitDepth = NV_ENC_BIT_DEPTH_8;
     if b_ref_middle {
         av1.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_MIDDLE;
     }

@@ -76,6 +76,15 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    /// The value `video.codec` takes in rewind.toml.
+    pub fn config_name(self) -> &'static str {
+        match self {
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "av1",
+            VideoCodec::H264 => "h264",
+        }
+    }
+
     /// The name shown to the user, e.g. in the overlay's capture label.
     pub fn label(self) -> &'static str {
         match self {

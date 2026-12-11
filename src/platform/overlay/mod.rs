@@ -76,13 +76,17 @@ pub struct Model {
     pub buffer_bytes: u64,
     /// Elapsed time of the full recording in progress, if any.
     pub recording: Option<Duration>,
-    /// Resolution, frame rate and codec being captured, e.g.
-    /// "2560 x 1440 at 120 fps · AV1".
+    /// The resolution being captured, e.g. "2560x1440", with the codec
+    /// when it isn't the one chosen (a GPU without AV1 encodes HEVC); or
+    /// what capture is doing instead ("Starting capture").
     pub capture_label: String,
     /// The game rewind detected, if any.
     pub game: Option<String>,
-    /// Up to 12 most recent clips and recordings.
+    /// Up to 20 most recent clips and recordings.
     pub clips: Vec<ClipEntry>,
+    /// Total size of every clip and recording in the clips folder, not
+    /// just the ones listed.
+    pub clips_bytes: u64,
     /// Current settings (the Settings tab edits a copy).
     pub settings: Config,
     /// Things worth showing (e.g. a hotkey taken by another app, or a

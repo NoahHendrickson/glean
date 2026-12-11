@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
+use crate::media::VideoCodec;
 
 use super::format::{self, Mods};
 use super::render::Text;
@@ -156,6 +157,8 @@ pub struct DeviceOption {
 /// A pick-one setting shown as a dropdown button with a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Select {
+    /// AV1 or HEVC.
+    Codec,
     /// SSD or Memory for the replay buffer.
     Storage,
     /// The audio track layout of saved clips.
@@ -169,7 +172,13 @@ pub enum Select {
     Device(DeviceKind),
 }
 
-/// The replay buffer and audio layout choices, in list order.
+/// The codec, replay buffer and audio layout choices, in list order. AV1
+/// by default; HEVC for players that can't open AV1. (A GPU without AV1
+/// encodes HEVC either way; the capture label says so.)
+const CODEC_CHOICES: [(VideoCodec, &str, &str); 2] = [
+    (VideoCodec::Av1, "AV1", "smallest files"),
+    (VideoCodec::Hevc, "HEVC", "plays almost everywhere"),
+];
 const STORAGE_CHOICES: [(ReplayStorage, &str, &str); 2] = [
     (ReplayStorage::Disk, "SSD", "a few MB of RAM"),
     (ReplayStorage::Memory, "Memory", "nothing written to the SSD"),
@@ -233,6 +242,8 @@ pub enum Id {
     SaveClip,
     Record,
     Replay,
+    /// The pause/resume button in the header.
+    PauseReplay,
     OpenFolder,
     Card(usize),
     Reveal(usize),
@@ -247,7 +258,9 @@ pub enum Id {
     LengthCustom,
     /// The custom replay length field.
     LengthField,
-    TenBit,
+    /// The info button beside the replay buffer: hovering or focusing it
+    /// shows what the running buffer is doing.
+    BufferInfo,
     /// A dropdown's button.
     Select(Select),
     /// A row in the open dropdown's list.
@@ -316,7 +329,7 @@ pub struct Panel {
     /// Text typed into the custom replay length field, while editing.
     pub length_edit: Option<String>,
     pub length_error: Option<String>,
-    /// Shown next to Apply.
+    /// Shown next to Save.
     pub status: Option<Status>,
     /// The open dropdown, if any.
     pub dropdown: Option<Dropdown>,
@@ -398,6 +411,7 @@ impl Panel {
     /// The rows of a dropdown's list.
     pub fn choices(&self, select: Select) -> Vec<Choice> {
         match select {
+            Select::Codec => CODEC_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
             Select::ClipAudio | Select::RecordingAudio => TRACK_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Notice => NOTICE_CHOICES.iter().map(Choice::detailed).collect(),
@@ -414,6 +428,10 @@ impl Panel {
             TRACK_CHOICES.iter().position(|c| c.0 == l)
         };
         match select {
+            Select::Codec => {
+                let codec = cfg.codec().unwrap_or(VideoCodec::Av1);
+                CODEC_CHOICES.iter().position(|c| c.0 == codec)
+            }
             Select::Storage => {
                 let storage = cfg.storage().unwrap_or(ReplayStorage::Disk);
                 STORAGE_CHOICES.iter().position(|c| c.0 == storage)
@@ -484,6 +502,11 @@ impl Panel {
     fn choose(&mut self, select: Select, index: usize) {
         self.close_dropdown();
         match select {
+            Select::Codec => {
+                if let Some(&(codec, ..)) = CODEC_CHOICES.get(index) {
+                    self.edit(|c| c.video.codec = codec.config_name().into());
+                }
+            }
             Select::Storage => {
                 if let Some(&(storage, ..)) = STORAGE_CHOICES.get(index) {
                     self.edit(|c| c.replay.storage = storage.as_str().into());
@@ -566,7 +589,7 @@ impl Panel {
                 open.first = d.first.min(open.highlight);
             }
         }
-        // After Apply the app saves the settings and reports them back;
+        // After Save the app saves the settings and reports them back;
         // once they match, the draft has done its job.
         if self.draft.as_ref() == Some(&self.model.settings) {
             self.draft = None;
@@ -972,7 +995,7 @@ impl Panel {
             Id::Tab(t) => self.switch_tab(t, &mut out),
             Id::SaveClip => out.push(Effect::Send(Action::SaveClip)),
             Id::Record => out.push(Effect::Send(Action::ToggleRecording)),
-            Id::Replay => out.push(Effect::Send(Action::ToggleReplay)),
+            Id::Replay | Id::PauseReplay => out.push(Effect::Send(Action::ToggleReplay)),
             Id::OpenFolder => out.push(Effect::Send(Action::OpenClipsFolder)),
             Id::Card(i) => out.extend(self.clip_path(i).map(|p| Effect::Send(Action::PlayClip(p)))),
             Id::Reveal(i) => out.extend(self.clip_path(i).map(|p| Effect::Send(Action::RevealClip(p)))),
@@ -1010,7 +1033,8 @@ impl Panel {
                     self.length_edit = Some(String::new());
                 }
             }
-            Id::TenBit => self.edit(|c| c.video.ten_bit = !c.video.ten_bit),
+            // Nothing to do: its tooltip shows on hover and focus.
+            Id::BufferInfo => {}
             Id::Select(select) => {
                 if self.dropdown.is_some_and(|d| d.select == select) {
                     self.close_dropdown();
@@ -1066,15 +1090,15 @@ impl Panel {
         // where it can be fixed.
         if let Some(e) = duplicate_hotkeys(&cfg) {
             self.hotkey_error = Some(e);
-            self.status = Some(Status::Error("Fix the hotkeys before applying.".into()));
+            self.status = Some(Status::Error("Fix the hotkeys before saving.".into()));
             return;
         }
         match cfg.validate() {
             Ok(()) => {
                 let note = if self.model.settings.needs_capture_restart(&cfg) {
-                    "Applied. The replay buffer is restarting."
+                    "Saved. The replay buffer is restarting."
                 } else {
-                    "Applied."
+                    "Saved."
                 };
                 self.status = Some(Status::Info(note.into()));
                 self.hotkey_error = None;
@@ -1085,7 +1109,7 @@ impl Panel {
                 let msg = sentence(&format!("{e:#}"));
                 if msg.to_ascii_lowercase().contains("hotkey") {
                     self.hotkey_error = Some(msg);
-                    self.status = Some(Status::Error("Fix the hotkeys before applying.".into()));
+                    self.status = Some(Status::Error("Fix the hotkeys before saving.".into()));
                 } else {
                     self.status = Some(Status::Error(msg));
                 }
@@ -1152,6 +1176,7 @@ mod tests {
             capture_label: String::new(),
             game: None,
             clips: Vec::new(),
+            clips_bytes: 0,
             settings: cfg,
             notice: None,
             system_ram_mb: 32_768,
@@ -1263,6 +1288,19 @@ mod tests {
 
         p.activate(Id::Fps(FPS_CHOICES[2]));
         assert_eq!(p.settings().video.fps, FPS_CHOICES[2]);
+    }
+
+    #[test]
+    fn codec_dropdown() {
+        let mut p = panel(Config::default());
+        assert_eq!(p.settings().codec().unwrap(), VideoCodec::Av1);
+        assert_eq!(p.select_label(Select::Codec), "AV1");
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.codec, "hevc");
+        assert_eq!(p.settings().codec().unwrap(), VideoCodec::Hevc);
+        assert_eq!(p.select_label(Select::Codec), "HEVC");
+        p.activate(Id::Choice(Select::Codec, 0));
+        assert_eq!(p.settings().codec().unwrap(), VideoCodec::Av1);
     }
 
     #[test]

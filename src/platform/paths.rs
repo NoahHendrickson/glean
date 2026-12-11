@@ -55,7 +55,6 @@ const HEADER: &str = "\
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
 # video.bitrate_mbps   target bitrate; the buffer holds about bitrate x replay.seconds / 8
-# video.ten_bit        10-bit encode (AV1 Main 10-bit, HEVC Main10): less banding; capture is 8-bit SDR
 # video.monitor        0 = primary, 1.. = other monitors
 # replay.seconds       how much history the buffer keeps
 # replay.storage       \"disk\" (default): a fixed-size file on the SSD, few MB of RAM; \"memory\": all in RAM

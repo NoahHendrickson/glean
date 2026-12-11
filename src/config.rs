@@ -3,6 +3,7 @@
 //! or partial file still loads.
 
 use anyhow::{Context, Result, bail};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::media::{AudioStream, VideoCodec};
@@ -31,10 +32,11 @@ pub struct VideoConfig {
     pub fps: u32,
     /// Target bitrate in megabits per second.
     pub bitrate_mbps: u32,
-    /// 10-bit encode (AV1 Main 10-bit, HEVC Main10): less banding in smooth
-    /// or dark gradients. Capture is 8-bit SDR either way; HDR capture is
-    /// not supported.
-    pub ten_bit: bool,
+    /// The retired `ten_bit` setting (video is always 8-bit, like NVIDIA's
+    /// SDR capture). Settings files from 0.3.7 and earlier have the key,
+    /// so it is still read, and ignored; it is never written back.
+    #[serde(rename = "ten_bit", skip_serializing)]
+    retired_ten_bit: IgnoredAny,
     /// Monitor index, 0 = primary.
     pub monitor: u32,
 }
@@ -275,7 +277,7 @@ pub struct UpdatesConfig {
 
 impl Default for VideoConfig {
     fn default() -> Self {
-        Self { codec: "av1".into(), fps: 120, bitrate_mbps: 120, ten_bit: false, monitor: 0 }
+        Self { codec: "av1".into(), fps: 120, bitrate_mbps: 120, retired_ten_bit: IgnoredAny, monitor: 0 }
     }
 }
 
@@ -614,6 +616,15 @@ fn parse_key(k: &str) -> Result<Key> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retired_ten_bit_is_read_and_dropped() {
+        for v in ["true", "false"] {
+            let cfg = Config::from_toml(&format!("[video]\nfps = 60\nten_bit = {v}\n")).unwrap();
+            assert_eq!(cfg.video.fps, 60);
+            assert!(!toml::to_string(&cfg).unwrap().contains("ten_bit"));
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -259,7 +259,8 @@ pub struct App {
     output: PathBuf,
     engine: Option<Engine>,
     recording: Option<Recording>,
-    clip_cache: Option<(Instant, Vec<ClipEntry>)>,
+    /// The listed clips and the size of all of them, from `clips()`.
+    clip_cache: Option<(Instant, Vec<ClipEntry>, u64)>,
     /// Audio endpoints for the Settings tab's device pickers, and when they
     /// were listed. Listed when the overlay opens, then at most every few
     /// seconds while it stays open.
@@ -849,7 +850,10 @@ impl App {
                 };
                 let label = match (&*shared.video.lock().unwrap_or_else(PoisonError::into_inner), shared.health.capture_error()) {
                     (_, Some(_)) => "Capture restarting".into(),
-                    (Some(v), None) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
+                    (Some(v), None) if self.cfg.codec().ok() != Some(v.codec) => {
+                        format!("{}x{} \u{b7} encoding {}", v.width, v.height, v.codec.label())
+                    }
+                    (Some(v), None) => format!("{}x{}", v.width, v.height),
                     (None, None) => "Starting capture".into(),
                 };
                 (buffered, bytes, status, label)
@@ -857,6 +861,7 @@ impl App {
             None => (0, 0, Default::default(), "Capture stopped".into()),
         };
         let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|g| g.name.clone()));
+        let (clips, clips_bytes) = self.clips();
         Model {
             replay_on: !self.paused(),
             buffered: Duration::from_nanos(buffered as u64 * 100),
@@ -865,7 +870,8 @@ impl App {
             recording: self.recording.as_ref().filter(|_| recording).map(|r| r.started.elapsed()),
             capture_label,
             game,
-            clips: self.clips(),
+            clips,
+            clips_bytes,
             settings: self.cfg.clone(),
             system_ram_mb: system_ram_mb(),
             storage: StorageInfo {
@@ -885,11 +891,13 @@ impl App {
         }
     }
 
-    /// The 20 newest clips (five rows of four in the overlay), cached for 2 s (the overlay asks 4x a second).
-    fn clips(&mut self) -> Vec<ClipEntry> {
-        if let Some((at, list)) = &self.clip_cache {
+    /// The 20 newest clips (five rows of four in the overlay) and the size
+    /// of every clip in the folder, cached for 2 s (the overlay asks 4x a
+    /// second).
+    fn clips(&mut self) -> (Vec<ClipEntry>, u64) {
+        if let Some((at, list, total)) = &self.clip_cache {
             if at.elapsed() < Duration::from_secs(2) {
-                return list.clone();
+                return (list.clone(), *total);
             }
         }
         let mut files: Vec<(SystemTime, PathBuf, u64)> = std::fs::read_dir(&self.output)
@@ -904,6 +912,7 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        let total = files.iter().map(|f| f.2).sum();
         files.sort_by(|a, b| b.0.cmp(&a.0));
         files.truncate(20);
         self.durations.retain(|p, _| files.iter().any(|f| f.1 == *p));
@@ -931,8 +940,8 @@ impl App {
                 }
             })
             .collect();
-        self.clip_cache = Some((Instant::now(), list.clone()));
-        list
+        self.clip_cache = Some((Instant::now(), list.clone(), total));
+        (list, total)
     }
 }
 

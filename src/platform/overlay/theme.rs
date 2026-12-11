@@ -53,8 +53,6 @@ pub const HAIRLINE: Color = Color::white(0.08);
 /// `HAIRLINE` composited over `PANEL`, as an opaque RGB triple: the colour
 /// Windows 11 draws the window border in.
 pub const BORDER_ON_PANEL: (u8, u8, u8) = (0x44, 0x44, 0x44);
-/// Section dividers.
-pub const LINE: Color = Color::white(0.16);
 
 // Text.
 pub const TEXT: Color = Color::rgb(255, 255, 255);
@@ -62,11 +60,14 @@ pub const TEXT_SECONDARY: Color = Color::white(0.65);
 pub const TEXT_TERTIARY: Color = Color::white(0.45);
 
 // Raised control faces. Pressed is flat and lighter, never sunken.
-pub const FACE: Color = Color::rgb(0x44, 0x44, 0x44);
+pub const FACE: Color = Color::rgb(0x57, 0x57, 0x57);
 pub const FACE_HOVER: Color = Color::rgb(0x4d, 0x4d, 0x4d);
 pub const FACE_PRESSED: Color = Color::rgb(0x5b, 0x5b, 0x5b);
-/// The 1px dark ring just outside every raised shape.
-pub const HALO: Color = Color::black(0.32);
+/// The 1px dark ring just outside every raised shape (the Figma file's
+/// `0 0 1px 1px` shadow at 20%), and the fainter ring its blur leaves
+/// outside that.
+pub const HALO: Color = Color::black(0.2);
+pub const HALO_BLUR: Color = Color::black(0.07);
 
 // The accent. White text on `ACCENT` is 3.5:1, like Clipster's blue.
 pub const ACCENT: Color = Color::rgb(0x1f, 0x9d, 0x57);
@@ -83,6 +84,8 @@ pub const RED: Color = Color::rgb(0xf2, 0x48, 0x22);
 pub const RED_HOVER: Color = Color::rgb(0xf5, 0x5f, 0x3d);
 pub const AMBER: Color = Color::rgb(0xf5, 0xb1, 0x3d);
 pub const NEUTRAL_DOT: Color = Color::white(0.40);
+/// The warning banner above the tabs: solid amber, white text.
+pub const NOTICE: Color = Color::rgb(0xc6, 0x8e, 0x2f);
 
 /// Opacity of disabled controls.
 pub const DISABLED: f32 = 0.45;
@@ -93,21 +96,20 @@ pub const DISABLED: f32 = 0.45;
 /// warnings, no update on offer):
 ///
 /// ```text
-///   110  header and tabs
-/// + 236  7 headings x (16 + 4), 6 gaps between sections x 16
-/// + 680  17 rows x 40: 3 video, 2 replay, 4 audio, 3 hotkeys, 1 clips,
+///   136  header (64), tabs and the space around them
+/// + 130  5 section headings x (18 + 8); the folder row has none
+/// + 816  17 rows x (40 + 8): 5 video, 4 audio, 3 hotkeys, 1 folder,
 ///        2 screens, 2 about
+/// + 160  5 dividers x 32
 /// +   8  below the last row
-/// +  63  footer
-/// = 1097
+/// +  80  footer
+/// = 1330
 /// ```
 ///
-/// rounded up to the grid: 1104. Rarer states (warnings, an update with
-/// release notes) scroll a little. The Clips tab's grid then has 916 for
-/// rows of 132 (thumbnail 116 + gap 16): all 20 clips (five rows) show,
-/// with room to spare for a notice above the tabs.
+/// rounded up to the grid: 1336. Rarer states (warnings, an update with
+/// release notes) scroll a little; monitors shorter than this scroll too.
 pub const PANEL_WIDTH: f32 = 920.0;
-pub const PANEL_HEIGHT: f32 = 1104.0;
+pub const PANEL_HEIGHT: f32 = 1336.0;
 
 /// The spacing grid. Most gaps and insets are multiples of this; control
 /// internals follow Clipster's exact paddings.

@@ -12,17 +12,17 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
     ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -38,7 +38,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, w};
 
-use super::theme::{Align, Color, Font, HALO, PANEL, Rect, Weight};
+use super::theme::{Align, Color, Font, HALO, HALO_BLUR, PANEL, Rect, Weight};
+use crate::icons::{Icon, Seg};
 
 /// A point, typed as Direct2D wants it (see `ellipse`).
 macro_rules! pt {
@@ -237,8 +238,8 @@ pub struct Target {
     fade: Option<ID2D1LinearGradientBrush>,
     /// Round caps and joins, for icons.
     round: Option<ID2D1StrokeStyle>,
-    /// The folder icon, in a 24 x 24 box.
-    folder: Option<ID2D1PathGeometry>,
+    /// Each `Icon`'s path, in its 24 x 24 box, indexed by the icon.
+    icons: Vec<Option<ID2D1PathGeometry>>,
 }
 
 pub struct Renderer {
@@ -352,8 +353,15 @@ impl Renderer {
         // The rest is decoration: the panel still works without it.
         let fade = fade_brush(&rt).map_err(|e| log::debug!("overlay: fade brush: {e}")).ok();
         let round = round_stroke(&self.factory).map_err(|e| log::debug!("overlay: stroke style: {e}")).ok();
-        let folder = folder_geometry(&self.factory).map_err(|e| log::debug!("overlay: folder icon: {e}")).ok();
-        Ok(Target { rt, brush, fade, round, folder })
+        let icons = Icon::ALL
+            .iter()
+            .map(|&icon| {
+                path_geometry(&self.factory, &icon.segments(), icon.filled())
+                    .map_err(|e| log::debug!("overlay: {icon:?} icon: {e}"))
+                    .ok()
+            })
+            .collect();
+        Ok(Target { rt, brush, fade, round, icons })
     }
 }
 
@@ -382,31 +390,43 @@ fn round_stroke(factory: &ID2D1Factory) -> windows::core::Result<ID2D1StrokeStyl
     unsafe { factory.CreateStrokeStyle(&props, None) }
 }
 
-/// The folder outline from the mockups' SVG (`M3 6.5A1.5 1.5 0 0 1 4.5 5H9
-/// l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1
-/// 3 17.5z`), in its 24 x 24 box.
-fn folder_geometry(factory: &ID2D1Factory) -> windows::core::Result<ID2D1PathGeometry> {
-    let arc = |x: f32, y: f32| D2D1_ARC_SEGMENT {
-        point: pt!(x, y),
-        size: D2D_SIZE_F { width: 1.5, height: 1.5 },
-        rotationAngle: 0.0,
-        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-        arcSize: D2D1_ARC_SIZE_SMALL,
-    };
+/// A path from `crate::icons`, in its 24 x 24 box: hollow figures for a
+/// stroked icon, filled ones for a filled icon.
+fn path_geometry(factory: &ID2D1Factory, segs: &[Seg], filled: bool) -> windows::core::Result<ID2D1PathGeometry> {
+    let begin = if filled { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
     unsafe {
         let geometry = factory.CreatePathGeometry()?;
         let sink = geometry.Open()?;
-        sink.BeginFigure(pt!(3.0, 6.5), D2D1_FIGURE_BEGIN_HOLLOW);
-        sink.AddArc(&arc(4.5, 5.0));
-        sink.AddLine(pt!(9.0, 5.0));
-        sink.AddLine(pt!(11.0, 7.0));
-        sink.AddLine(pt!(19.5, 7.0));
-        sink.AddArc(&arc(21.0, 8.5));
-        sink.AddLine(pt!(21.0, 17.5));
-        sink.AddArc(&arc(19.5, 19.0));
-        sink.AddLine(pt!(4.5, 19.0));
-        sink.AddArc(&arc(3.0, 17.5));
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        let mut open = false;
+        for seg in segs {
+            match *seg {
+                Seg::Move(x, y) => {
+                    if open {
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                    sink.BeginFigure(pt!(x, y), begin);
+                    open = true;
+                }
+                Seg::Line(x, y) => sink.AddLine(pt!(x, y)),
+                Seg::Cubic([x1, y1], [x2, y2], [x, y]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pt!(x1, y1),
+                    point2: pt!(x2, y2),
+                    point3: pt!(x, y),
+                }),
+                Seg::Quad([x1, y1], [x, y]) => {
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt!(x1, y1), point2: pt!(x, y) })
+                }
+                Seg::Close => {
+                    if open {
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open = false;
+                    }
+                }
+            }
+        }
+        if open {
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
         sink.Close()?;
         Ok(geometry)
     }
@@ -465,10 +485,12 @@ impl Target {
         unsafe { self.rt.DrawLine(pt!(x0, y0), pt!(x1, y1), self.brush(c), width, self.round.as_ref()) };
     }
 
-    /// The 1px dark ring just outside a raised shape (Clipster's halo,
-    /// `0 0 1px 1px rgba(0,0,0,.32)`, without the blur).
+    /// The dark ring just outside a raised shape: the Figma file's
+    /// `0 0 1px 1px rgba(0,0,0,.2)` shadow, its blur as a fainter second
+    /// ring.
     pub fn halo(&self, r: Rect, radius: f32) {
         self.stroke_round(r.outset(0.5), radius + 0.5, 1.0, HALO);
+        self.stroke_round(r.outset(1.5), radius + 1.5, 1.0, HALO_BLUR);
     }
 
     /// A 1px border just inside the edge of `r`.
@@ -492,11 +514,11 @@ impl Target {
         }
     }
 
-    /// The folder icon, `size` DIPs square, with its top-left at (x, y).
-    pub fn folder(&self, x: f32, y: f32, size: f32, c: Color) {
-        let Some(geometry) = &self.folder else { return };
-        // Scale the 24 x 24 path; the 2-unit stroke scales with it, as in
-        // the SVG. The matrix is reached through a brush-properties struct
+    /// An icon, `size` DIPs square, with its top-left at (x, y), stroked
+    /// `stroke` units wide in its 24-unit box, or filled (`Icon::filled`).
+    pub fn icon(&self, icon: Icon, x: f32, y: f32, size: f32, stroke: f32, c: Color) {
+        let Some(Some(geometry)) = self.icons.get(icon as usize) else { return };
+        // Scale the 24 x 24 path; the stroke scales with it, as in the SVG. The matrix is reached through a brush-properties struct
         // for the same reason `ellipse` builds points.
         let k = size / 24.0;
         let mut m = D2D1_BRUSH_PROPERTIES::default();
@@ -508,7 +530,11 @@ impl Target {
         (identity.m11, identity.m22, identity.m31, identity.m32) = (1.0, 1.0, 0.0, 0.0);
         unsafe {
             self.rt.SetTransform(&m.transform);
-            self.rt.DrawGeometry(geometry, self.brush(c), 2.0, self.round.as_ref());
+            if icon.filled() {
+                self.rt.FillGeometry(geometry, self.brush(c), None);
+            } else {
+                self.rt.DrawGeometry(geometry, self.brush(c), stroke, self.round.as_ref());
+            }
             self.rt.SetTransform(&identity);
         }
     }

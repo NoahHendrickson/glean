@@ -10,6 +10,7 @@ pub mod audio_timeline;
 pub mod config;
 pub mod disk_ring;
 pub mod health;
+pub mod icons;
 pub mod media;
 pub mod mux;
 pub mod pacing;

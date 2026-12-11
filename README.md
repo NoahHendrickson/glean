@@ -21,7 +21,7 @@ It is built to fix three problems with NVIDIA Instant Replay:
   - The replay buffer keeps only the Clip audio tracks, captured all the time. Tracks only recordings use, and any capture only they need (with the defaults: Game, PC sounds and Mic, and the two per-process captures), start with a recording and stop with it. They can begin a few tens of ms after the recording's first frame; they stay in sync, starting with that much silence. Settings files from 0.2.x (`mix_track`, `system_track` and so on) still load: a Two tracks setup carries over to Clip audio, and recordings get Mix + separate.
 - **The buffer barely touches RAM.** By default it lives in one preallocated file on the SSD that loops in place, with only a small index in RAM (a few MB). If you'd rather not write to the SSD, `replay.storage = "memory"` keeps it all in RAM instead. See [Where the buffer lives](#where-the-buffer-lives).
 
-Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), rewind falls back to HEVC on its own and logs a warning. **10-bit color** (`video.ten_bit`) encodes with less banding in smooth or dark gradients. Capture is 8-bit SDR either way; HDR capture is not supported.
+Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), rewind falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
 
 **Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what rewind never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
@@ -65,16 +65,17 @@ rewind has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table sa
 
    Saves and recordings are confirmed silently, with a small card in a corner of a monitor rewind isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, rewind confirms with a tray notification when nothing is fullscreen, and over a game it stays quiet: the clip appears in the overlay.
 3. **The overlay (Alt+P)** is a panel centered on your primary monitor (or, under Settings > Screens, on the monitor you're using) with:
-   - replay status, how much is buffered, and a Save clip button;
+   - a header with a pause/resume button for the replay buffer, its status and how much is buffered, and the game rewind detected;
+   - a Save clip button;
    - Start/Stop recording with the running time;
    - your recent clips with thumbnails (click to play; right-click to show in folder or delete to the Recycle Bin);
-   - quick settings: bitrate, fps, where the replay buffer lives (SSD or Memory), 10-bit color, the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and replay length (presets from 30 s to 10 min, or any custom length up to 30 min). Applying capture settings (video, audio, the replay buffer) restarts capture, which clears the buffer. Hotkeys, the clips folder, the notice and overlay settings and the update settings apply without a restart.
+   - quick settings: bitrate, fps, the codec (AV1 or HEVC, beside the resolution being captured), where the replay buffer lives (SSD or Memory; hover the info button beside it to see its size and how much it has written), the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and replay length (presets from 30 s to 10 min, or any custom length up to 30 min). Saving capture settings (video, audio, the replay buffer) restarts capture, which clears the buffer. Hotkeys, the clips folder, the notice and overlay settings and the update settings apply without a restart.
 
    The replay buffer's length costs space: about 0.9 GB per minute at 120 Mbps. On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and rewind never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
 
    It takes focus like any window, so press Alt+P or Esc, or click back into the game, to close it.
 4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
-5. **Updates.** About 30 s after startup and then once a day, rewind quietly checks GitHub for a new version (turn this off in Settings > Updates, or with `updates.check_automatically = false`). When one is out, the overlay header says "Update available", and Settings and the tray menu offer "Update to X.Y.Z". Nothing installs until you click it, and never during a recording. Updating restarts rewind, which clears the replay buffer. rewind must be in a folder your account can write to (not Program Files); it never asks for admin rights.
+5. **Updates.** About 30 s after startup and then once a day, rewind quietly checks GitHub for a new version (turn this off in Settings > About, or with `updates.check_automatically = false`). When one is out, the overlay header says "Update available", and Settings and the tray menu offer "Update to X.Y.Z". Nothing installs until you click it, and never during a recording. Updating restarts rewind, which clears the replay buffer. rewind must be in a folder your account can write to (not Program Files); it never asks for admin rights.
 6. Settings live in `%APPDATA%\rewind\rewind.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time rewind starts.
 7. The log is at `%LOCALAPPDATA%\rewind\rewind.log`.
 
@@ -108,7 +109,7 @@ rewind watches itself, so a failure shows up in the tray instead of in a clip yo
   - Saving a clip reads it back from the file on the save's own thread, through a second handle, so capture never waits. It streams the clip straight into the MP4 through a cache of a few 1 MB blocks (8 MB, up to 32 MB at very high bitrates), so a save adds only that much RAM however long the clip. Saving from Memory writes straight from the buffer, without a second copy.
 - **Memory (`"memory"`).** Everything in RAM, as before 0.2.0: nothing is written to the SSD until you save. `replay.max_ram_mb` caps it (0 = automatic, never more than half the RAM).
 
-The SSD can never stop the buffer. If a write or read fails, the disk fills up, or the SSD falls more than 32 MB behind, rewind moves the buffer to RAM at the RAM limit, logs why, and shows a notice (in the overlay and as a tray notification). The stream carries on; only the history from before the switch is lost. Every minute it tries the SSD again; when the file works, it fills alongside the RAM buffer and takes over once it holds the full replay length, so switching back loses nothing. Applying settings or restarting rewind also starts on the SSD again.
+The SSD can never stop the buffer. If a write or read fails, the disk fills up, or the SSD falls more than 32 MB behind, rewind moves the buffer to RAM at the RAM limit, logs why, and shows a notice (in the overlay and as a tray notification). The stream carries on; only the history from before the switch is lost. Every minute it tries the SSD again; when the file works, it fills alongside the RAM buffer and takes over once it holds the full replay length, so switching back loses nothing. Saving settings or restarting rewind also starts on the SSD again.
 
 Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which rewind will never do.
 
@@ -154,6 +155,8 @@ How a running rewind updates (`src/update.rs`, `src/platform/updater.rs`):
 
 The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in the .exe from `third_party/fonts/` (the Regular, Medium and SemiBold static instances, about 300 KB). It is licensed under the SIL Open Font License 1.1; see `third_party/fonts/OFL.txt`. If it fails to load, the panel falls back to Segoe UI Variable Text, then Segoe UI.
 
+The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for rewind.
+
 ## First run on the PC: what to check
 
 These are the build plan's milestones M1 to M5. Do them in order, at the desktop first, then in a game's menus, then in real play.
@@ -162,7 +165,7 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
 2. **A desktop clip.** Move some windows around, then press Alt+F10. The "Clip saved" card should appear on the other monitor, and a file in the clips folder.
    - Check it with `ffprobe`: AV1 (`av01`) at native resolution and `avg_frame_rate=120/1`, `color_range=tv`, `color_primaries=bt709`, plus one AAC track named Mix (with the default Clip audio). A recording has Mix, Game, PC sounds and Mic, in that order, with only Mix enabled. `ffmpeg -v error -i clip.mp4 -f null -` should print nothing.
    - Check the colours look right. The encoder is told BT.709, so verify it.
-   - The overlay's capture label should end in "· AV1".
+   - Settings should show the codec as AV1 with the monitor's resolution beside it, and no "encoding HEVC".
 3. **Audio sync.** Clap on camera or mic while a video plays; the clap should line up across tracks and with the picture.
 4. **Never stops.** Keep recording through each of these, then save a clip that spans them all; it should play straight through:
    - alt-tab

@@ -357,7 +357,6 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     height: f.height & !1,
                     fps,
                     bitrate_bps: cfg.video.bitrate_mbps * 1_000_000,
-                    ten_bit: cfg.video.ten_bit,
                     gop: fps, // a keyframe every second
                     b_frames: 2,
                 };

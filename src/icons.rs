@@ -1,0 +1,363 @@
+//! The overlay's icons: path data from the free Hugeicons set (Stroke
+//! Rounded, MIT; see `third_party/hugeicons/LICENSE.md`), the same paths
+//! Clipster uses, plus a few drawn for rewind in its Figma file, and a
+//! parser for the SVG path syntax they're written in.
+//!
+//! Every icon is drawn in a 24 x 24 box: stroked with round caps and joins,
+//! or filled (`Icon::filled`).
+//! The renderer turns each path into a Direct2D geometry once; this module
+//! stays platform-independent so the parser is tested on any OS.
+//!
+//! To add an icon: copy the `d` attribute(s) of its paths from the
+//! `@hugeicons/core-free-icons` package (or hugeicons.com), join them with
+//! spaces, and add a variant below.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    /// `Cancel01Icon`.
+    Close,
+    /// `MinusSignIcon`.
+    Minus,
+    /// `PlusSignIcon`.
+    Plus,
+    /// `Folder01Icon`.
+    Folder,
+    /// `ArrowDown01Icon`: the soft chevron on a dropdown button.
+    Chevron,
+    /// `Tick02Icon`: the selected row in a dropdown list.
+    Check,
+    /// Two solid rounded bars, drawn for rewind (not from Hugeicons). Filled,
+    /// not stroked: see `filled`.
+    Pause,
+    /// `PlayIcon`'s rounded triangle, filled to match `Pause`.
+    Play,
+    /// A circled "i", drawn in the Figma file. Filled.
+    Info,
+    /// A handheld console, for the game chip. Drawn in the Figma file. Filled.
+    Gameboy,
+    /// The app's mark: two chevrons pointing apart. Filled.
+    Logo,
+}
+
+impl Icon {
+    pub const ALL: [Icon; 11] = [
+        Icon::Close,
+        Icon::Minus,
+        Icon::Plus,
+        Icon::Folder,
+        Icon::Chevron,
+        Icon::Check,
+        Icon::Pause,
+        Icon::Play,
+        Icon::Info,
+        Icon::Gameboy,
+        Icon::Logo,
+    ];
+
+    /// The icon's SVG path data, in its 24 x 24 box.
+    pub fn path(self) -> &'static str {
+        match self {
+            Icon::Close => "M18.9991 19L5 5.00098 M19 5L5.00092 18.999",
+            Icon::Minus => "M20 12L4 12",
+            Icon::Plus => "M12 4V20M20 12H4",
+            Icon::Folder => {
+                "M13.6656 6.49446H16C18.8284 6.49446 20.2426 6.49446 21.1213 7.37314C22 8.25182 22 9.66603 22 12.4945\
+                 V14.5C22 17.3284 22 18.7426 21.1213 19.6213C20.2426 20.5 18.8284 20.5 16 20.5H8C5.17157 20.5 3.75736 20.5 \
+                 2.87868 19.6213C2 18.7426 2 17.3284 2 14.5V8.99183C2 6.65409 2 5.48521 2.61604 4.67881C2.7778 4.46706 \
+                 2.96706 4.2778 3.17881 4.11604C3.98521 3.5 5.15409 3.5 7.49183 3.5C8.16633 3.5 8.50358 3.5 8.81392 \
+                 3.60442C8.8976 3.63257 8.97932 3.66623 9.05854 3.70518C9.35239 3.84965 9.59179 4.08719 10.0706 4.56227\
+                 L10.8483 5.33389C11.4254 5.9066 11.714 6.19295 12.08 6.3437C12.446 6.49446 12.8525 6.49446 13.6656 6.49446Z"
+            }
+            Icon::Chevron => "M18 9.00005C18 9.00005 13.5811 15 12 15C10.4188 15 6 9 6 9",
+            Icon::Check => "M5 14L8.5 17.5L19 6.5",
+            // Drawn for rewind in its Figma file (16 x 16), scaled to the 24 grid.
+            Icon::Pause => {
+                "M8.25 4.5C9.3105 4.5 9.8409 4.4999 10.1704 4.9116C10.4999 5.3235 10.5 5.9867 10.5 7.3125\
+                 V16.6875C10.5 18.0134 10.4999 18.6765 10.1704 19.0884C9.8409 19.5 9.3105 19.5 8.25 19.5\
+                 C7.1895 19.5 6.6591 19.5 6.3296 19.0884C6.0001 18.6765 6 18.0134 6 16.6875V7.3125\
+                 C6 5.9867 6.0001 5.3235 6.3296 4.9116C6.6591 4.4999 7.1895 4.5 8.25 4.5ZM15.75 4.5\
+                 C16.8105 4.5 17.3409 4.5 17.6705 4.9116C17.9999 5.3235 18 5.9867 18 7.3125V16.6875\
+                 C18 18.0134 17.9999 18.6765 17.6705 19.0884C17.3409 19.5 16.8105 19.5 15.75 19.5\
+                 C14.6895 19.5 14.1591 19.5 13.8296 19.0884C13.5001 18.6765 13.5 18.0134 13.5 16.6875V7.3125\
+                 C13.5 5.9867 13.5001 5.3235 13.8296 4.9116C14.1592 4.5 14.6895 4.5 15.75 4.5Z"
+            }
+            Icon::Play => {
+                "M18.8906 12.846C18.5371 14.189 16.8667 15.138 13.5257 17.0361C10.296 18.8709 8.6812 19.7884 7.37983 19.4196\
+                 C6.8418 19.2671 6.35159 18.9776 5.95624 18.5787C5 17.6139 5 15.7426 5 12C5 8.2574 5 6.3861 5.95624 5.42132\
+                 C6.35159 5.02245 6.8418 4.73288 7.37983 4.58042C8.6812 4.21165 10.296 5.12907 13.5257 6.96393\
+                 C16.8667 8.86197 18.5371 9.811 18.8906 11.154C19.0365 11.7084 19.0365 12.2916 18.8906 12.846Z"
+            }
+            // The next two are 16 x 16 in the Figma file, scaled to the 24 grid.
+            // Their holes rely on the even-odd fill (Direct2D's default).
+            Icon::Info => {
+                "M12 10.9995C12.5519 10.9998 12.9988 11.4481 12.999 12V15.999C12.999 16.5511 12.5521 16.9992 12 16.9995\
+                 C11.4479 16.9992 10.9995 16.5511 10.9995 15.999V12C10.9998 11.4481 11.4481 10.9998 12 10.9995Z\
+                 M12.1274 7.0063C12.7576 7.0704 13.2493 7.6031 13.2495 8.25C13.2492 8.9399 12.6901 9.4992 12 9.4995\
+                 C11.353 9.4993 10.8204 9.0075 10.7563 8.3774L10.749 8.25L10.7563 8.1211C10.8208 7.4915 11.3533 6.9993 12 6.999\
+                 L12.1274 7.0063Z M12 0.999C18.0747 0.9993 22.9992 5.9252 22.9995 12C22.9992 18.0747 18.0747 22.9992 12 22.9995\
+                 C5.9253 22.9992 0.9993 18.0747 0.999 12C0.9993 5.9253 5.9253 0.9993 12 0.999ZM12 3\
+                 C7.0298 3.0003 3.0003 7.0298 3 12C3.0003 16.9701 7.0298 20.9997 12 21C16.9701 20.9997 20.9997 16.9701 21 12\
+                 C20.9997 7.0298 16.9701 3.0003 12 3Z"
+            }
+            Icon::Gameboy => {
+                "M12 1.9995C15.7496 1.9995 17.6247 1.9998 18.939 2.9546C19.3635 3.263 19.7366 3.6375 20.045 4.062\
+                 C20.9995 5.3763 21 7.2516 21 11.001V13.0005C21 16.7501 20.9999 18.6252 20.045 19.9395\
+                 C19.7366 20.3638 19.3633 20.737 18.939 21.0455C17.6247 22.0004 15.7497 22.0005 12 22.0005\
+                 C8.2503 22.0005 6.3754 22.0004 5.061 21.0455C4.6367 20.737 4.2634 20.3638 3.9551 19.9395\
+                 C3.0002 18.6252 3 16.7501 3 13.0005V11.001C3 7.2516 3.0004 5.3763 3.9551 4.062\
+                 C4.2635 3.6375 4.6366 3.263 5.061 2.9546C6.3754 1.9999 8.2505 1.9995 12 1.9995Z\
+                 M9 14.25C8.586 14.2503 8.25 14.586 8.25 15V16.2495H7.0005C6.5864 16.2495 6.2508 16.5855 6.2505 16.9995\
+                 C6.2505 17.4137 6.5863 17.7495 7.0005 17.7495H8.25V19.0005C8.2503 19.4143 8.5862 19.7502 9 19.7505\
+                 C9.4138 19.7502 9.7497 19.4143 9.75 19.0005V17.7495H11.001C11.4148 17.7491 11.751 17.4134 11.751 16.9995\
+                 C11.7507 16.5858 11.4146 16.2499 11.001 16.2495H9.75V15C9.75 14.5859 9.414 14.2502 9 14.25Z\
+                 M16.9995 15.2505C16.5855 15.2508 16.2495 15.5865 16.2495 16.0005V18C16.2499 18.4137 16.5858 18.7497 16.9995 18.75\
+                 C17.4135 18.75 17.7491 18.4139 17.7495 18V16.0005C17.7495 15.5863 17.4137 15.2505 16.9995 15.2505Z\
+                 M9.4995 6C8.7233 6 8.335 6.0006 8.0288 6.1274C7.6207 6.2966 7.2956 6.6202 7.1265 7.0283\
+                 C6.9996 7.3346 7.0005 7.7239 7.0005 8.5005C7.0005 9.2766 6.9997 9.665 7.1265 9.9712\
+                 C7.2956 10.3796 7.6204 10.7044 8.0288 10.8735C8.335 11.0004 8.7234 10.9995 9.4995 10.9995H14.5005\
+                 C15.2767 10.9995 15.6651 11.0004 15.9713 10.8735C16.3796 10.7044 16.7045 10.3796 16.8735 9.9712\
+                 C17.0004 9.665 16.9995 9.2766 16.9995 8.5005C16.9995 7.7239 17.0004 7.3346 16.8735 7.0283\
+                 C16.7045 6.6202 16.3794 6.2966 15.9713 6.1274C15.6651 6.0006 15.2767 6 14.5005 6H9.4995Z"
+            }
+            Icon::Logo => {
+                "M9.98147 4.83203C9.98162 4.04101 10.857 3.56251 11.5225 3.99023L22.6729 11.1592\
+                 C23.2849 11.5528 23.2848 12.4471 22.6729 12.8408L11.5225 20.0098C10.857 20.4376 9.98147 19.9591 9.98147 19.168\
+                 V15.125L11.4512 16.0439C12.1172 16.4602 12.9815 15.9807 12.9815 15.1953V8.80469\
+                 C12.9815 8.01925 12.1172 7.53977 11.4512 7.95605L9.98147 8.87402V4.83203Z\
+                 M6.4512 7.95605C7.11718 7.53994 7.98133 8.01941 7.98147 8.80469V10.124L6.33792 11.1523\
+                 C5.71167 11.5441 5.71166 12.4559 6.33792 12.8477L7.98147 13.875V15.1953C7.98147 15.9807 7.11725 16.4602 6.4512 16.0439\
+                 L1.33792 12.8477C0.711728 12.4559 0.711687 11.544 1.33792 11.1523L6.4512 7.95605Z"
+            }
+        }
+    }
+
+    /// Filled instead of stroked: solid shapes like Clipster's play and
+    /// pause buttons.
+    pub fn filled(self) -> bool {
+        matches!(self, Icon::Pause | Icon::Play | Icon::Info | Icon::Gameboy | Icon::Logo)
+    }
+
+    /// The parsed path. The paths above are known to parse (see the tests).
+    pub fn segments(self) -> Vec<Seg> {
+        parse(self.path()).unwrap_or_default()
+    }
+}
+
+/// One step of a path, in absolute coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seg {
+    /// Starts a new open figure.
+    Move(f32, f32),
+    Line(f32, f32),
+    /// Two control points, then the end point.
+    Cubic([f32; 2], [f32; 2], [f32; 2]),
+    /// One control point, then the end point.
+    Quad([f32; 2], [f32; 2]),
+    /// Closes the current figure.
+    Close,
+}
+
+/// Parses SVG path data: M L H V C S Q T Z, absolute and relative. Arcs
+/// aren't supported (no icon here uses them); they're an error, so a new
+/// icon that needs them fails its test instead of drawing wrong.
+pub fn parse(d: &str) -> Result<Vec<Seg>, String> {
+    let mut nums = Tokens { s: d.as_bytes(), i: 0 };
+    let mut out = Vec::new();
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    let (mut start_x, mut start_y) = (0.0f32, 0.0f32);
+    // The previous cubic's second control point and quad's control point,
+    // for S and T, which reflect them.
+    let mut last_cubic: Option<[f32; 2]> = None;
+    let mut last_quad: Option<[f32; 2]> = None;
+    let mut cmd = None;
+    loop {
+        let c = match nums.command() {
+            Some(c) => c,
+            None if nums.at_end() => break,
+            // Numbers without a letter repeat the last command (a move
+            // repeats as a line).
+            None => match cmd {
+                Some(b'M') => b'L',
+                Some(b'm') => b'l',
+                Some(c) => c,
+                None => return Err(format!("path data starts without a command: {d:?}")),
+            },
+        };
+        cmd = Some(c);
+        let rel = c.is_ascii_lowercase();
+        let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
+        let point = |nums: &mut Tokens| -> Result<[f32; 2], String> { Ok([ox + nums.number()?, oy + nums.number()?]) };
+        let (mut cubic, mut quad) = (None, None);
+        match c.to_ascii_uppercase() {
+            b'M' => {
+                let [px, py] = point(&mut nums)?;
+                (x, y, start_x, start_y) = (px, py, px, py);
+                out.push(Seg::Move(x, y));
+            }
+            b'L' => {
+                [x, y] = point(&mut nums)?;
+                out.push(Seg::Line(x, y));
+            }
+            b'H' => {
+                x = ox + nums.number()?;
+                out.push(Seg::Line(x, y));
+            }
+            b'V' => {
+                y = oy + nums.number()?;
+                out.push(Seg::Line(x, y));
+            }
+            b'C' | b'S' => {
+                let c1 = if c.eq_ignore_ascii_case(&b'C') {
+                    point(&mut nums)?
+                } else {
+                    last_cubic.map_or([x, y], |[cx, cy]| [2.0 * x - cx, 2.0 * y - cy])
+                };
+                let (c2, p) = (point(&mut nums)?, point(&mut nums)?);
+                out.push(Seg::Cubic(c1, c2, p));
+                [x, y] = p;
+                cubic = Some(c2);
+            }
+            b'Q' | b'T' => {
+                let c1 = if c.eq_ignore_ascii_case(&b'Q') {
+                    point(&mut nums)?
+                } else {
+                    last_quad.map_or([x, y], |[cx, cy]| [2.0 * x - cx, 2.0 * y - cy])
+                };
+                let p = point(&mut nums)?;
+                out.push(Seg::Quad(c1, p));
+                [x, y] = p;
+                quad = Some(c1);
+            }
+            b'Z' => {
+                out.push(Seg::Close);
+                (x, y) = (start_x, start_y);
+            }
+            _ => return Err(format!("unsupported path command {:?}", c as char)),
+        }
+        (last_cubic, last_quad) = (cubic, quad);
+    }
+    Ok(out)
+}
+
+struct Tokens<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Tokens<'_> {
+    fn skip_separators(&mut self) {
+        while self.i < self.s.len() && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',') {
+            self.i += 1;
+        }
+    }
+
+    fn at_end(&mut self) -> bool {
+        self.skip_separators();
+        self.i >= self.s.len()
+    }
+
+    /// The next command letter, if the next token is one.
+    fn command(&mut self) -> Option<u8> {
+        self.skip_separators();
+        let c = *self.s.get(self.i)?;
+        (c.is_ascii_alphabetic() && c != b'e' && c != b'E').then(|| {
+            self.i += 1;
+            c
+        })
+    }
+
+    /// The next number: an optional sign, digits with at most one point,
+    /// and an optional exponent. "1.5.5" is two numbers, as in SVG.
+    fn number(&mut self) -> Result<f32, String> {
+        self.skip_separators();
+        let start = self.i;
+        let at = |i: usize| self.s.get(i).copied();
+        let mut i = self.i;
+        if matches!(at(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let mut point = false;
+        while let Some(c) = at(i) {
+            if c.is_ascii_digit() {
+                i += 1;
+            } else if c == b'.' && !point {
+                point = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(at(i), Some(b'e' | b'E')) {
+            let mut j = i + 1;
+            if matches!(at(j), Some(b'+' | b'-')) {
+                j += 1;
+            }
+            if at(j).is_some_and(|c| c.is_ascii_digit()) {
+                while at(j).is_some_and(|c| c.is_ascii_digit()) {
+                    j += 1;
+                }
+                i = j;
+            }
+        }
+        let text = std::str::from_utf8(&self.s[start..i]).unwrap_or("");
+        let n = text.parse::<f32>().map_err(|_| format!("expected a number at byte {start}"))?;
+        self.i = i;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_parses_and_stays_in_its_box() {
+        for icon in Icon::ALL {
+            let segs = parse(icon.path()).unwrap_or_else(|e| panic!("{icon:?}: {e}"));
+            assert!(matches!(segs.first(), Some(Seg::Move(..))), "{icon:?} starts with a move");
+            let points = segs.iter().flat_map(|s| match *s {
+                Seg::Move(x, y) | Seg::Line(x, y) => vec![[x, y]],
+                Seg::Cubic(a, b, c) => vec![a, b, c],
+                Seg::Quad(a, b) => vec![a, b],
+                Seg::Close => vec![],
+            });
+            for [x, y] in points {
+                assert!((0.0..=24.0).contains(&x) && (0.0..=24.0).contains(&y), "{icon:?} point {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn commands_absolute_relative_and_implicit() {
+        let segs = parse("M1 2 3 4h1v-1l1,1Z m1-1 c1 0 1 1 1 1 s0 1 1 1").unwrap();
+        assert_eq!(
+            segs,
+            vec![
+                Seg::Move(1.0, 2.0),
+                Seg::Line(3.0, 4.0),
+                Seg::Line(4.0, 4.0),
+                Seg::Line(4.0, 3.0),
+                Seg::Line(5.0, 4.0),
+                Seg::Close,
+                Seg::Move(2.0, 1.0),
+                Seg::Cubic([3.0, 1.0], [3.0, 2.0], [3.0, 2.0]),
+                // S reflects the previous second control point (3, 2)
+                // about the current point (3, 2).
+                Seg::Cubic([3.0, 2.0], [3.0, 3.0], [4.0, 3.0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn numbers_run_together_as_in_svg() {
+        let segs = parse("M.5.5L-1.5-2e1").unwrap();
+        assert_eq!(segs, vec![Seg::Move(0.5, 0.5), Seg::Line(-1.5, -20.0)]);
+    }
+
+    #[test]
+    fn arcs_and_garbage_are_errors() {
+        assert!(parse("M0 0A1 1 0 0 1 2 2").is_err());
+        assert!(parse("M0").is_err());
+        assert!(parse("1 2").is_err());
+    }
+}
