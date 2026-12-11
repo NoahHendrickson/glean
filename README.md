@@ -153,6 +153,6 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
    - your password manager
    - the lock screen
 5. **Game and PC sounds tracks.** Record in a borderless game with Discord or a browser playing: the Game track should contain only the game, and PC sounds everything but the game. Switch to another game during the recording; both should follow it.
-6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then rewind.
+6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then rewind. Once a minute the log has `nvenc: lock wait avg X ms, max Y ms over N outputs`: how long the video thread waits for each encoded frame, which decides whether NVENC's async mode is worth adding.
 7. **Recording.** Press Alt+F9, play for a few minutes with an alt-tab in the middle, then press Alt+F9 again. The file should play from start to end with its audio, and the replay buffer should keep working throughout.
 8. **Overlay and the mouse.** In a game's menus, open and close Alt+P a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.
