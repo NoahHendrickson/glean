@@ -75,7 +75,7 @@ pub fn remove_stale(path: &Path) {
 }
 
 /// Free and total bytes on the drive holding `dir`.
-fn free_space(dir: &Path) -> Result<(u64, u64)> {
+pub fn free_space(dir: &Path) -> Result<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
     unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), Some(&mut total), None) }
         .with_context(|| format!("reading free space on {}", dir.display()))?;

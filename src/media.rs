@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 /// Timestamps are in 100-nanosecond units ("HNS"). This is the unit of
 /// Windows' QPC-derived timestamps on both Windows.Graphics.Capture frames
 /// and WASAPI buffers, so every stream shares one clock.
@@ -66,7 +68,7 @@ impl AudioStream {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodec {
     Hevc,
     Av1,
@@ -111,7 +113,7 @@ impl Packet {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VideoParams {
     pub codec: VideoCodec,
     pub width: u32,
@@ -122,7 +124,7 @@ pub struct VideoParams {
     pub config: crate::mux::CodecConfig,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioParams {
     pub sample_rate: u32,
     pub channels: u16,

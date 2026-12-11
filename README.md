@@ -30,26 +30,24 @@ Video is AV1 from NVENC by default, at native resolution and a constant frame ra
 
 ## Status
 
-Everything is written. The parts that don't need Windows are tested on macOS; the Windows parts compile but **have not run yet**.
+rewind has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table says what has been checked there and what is only tested on macOS.
 
 | Part | State |
 |---|---|
-| Replay ring (GOP-aligned eviction, clip snapshot) | Unit-tested |
-| SSD replay buffer (looping file, staging and writer thread, fallback to RAM, retry) | Unit-tested over a temp file and an in-memory store; clips streamed from it are byte-identical to RAM clips (tested against ffmpeg fixtures), and a save holds only its block cache |
-| SSD buffer file on Windows (unbuffered I/O, preallocation, delete-on-close) | Compiles; untested |
-| MP4 writer (HEVC + multiple AAC tracks, B-frames, edit lists) | Tested against ffmpeg: decoded frames and samples match the source exactly |
-| MP4 writer, AV1 (`av01`/`av1C`, OBU parsing, hidden ALTREF frames, `colr`) | Tested against ffmpeg (SVT-AV1 source, dav1d decode): decoded frames and samples match the source exactly |
+| Monitor capture (Windows.Graphics.Capture), NVENC AV1 encode, bitrate ceiling | Checked on the PC: 1440p at 120 fps, 112.8 Mbps in game with a 120 Mbps setting, every frame delivered |
+| Replay buffer on the SSD (looping file, fallback to RAM, retry) | Checked on the PC (no fallback); unit-tested over a temp file and an in-memory store, and clips from it are byte-identical to RAM clips |
+| Audio: Mix clips; recordings with Mix, Game, PC sounds and Mic | Checked on the PC: every track present and none silent |
+| Full-length recording (streamed MP4, any length) | Checked on the PC; the writer is tested against ffmpeg |
+| Overlay, tray, hotkeys, the "Clip saved" card | Checked on the PC (the card appears on the second monitor) |
+| Self-update | Checked on the PC: updated in the app from 0.2.1 to 0.3.3. The signature checks are unit-tested |
+| MP4 writer, HEVC and AV1 (B-frames, edit lists, several AAC tracks) | Tested against ffmpeg: decoded frames and samples match the source exactly |
 | Audio timeline (gap fill, overlap trim, drift correction, shared grid) | Unit-tested |
 | Settings file and hotkey parsing | Unit-tested |
 | Anti-cheat API guard | Test passes |
-| Monitor capture (Windows.Graphics.Capture) | Compiles; untested |
-| NVENC AV1 and HEVC encode (direct SDK 13.0, B-frames, VBR, AV1-to-HEVC fallback) | Compiles; untested. The AV1 temporal-unit regrouping is tested on macOS |
-| WASAPI system, mic and game capture, and AAC encoding (Media Foundation) | Compiles; untested |
-| Full-length recording (streamed MP4, any length) | Writer tested against ffmpeg; Windows side compiles, untested |
-| Alt+P overlay (Direct2D panel: status, clips gallery, settings) | Compiles; untested |
-| Tray, hotkeys, notifications (the second-monitor notice card), start-with-Windows | Compiles; untested |
-| Self-update (latest.json parsing, version compare, minisign + SHA-256 verification) | Unit-tested, including a real minisign signature |
-| Self-update (WinHTTP download, exe swap, restart) | Compiles; untested |
+| Card corner (0.3.4), overlay on the primary monitor (0.3.5) | Not yet checked on the PC |
+| Self-monitoring (0.3.6): capture restart when the monitor goes away, the watchdog, restart after a crash, the health line, the warning tray icon | Compiles; not yet checked on the PC |
+| Recordings cut short by a crash or a full drive (0.3.6) | Recovery tested against ffmpeg on macOS; the Windows side compiles, not yet checked on the PC |
+| Not yet checked on the PC | Audio sync (the clap test), the "Never stops" list in step 4 below, monitor sleep and wake, the PresentMon comparison with NVIDIA |
 | H.264, HDR | Not started |
 
 ## Using it
@@ -70,7 +68,7 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
    - replay status, how much is buffered, and a Save clip button;
    - Start/Stop recording with the running time;
    - your recent clips with thumbnails (click to play; right-click to show in folder or delete to the Recycle Bin);
-   - quick settings: bitrate, fps, where the replay buffer lives (SSD or Memory), 10-bit color, the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and replay length (presets from 30 s to 10 min, or any custom length up to 30 min). Applying them restarts capture, which clears the buffer.
+   - quick settings: bitrate, fps, where the replay buffer lives (SSD or Memory), 10-bit color, the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and replay length (presets from 30 s to 10 min, or any custom length up to 30 min). Applying capture settings (video, audio, the replay buffer) restarts capture, which clears the buffer. Hotkeys, the clips folder, the notice and overlay settings and the update settings apply without a restart.
 
    The replay buffer's length costs space: about 0.9 GB per minute at 120 Mbps. On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and rewind never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
 
@@ -79,6 +77,17 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
 5. **Updates.** About 30 s after startup and then once a day, rewind quietly checks GitHub for a new version (turn this off in Settings > Updates, or with `updates.check_automatically = false`). When one is out, the overlay header says "Update available", and Settings and the tray menu offer "Update to X.Y.Z". Nothing installs until you click it, and never during a recording. Updating restarts rewind, which clears the replay buffer. rewind must be in a folder your account can write to (not Program Files); it never asks for admin rights.
 6. Settings live in `%APPDATA%\rewind\rewind.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time rewind starts.
 7. The log is at `%LOCALAPPDATA%\rewind\rewind.log`.
+
+## When something goes wrong
+
+rewind watches itself, so a failure shows up in the tray instead of in a clip you needed.
+
+- **The tray icon turns into a warning sign** while something is wrong, and its tooltip and the overlay say what: capture restarting or not started, audio off, the buffer in RAM instead of on the SSD, a chosen audio device missing, or a hotkey taken by another app. It goes back to normal by itself once the problem clears. Nothing pops up for these.
+- **Capture restarts on its own.** If the recorded monitor goes away (powered off, unplugged, a display mode change), or the GPU or driver resets, capture starts again every 2 seconds until it works. If another monitor stood in as the primary meanwhile, capture moves back to the right one within 2 seconds of it returning. The replay buffer starts over from then.
+- **A crashed thread is restarted.** If the video or audio thread crashes, rewind restarts capture within a few seconds and says so with a card. If it crashes again within 10 minutes, rewind tries once a minute instead, without more cards, and the tray icon shows capture is down. If rewind itself crashes, it starts again, and so does Windows after a hard crash or a hang (`RegisterApplicationRestart`). Neither happens if it crashed within a minute of starting, so a crash at startup can't loop. Crashes are logged with a backtrace.
+- **A recording survives a crash or a power cut.** While recording, rewind keeps a small journal next to the file (`<name>.mp4.journal`) with each sample's place in it, updated every second. If the recording never finishes, rewind makes it playable at the next start, up to the last second or so it wrote, and says so with a card. A recording that hits a write error is saved the same way right away.
+- **A recording stops before the drive fills up.** A recording needs at least 5 GB free on the clips folder's drive to start, and it stops and saves itself if free space falls below 2 GB, with a card saying why.
+- **The log has a health line once a minute**: how many frames were new, repeated, late or skipped, encoder and capture restarts, audio buffers that arrived too late, clock drift corrections and lost audio captures, and where the buffer is. For example: `health: video 7200 ticks (6950 new frames, 250 repeats, 0 late, 0 skips), 0 encoder starts, 0 pipeline restarts; audio 0 late buffers, 12 drift fixes, 0 captures lost; buffer on the SSD (2316 MB file)`.
 
 ## Where the buffer lives
 
@@ -143,7 +152,7 @@ The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in 
 These are the build plan's milestones M1 to M5. Do them in order, at the desktop first, then in a game's menus, then in real play.
 
 1. **It starts.** The tray icon appears, and the log shows "replay buffer: 120 s on the SSD, ... MB file ... RAM overhead about 5 MB", the GPU, "starting encoder WxH @ 120 fps ... AV1", "NVENC AV1: ... B-frame(s)" (no "using HEVC instead" warning) and "audio: system = ..." and "audio: mic = ..." naming the devices in use. A line "NVENC AV1: a ...-byte buffer ... regrouping" is fine; it records how the driver packs AV1 output.
-2. **A desktop clip.** Move some windows around, then press Alt+F10. You should hear a beep, and a file should appear.
+2. **A desktop clip.** Move some windows around, then press Alt+F10. The "Clip saved" card should appear on the other monitor, and a file in the clips folder.
    - Check it with `ffprobe`: AV1 (`av01`) at native resolution and `avg_frame_rate=120/1`, `color_range=tv`, `color_primaries=bt709`, plus one AAC track named Mix (with the default Clip audio). A recording has Mix, Game, PC sounds and Mic, in that order, with only Mix enabled. `ffmpeg -v error -i clip.mp4 -f null -` should print nothing.
    - Check the colours look right. The encoder is told BT.709, so verify it.
    - The overlay's capture label should end in "· AV1".

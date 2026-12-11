@@ -6,6 +6,10 @@
 //!
 //! The tracks are built by the same code as `write_mp4`'s, so a recording
 //! and a clip of the same packets have identical timing and metadata.
+//!
+//! With a journal (`with_journal`), each sample's table entry also goes to a
+//! sidecar file, so a recording cut short can be made playable later (see
+//! `journal`).
 
 use std::io::{Seek, SeekFrom, Write};
 use std::time::Duration;
@@ -13,6 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use super::aac::audio_specific_config;
+use super::journal::{self, Header, VIDEO_TRACK};
 use super::movie::{
     MDAT_HEADER_LEN, PacketInfo, Track, audio_track, ftyp_box, mdat_header, moov_box, video_info, video_track,
 };
@@ -47,6 +52,9 @@ pub struct Mp4Recorder<W: Write + Seek> {
     newest_pts: i64,
     /// Earliest pts and latest pts + duration of the video written.
     video_span: Option<(i64, i64)>,
+    /// The journal, if there is one, and its records not yet written.
+    journal: Option<Box<dyn Write + Send>>,
+    journal_pending: Vec<u8>,
 }
 
 impl<W: Write + Seek> Mp4Recorder<W> {
@@ -79,7 +87,40 @@ impl<W: Write + Seek> Mp4Recorder<W> {
             pending_audio: Vec::new(),
             newest_pts: i64::MIN,
             video_span: None,
+            journal: None,
+            journal_pending: Vec::new(),
         })
+    }
+
+    /// As `new`, also keeping a journal (see `journal`) in `journal`, which
+    /// should be a buffered file. Its header is written and flushed now.
+    /// Call `checkpoint` about once a second.
+    pub fn with_journal(out: W, journal: Box<dyn Write + Send>, video: VideoParams, audio: Vec<(u8, AudioParams)>) -> Result<Self> {
+        let mut rec = Self::new(out, video, audio)?;
+        let header = Header { video: rec.video_params.clone(), audio: rec.audio_params.clone(), mdat_start: rec.mdat_start };
+        let mut journal = journal;
+        journal.write_all(&journal::header_bytes(&header)?)?;
+        journal.flush()?;
+        rec.journal = Some(journal);
+        Ok(rec)
+    }
+
+    /// Hands everything written so far to the OS: the sample bytes first,
+    /// then their journal records, so the journal never lists a sample the
+    /// file doesn't have. Survives this process crashing; a power cut can
+    /// still lose the last few seconds.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        let Some(journal) = &mut self.journal else { return Ok(()) };
+        if self.journal_pending.is_empty() {
+            return Ok(());
+        }
+        self.broken = true;
+        self.out.flush()?;
+        self.broken = false;
+        journal.write_all(&self.journal_pending)?;
+        journal.flush()?;
+        self.journal_pending.clear();
+        Ok(())
     }
 
     /// Packets in the order the app produces them: video in decode order
@@ -110,14 +151,8 @@ impl<W: Write + Seek> Mp4Recorder<W> {
     /// Writes `moov` at the end, patches the `mdat` size, returns the writer.
     pub fn finish(mut self) -> Result<W> {
         ensure!(!self.broken, "an earlier write failed; the recording can't be finished");
-        let tracks = self.build_tracks()?;
-        let mdat_end = self.pos;
-        self.out.write_all(&moov_box(&tracks))?;
-        let file_end = self.out.stream_position()?;
-        self.out.seek(SeekFrom::Start(self.mdat_start))?;
-        self.out.write_all(&mdat_header(mdat_end - self.mdat_start))?;
-        self.out.seek(SeekFrom::Start(file_end))?;
-        self.out.flush()?;
+        let tracks = build_tracks(&self.video_params, &self.video, &self.audio_params, &mut self.audio)?;
+        write_tail(&mut self.out, self.mdat_start, self.pos, &tracks)?;
         Ok(self.out)
     }
 
@@ -131,7 +166,7 @@ impl<W: Write + Seek> Mp4Recorder<W> {
             }
             self.start_pts = Some(packet.pts);
         }
-        let info = self.write_sample(packet, &packet.data)?;
+        let info = self.write_sample(packet, VIDEO_TRACK)?;
         self.video.push(info);
         let end = packet.pts + packet.duration;
         self.video_span = Some(match self.video_span {
@@ -155,7 +190,7 @@ impl<W: Write + Seek> Mp4Recorder<W> {
         if packet.pts + packet.duration <= start {
             return Ok(());
         }
-        let info = self.write_sample(packet, &packet.data)?;
+        let info = self.write_sample(packet, track as u8 + 1)?;
         self.audio[track].push(info);
         Ok(())
     }
@@ -174,32 +209,54 @@ impl<W: Write + Seek> Mp4Recorder<W> {
         Ok(())
     }
 
-    /// Appends one sample to `mdat` and returns its table entry.
-    fn write_sample(&mut self, packet: &Packet, bytes: &[u8]) -> Result<PacketInfo> {
-        let size = u32::try_from(bytes.len()).context("sample larger than 4 GiB")?;
+    /// Appends one sample to `mdat` and returns its table entry. `track`
+    /// is its journal track number.
+    fn write_sample(&mut self, packet: &Packet, track: u8) -> Result<PacketInfo> {
+        let size = u32::try_from(packet.data.len()).context("sample larger than 4 GiB")?;
         self.broken = true;
-        self.out.write_all(bytes)?;
+        self.out.write_all(&packet.data)?;
         self.broken = false;
         let info = PacketInfo::new(packet, size, self.pos);
         self.pos += size as u64;
+        if self.journal.is_some() {
+            journal::push_record(&mut self.journal_pending, track, &info);
+        }
         Ok(info)
     }
+}
 
-    /// The sample tables for `moov`, built exactly as `write_mp4` builds them.
-    fn build_tracks(&mut self) -> Result<Vec<Track>> {
-        let Some(clip_start) = self.video.iter().map(|p| p.pts).min() else {
-            bail!("recording has no video");
-        };
-        let mut tracks = vec![video_track(&self.video_params, &self.video, clip_start)?];
-        for (i, ((_, params), packets)) in self.audio_params.iter().zip(&mut self.audio).enumerate() {
-            // Audio can arrive slightly out of pts order. Sorting the table
-            // entries keeps each one's own file offset, so the bytes on disk
-            // don't move.
-            packets.sort_by_key(|p| p.pts);
-            tracks.extend(audio_track(i, params, packets, clip_start)?);
-        }
-        Ok(tracks)
+/// The sample tables for `moov`, built exactly as `write_mp4` builds them.
+pub(super) fn build_tracks(
+    video_params: &VideoParams,
+    video: &[PacketInfo],
+    audio_params: &[(u8, AudioParams)],
+    audio: &mut [Vec<PacketInfo>],
+) -> Result<Vec<Track>> {
+    let Some(clip_start) = video.iter().map(|p| p.pts).min() else {
+        bail!("recording has no video");
+    };
+    let mut tracks = vec![video_track(video_params, video, clip_start)?];
+    for (i, ((_, params), packets)) in audio_params.iter().zip(audio).enumerate() {
+        // Audio can arrive slightly out of pts order. Sorting the table
+        // entries keeps each one's own file offset, so the bytes on disk
+        // don't move.
+        packets.sort_by_key(|p| p.pts);
+        tracks.extend(audio_track(i, params, packets, clip_start)?);
     }
+    Ok(tracks)
+}
+
+/// Writes `moov` at `mdat_end` and patches the `mdat` size. Returns where
+/// the file now ends.
+pub(super) fn write_tail<W: Write + Seek>(out: &mut W, mdat_start: u64, mdat_end: u64, tracks: &[Track]) -> Result<u64> {
+    out.seek(SeekFrom::Start(mdat_end))?;
+    out.write_all(&moov_box(tracks))?;
+    let file_end = out.stream_position()?;
+    out.seek(SeekFrom::Start(mdat_start))?;
+    out.write_all(&mdat_header(mdat_end - mdat_start))?;
+    out.seek(SeekFrom::Start(file_end))?;
+    out.flush()?;
+    Ok(file_end)
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@
 //! during the conversion and travels with the stream's `VideoParams`.
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use super::av1::tu_to_sample;
 use super::hevc::{ParamSets, annexb_to_sample};
@@ -15,7 +16,7 @@ use crate::media::VideoCodec;
 
 /// What a video track's sample entry is built from, taken from the stream
 /// as it was converted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecConfig {
     /// Every distinct VPS, SPS and PPS seen, in order (for `hvcC`). They
     /// are not in the samples.

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,17 +26,43 @@ use super::disk;
 use super::game::Game;
 use super::overlay::{ClipEntry, Model, StorageInfo};
 use super::paths::{self, Dirs};
+use super::recording::{self, Saved};
 use super::video::Shared;
 use super::{audio, video};
 use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
+use crate::health::Counts;
 use crate::media::{AudioParams, HNS_PER_SECOND};
-use crate::mux::{Mp4Recorder, mp4_duration};
+use crate::mux::mp4_duration;
 use crate::replay::{ReplayBuffer, write_clip};
 use crate::update::UpdateState;
 
 /// The write totals are logged this often.
 const SUMMARY_EVERY: Duration = Duration::from_secs(60 * 60);
+/// The health line is logged this often.
+const HEALTH_EVERY: Duration = Duration::from_secs(60);
+/// After capture failed to start, it is tried again this often.
+const ENGINE_RETRY_EVERY: Duration = Duration::from_secs(60);
+/// A capture crash this soon after the last one doesn't restart capture
+/// straight away or show another card: capture is tried again every
+/// `ENGINE_RETRY_EVERY` instead, and the tray icon shows it's down.
+const CRASH_QUIET: Duration = Duration::from_secs(10 * 60);
+/// How long capture may take to deliver its first frame before the tray
+/// shows a problem.
+const START_GRACE: Duration = Duration::from_secs(15);
+
+/// Something to tell the user (a card, see `tray::notify`).
+pub struct Note {
+    pub title: String,
+    pub text: String,
+    pub error: bool,
+}
+
+impl Note {
+    fn new(title: &str, text: impl Into<String>, error: bool) -> Self {
+        Self { title: title.into(), text: text.into(), error }
+    }
+}
 
 /// The capture threads for one configuration. Settings changes stop it and
 /// start a new one.
@@ -48,6 +74,9 @@ struct Engine {
     threads: Vec<JoinHandle<()>>,
     /// The SSD buffer file to (re)create, when the SSD was chosen.
     disk: Option<DiskTarget>,
+    started: Instant,
+    /// The health counters at the last health line.
+    last_counts: Counts,
 }
 
 /// An engine's SSD buffer: where its file goes and how big it is.
@@ -118,18 +147,29 @@ impl Engine {
                 std::thread::Builder::new().name("audio".into()).spawn(move || audio::run(cfg, shared, game, notices))?,
             );
         }
-        Ok(Self { shared, game, audio_notices, threads, disk })
+        Ok(Self { shared, game, audio_notices, threads, disk, started: Instant::now(), last_counts: Counts::default() })
     }
 
+    /// Never panics, even after one of its threads did (a poisoned lock).
     fn stop(self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.tap.lock().unwrap().take();
+        self.shared.take_tap();
         for t in self.threads {
             let _ = t.join();
         }
         // Close the buffer file, so the next engine can create it again.
         let _creating = disk::creation_lock();
-        self.shared.ring.lock().unwrap().shutdown();
+        self.shared.ring.lock().unwrap_or_else(PoisonError::into_inner).shutdown();
+    }
+
+    /// A capture thread that ended without being asked to, if any: its name
+    /// and whether it panicked. The audio thread ends on its own when audio
+    /// can't start at all (`Health::audio_off` says why); nothing else does.
+    fn ended_thread(&mut self) -> Option<(String, bool)> {
+        let i = self.threads.iter().position(|t| t.is_finished())?;
+        let t = self.threads.swap_remove(i);
+        let name = t.thread().name().unwrap_or("capture").to_string();
+        Some((name, t.join().is_err()))
     }
 
     /// If the SSD was chosen but the buffer is in RAM, and a minute has
@@ -186,8 +226,8 @@ fn log_disk_buffer(cfg: &Config, target: &DiskTarget, sector: usize) {
 
 struct Recording {
     started: Instant,
-    /// Ends with the saved path, or why the recording failed.
-    writer: JoinHandle<Result<PathBuf>>,
+    /// Ends with the saved file, or why the recording failed.
+    writer: JoinHandle<Result<Saved>>,
 }
 
 pub struct App {
@@ -218,6 +258,16 @@ pub struct App {
     last_summary: Instant,
     /// The buffer's notice at the last `tick`, to notify only new ones.
     last_buffer_notice: Option<String>,
+    last_health: Instant,
+    /// Capture was stopped on purpose (for an update): don't restart it.
+    held: bool,
+    /// The last try at starting capture, while it isn't running.
+    last_engine_try: Instant,
+    /// When a capture thread last crashed.
+    last_crash: Option<Instant>,
+    /// Waiting to be shown; `tick` hands them to the tray. Shared with the
+    /// startup recovery thread.
+    notes: Arc<Mutex<Vec<Note>>>,
 }
 
 /// Result of a background save, delivered back to the UI thread.
@@ -230,6 +280,8 @@ impl App {
         let write_stats = Arc::new(WriteStats::new(disk::day_key));
         let engine = Engine::start(&cfg, &dirs, &write_stats)?;
         let notice = replay_fit_notice(&cfg);
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        recover_recordings(&output, notes.clone());
         Ok(Self {
             cfg,
             dirs,
@@ -246,34 +298,153 @@ impl App {
             write_stats,
             last_summary: Instant::now(),
             last_buffer_notice: None,
+            last_health: Instant::now(),
+            held: false,
+            last_engine_try: Instant::now(),
+            last_crash: None,
+            notes,
         })
     }
 
-    /// Housekeeping, about once a minute: try the SSD again after a
-    /// fallback, and log the write totals every hour. Returns the buffer's
-    /// notice when one appears (the buffer just left the SSD), for a tray
-    /// notification; later changes to its wording stay in the overlay.
-    pub fn tick(&mut self) -> Option<String> {
+    /// Queue something to tell the user at the next `tick`.
+    pub fn note(&self, title: &str, text: impl Into<String>, error: bool) {
+        self.notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note::new(title, text, error));
+    }
+
+    /// Housekeeping, every few seconds: restart capture threads that died,
+    /// reap a recording that ended on its own, try the SSD again after a
+    /// fallback, log the health line every minute and the write totals
+    /// every hour. Returns what to tell the user: a buffer notice when one
+    /// appears (the buffer just left the SSD; later changes to its wording
+    /// stay in the overlay), and any queued notes.
+    pub fn tick(&mut self) -> Vec<Note> {
+        self.watch();
+        self.is_recording();
         if let Some(engine) = &self.engine {
             engine.retry_disk(&self.write_stats);
         }
+        if self.last_health.elapsed() >= HEALTH_EVERY {
+            self.last_health = Instant::now();
+            let buffer = self.buffer_mode();
+            if let Some(engine) = &mut self.engine {
+                let counts = engine.shared.health.counts();
+                log::info!("{}", counts.since(&engine.last_counts).summary(&buffer));
+                engine.last_counts = counts;
+            }
+        }
         if self.last_summary.elapsed() >= SUMMARY_EVERY {
             self.last_summary = Instant::now();
-            let mode = match self.shared().map(|s| s.ring.lock().unwrap().status()) {
-                Some(st) if st.on_disk => format!("on the SSD ({} MB file)", st.size_bytes / 1_000_000),
-                Some(st) => format!("in RAM ({} MB used)", st.ram_bytes / 1_000_000),
-                None => "stopped".into(),
-            };
             log::info!(
-                "replay buffer: {} MB written to the SSD today, {} MB this session; the buffer is {mode}",
+                "replay buffer: {} MB written to the SSD today, {} MB this session; the buffer is {}",
                 self.write_stats.today() / 1_000_000,
                 self.write_stats.session() / 1_000_000,
+                self.buffer_mode(),
             );
         }
         let notice = self.shared().and_then(|s| s.ring.lock().unwrap().notice().map(str::to_string));
-        let fresh = if self.last_buffer_notice.is_none() { notice.clone() } else { None };
+        if self.last_buffer_notice.is_none()
+            && let Some(n) = &notice
+        {
+            self.note("Replay buffer in RAM", n.clone(), true);
+        }
         self.last_buffer_notice = notice;
-        fresh
+        std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Where the buffer is, for the log.
+    fn buffer_mode(&self) -> String {
+        let Some(shared) = self.shared() else { return "stopped".into() };
+        if shared.paused.load(Ordering::Relaxed) {
+            return "paused".into();
+        }
+        match shared.ring.lock().unwrap().status() {
+            st if st.on_disk => format!("on the SSD ({} MB file)", st.size_bytes / 1_000_000),
+            st => format!("in RAM ({} MB used)", st.ram_bytes / 1_000_000),
+        }
+    }
+
+    /// The watchdog: a capture thread that crashed restarts capture, and
+    /// capture that isn't running (it failed to start) is tried again every
+    /// minute, unless it was stopped on purpose for an update.
+    fn watch(&mut self) {
+        if let Some(engine) = &mut self.engine
+            && let Some((name, panicked)) = engine.ended_thread()
+        {
+            if !panicked {
+                log::warn!("the {name} thread stopped on its own");
+                return;
+            }
+            let again = self.last_crash.is_some_and(|t| t.elapsed() < CRASH_QUIET);
+            self.last_crash = Some(Instant::now());
+            let recording = self.stop_recording();
+            if let Some(e) = self.engine.take() {
+                e.stop();
+            }
+            if again {
+                log::error!("the {name} thread crashed again; trying capture again in a minute");
+                self.last_engine_try = Instant::now();
+                return;
+            }
+            log::error!("the {name} thread crashed; restarting capture");
+            let saved = match recording {
+                Some(Ok(saved)) => format!(" The recording was saved as {}.", file_name(&saved.path)),
+                Some(Err(e)) => format!(" The recording stopped: {e:#}"),
+                None => String::new(),
+            };
+            match Engine::start(&self.cfg, &self.dirs, &self.write_stats) {
+                Ok(engine) => {
+                    self.engine = Some(engine);
+                    self.note("Capture restarted", format!("rewind's {name} thread crashed, so the replay buffer started over.{saved}"), true);
+                }
+                Err(e) => {
+                    log::error!("restarting capture failed: {e:#}");
+                    self.last_engine_try = Instant::now();
+                    self.note("Capture stopped", format!("rewind's {name} thread crashed and capture couldn't restart: {e:#}.{saved}"), true);
+                }
+            }
+            return;
+        }
+        if self.engine.is_none() && !self.held && self.last_engine_try.elapsed() >= ENGINE_RETRY_EVERY {
+            self.last_engine_try = Instant::now();
+            match Engine::start(&self.cfg, &self.dirs, &self.write_stats) {
+                // Quietly: the tray icon goes back to normal.
+                Ok(engine) => {
+                    log::info!("capture started again");
+                    self.engine = Some(engine);
+                }
+                Err(e) => log::error!("starting capture failed again: {e:#}"),
+            }
+        }
+    }
+
+    /// What's wrong right now, worst first, for the tray icon and tooltip
+    /// and the overlay's notices. Empty when all is well.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match &self.engine {
+            None if !self.held => out.push("Capture isn't running. rewind tries again every minute.".to_string()),
+            None => {}
+            Some(engine) => {
+                let shared = &engine.shared;
+                if let Some(error) = shared.health.capture_error() {
+                    out.push(format!("Capture is restarting: {error}"));
+                } else if shared.active()
+                    && shared.video.lock().unwrap().is_none()
+                    && engine.started.elapsed() >= START_GRACE
+                {
+                    out.push("Capture hasn't started: no frames from the monitor yet.".to_string());
+                }
+                if let Some(why) = shared.health.audio_off() {
+                    out.push(format!("Audio is off: {why}"));
+                }
+                if let Some(n) = shared.ring.lock().unwrap().notice() {
+                    out.push(n.to_string());
+                }
+                out.extend(engine.audio_notices.lines());
+            }
+        }
+        out.extend(self.hotkey_notice.clone());
+        out
     }
 
     pub fn shutdown(&mut self) {
@@ -378,10 +549,27 @@ impl App {
 
     pub fn is_recording(&mut self) -> bool {
         // The video thread ends a recording itself on a resolution change or
-        // encoder restart, and the writer ends it on a write error.
+        // encoder restart, and the writer ends it on a write error or when
+        // the drive is nearly full.
         if self.recording.is_some() && !self.shared().is_some_and(|s| s.recording()) {
-            if let Some(Err(e)) = self.stop_recording() {
-                self.notice = Some(format!("Recording stopped: {e:#}"));
+            match self.stop_recording() {
+                Some(Err(e)) => {
+                    self.notice = Some(format!("Recording stopped: {e:#}"));
+                    self.note("Recording stopped", format!("{e:#}"), true);
+                }
+                Some(Ok(Saved { path, stopped_early: Some(why) })) => {
+                    let text = format!("{why}, so it was saved as {}.", file_name(&path));
+                    self.notice = Some(format!("Recording stopped: {text}"));
+                    self.note("Recording stopped", text, true);
+                }
+                // Only the video thread ends a recording this way: capture
+                // restarted, or the resolution changed.
+                Some(Ok(saved)) => self.note(
+                    "Recording stopped",
+                    format!("Capture restarted or the resolution changed, so the recording ended. It was saved as {}.", file_name(&saved.path)),
+                    true,
+                ),
+                None => {}
             }
         }
         self.recording.is_some()
@@ -415,35 +603,16 @@ impl App {
         let Some(video) = shared.video.lock().unwrap().clone() else {
             bail!("capture hasn't started yet");
         };
+        recording::check_space_to_start(&self.output)?;
         let path = self.new_path(" recording");
         let thumb = self.thumbnail_path(&path);
-        let tmp = path.with_extension("mp4.part");
-        let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         let audio = Self::audio_tracks(self.cfg.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT));
-        let mut recorder = Mp4Recorder::new(std::io::BufWriter::with_capacity(8 << 20, file), video, audio)?;
         let (tx, rx) = channel();
-        let writer = std::thread::Builder::new().name("recording".into()).spawn(move || {
-            super::below_normal_thread();
-            // On a write error this returns early and drops `rx`, so the next
-            // send fails and the video thread ends the recording.
-            let result = (|| -> Result<PathBuf> {
-                for packet in &rx {
-                    recorder.push(&packet)?;
-                }
-                recorder.finish()?;
-                std::fs::rename(&tmp, &path)?;
-                Ok(path)
-            })();
-            match &result {
-                Ok(p) => log::info!("recording saved {}", p.display()),
-                Err(e) => log::error!("recording failed: {e:#} (partial file kept at {})", tmp.display()),
-            }
-            result
-        })?;
+        let writer = recording::start_writer(path, video, audio, rx)?;
         *shared.thumbnail.lock().unwrap() = Some(thumb);
         // Tap first, then the keyframe request, so the forced keyframe can't
         // be encoded before the recording receives packets.
-        *shared.tap.lock().unwrap() = Some(tx);
+        shared.set_tap(tx);
         shared.force_keyframe.store(true, Ordering::Release);
         self.recording = Some(Recording { started: Instant::now(), writer });
         self.clip_cache = None;
@@ -452,10 +621,10 @@ impl App {
     }
 
     /// Returns the writer's result, or None if nothing was recording.
-    fn stop_recording(&mut self) -> Option<Result<PathBuf>> {
+    fn stop_recording(&mut self) -> Option<Result<Saved>> {
         if let Some(e) = &self.engine {
             // Dropping the sender ends the writer's loop; it finishes the file.
-            e.shared.tap.lock().unwrap().take();
+            e.shared.take_tap();
         }
         let r = self.recording.take()?;
         // Finishing writes the moov table; this takes well under a second
@@ -480,16 +649,24 @@ impl App {
     /// Save new settings to disk and restart capture with them.
     pub fn apply_settings(&mut self, cfg: Config) -> Result<()> {
         cfg.validate()?;
-        // Only the update settings changed: save them, keep capturing.
+        let output = PathBuf::from(paths::expand(&cfg.output.folder));
+        std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
+        // Nothing the capture threads use changed (hotkeys, the clips
+        // folder, notices, updates): save, keep capturing. The tray
+        // registers new hotkeys after this returns. A recording in progress
+        // finishes in the folder it started in.
         if self.engine.is_some() && !self.cfg.needs_capture_restart(&cfg) {
             paths::save_config(&self.dirs.config_file, &cfg)?;
             self.notice = replay_fit_notice(&cfg);
+            if output != self.output {
+                log::info!("clips folder is now {}", output.display());
+                self.output = output;
+                self.clip_cache = None;
+            }
             self.cfg = cfg;
             log::info!("settings applied (no capture restart)");
             return Ok(());
         }
-        let output = PathBuf::from(paths::expand(&cfg.output.folder));
-        std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
         self.stop_recording();
         if let Some(e) = self.engine.take() {
             e.stop();
@@ -497,7 +674,9 @@ impl App {
         match Engine::start(&cfg, &self.dirs, &self.write_stats) {
             Ok(engine) => self.engine = Some(engine),
             Err(e) => {
-                // Keep capturing with the old settings rather than not at all.
+                // Keep capturing with the old settings rather than not at all
+                // (if that fails too, the watchdog keeps trying).
+                self.last_engine_try = Instant::now();
                 self.engine = Some(Engine::start(&self.cfg, &self.dirs, &self.write_stats)?);
                 return Err(e);
             }
@@ -541,12 +720,15 @@ impl App {
         if let Some(e) = self.engine.take() {
             e.stop();
         }
+        self.held = true;
         log::info!("update: capture stopped");
         Ok(())
     }
 
     /// Starts capture again after an update that didn't go ahead.
     pub fn resume_capture(&mut self) -> Result<()> {
+        self.held = false;
+        self.last_engine_try = Instant::now();
         if self.engine.is_none() {
             self.engine = Some(Engine::start(&self.cfg, &self.dirs, &self.write_stats)?);
             log::info!("update: capture restarted");
@@ -601,19 +783,20 @@ impl App {
     /// Everything the overlay shows.
     pub fn model(&mut self) -> Model {
         let recording = self.is_recording();
-        let (buffered, bytes, status, buffer_notice, capture_label) = match self.shared() {
+        let (buffered, bytes, status, capture_label) = match self.shared() {
             Some(shared) => {
-                let (buffered, bytes, status, notice) = {
+                let (buffered, bytes, status) = {
                     let ring = shared.ring.lock().unwrap();
-                    (ring.span().max(0), ring.bytes(), ring.status(), ring.notice().map(str::to_string))
+                    (ring.span().max(0), ring.bytes(), ring.status())
                 };
-                let label = match &*shared.video.lock().unwrap() {
-                    Some(v) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
-                    None => "Starting capture".into(),
+                let label = match (&*shared.video.lock().unwrap(), shared.health.capture_error()) {
+                    (_, Some(_)) => "Capture restarting".into(),
+                    (Some(v), None) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
+                    (None, None) => "Starting capture".into(),
                 };
-                (buffered, bytes, status, notice, label)
+                (buffered, bytes, status, label)
             }
-            None => (0, 0, Default::default(), None, "Capture stopped".into()),
+            None => (0, 0, Default::default(), "Capture stopped".into()),
         };
         let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap().as_ref().map(|g| g.name.clone()));
         Model {
@@ -636,13 +819,7 @@ impl App {
                 written_session: self.write_stats.session(),
             },
             notice: {
-                let audio = self.engine.as_ref().map(|e| e.audio_notices.lines()).unwrap_or_default();
-                let all: Vec<&str> = [&self.hotkey_notice, &self.notice, &buffer_notice]
-                    .into_iter()
-                    .flatten()
-                    .chain(&audio)
-                    .map(String::as_str)
-                    .collect();
+                let all: Vec<String> = self.notice.iter().cloned().chain(self.problems()).collect();
                 (!all.is_empty()).then(|| all.join("\n"))
             },
             audio_devices: self.audio_devices(),
@@ -813,6 +990,23 @@ fn shell_open(file: &str, args: Option<&str>) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// Makes recordings a crash cut short playable, on a background thread, and
+/// queues a note for each one recovered.
+fn recover_recordings(output: &Path, notes: Arc<Mutex<Vec<Note>>>) {
+    let output = output.to_path_buf();
+    let _ = std::thread::Builder::new().name("recording-recovery".into()).spawn(move || {
+        super::background_thread();
+        for (path, kept) in recording::recover_all(&output) {
+            let text = format!("{} ({}) was cut short last time; it plays up to where it stopped.", file_name(&path), recording::length(kept));
+            notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note::new("Recording recovered", text, false));
+        }
+    });
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 fn sanitize(name: &str) -> String {

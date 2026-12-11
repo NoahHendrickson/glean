@@ -60,6 +60,7 @@ use super::game::{Game, GameDetector};
 use super::video::Shared;
 use crate::audio_timeline::{FRAME, Timeline, mix_into};
 use crate::config::Config;
+use crate::health::Counter;
 use crate::media::{AudioStream, HNS_PER_SECOND, Packet};
 
 /// Timelines are advanced to now minus this, so buffers that arrive a bit
@@ -241,11 +242,13 @@ struct Input {
     timeline: Timeline,
     retry_at: Instant,
     label: &'static str,
+    /// Captures lost since the health counters last took them.
+    lost: u32,
 }
 
 impl Input {
     fn new(label: &'static str) -> Self {
-        Self { source: None, timeline: Timeline::new(SAMPLE_RATE, CHANNELS), retry_at: Instant::now(), label }
+        Self { source: None, timeline: Timeline::new(SAMPLE_RATE, CHANNELS), retry_at: Instant::now(), label, lost: 0 }
     }
 
     fn poll(&mut self, open: impl FnOnce() -> Result<Source>) {
@@ -270,6 +273,7 @@ impl Input {
         if let Some(s) = &self.source {
             if let Err(e) = s.drain(&mut self.timeline) {
                 log::warn!("audio: {} capture lost: {e:#}", self.label);
+                self.lost += 1;
                 self.source = None;
                 self.retry_at = Instant::now() + Duration::from_millis(500);
             }
@@ -574,6 +578,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
     }
     if let Err(e) = startup() {
         log::error!("audio disabled: {e:#}");
+        shared.health.set_audio_off(Some(format!("{e:#}")));
         return;
     }
     // The clip layout's streams run all the time. The recording layout's
@@ -586,6 +591,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         Ok(e) => e,
         Err(e) => {
             log::error!("audio disabled: {e:#}");
+            shared.health.set_audio_off(Some(format!("{e:#}")));
             return;
         }
     };
@@ -717,6 +723,12 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         }
 
         let until = now_hns() - MARGIN_HNS;
+        for input in [&mut system, &mut mic, &mut game_in, &mut others_in] {
+            let stats = input.timeline.take_stats();
+            shared.health.add(Counter::AudioLate, stats.late as u64);
+            shared.health.add(Counter::AudioDrift, stats.drift as u64);
+            shared.health.add(Counter::AudioLost, std::mem::take(&mut input.lost) as u64);
+        }
         let mut inputs = [
             (&mut system, needs_system),
             (&mut mic, needs_mic),

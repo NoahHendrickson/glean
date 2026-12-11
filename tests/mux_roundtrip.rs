@@ -852,3 +852,120 @@ fn tracks_follow_the_layout(codec: VideoCodec) {
     }
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
+
+both_codecs!(recording_cut_short_is_recovered: recording_cut_short_is_recovered_hevc, recording_cut_short_is_recovered_av1);
+
+/// A recording cut short by a crash (nothing flushed after the last
+/// checkpoint, no `moov`) is rebuilt from its journal: it decodes cleanly,
+/// its frames are exactly the source's first frames, and every frame the
+/// journal reached is kept. Cutting the file mid-sample, as a power cut
+/// might, loses only that sample and what follows.
+fn recording_cut_short_is_recovered(codec: VideoCodec) {
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("recovery", codec);
+    let packets = live_order(&fx.packets);
+    let src_frames = video_frame_hashes(&fx.src);
+    let part = fx.dir.join("recording.mp4.part");
+    let journal_path = fx.dir.join("recording.mp4.journal");
+
+    let journal = BufWriter::new(std::fs::File::create(&journal_path).unwrap());
+    let out = BufWriter::new(std::fs::File::create(&part).unwrap());
+    let mut rec = Mp4Recorder::with_journal(out, Box::new(journal), fx.video.clone(), tracks()).unwrap();
+    // Checkpoint every 50 packets up to about 60% of the source, then keep
+    // writing past the last checkpoint and "crash": `forget` skips every
+    // flush, as a killed process would.
+    let cut = packets.len() * 3 / 5;
+    let mut checkpointed_video = 0;
+    for (i, p) in packets[..cut].iter().enumerate() {
+        rec.push(p).unwrap();
+        if i % 50 == 49 {
+            rec.checkpoint().unwrap();
+            checkpointed_video = packets[..=i].iter().filter(|p| p.stream == StreamId::Video).count();
+        }
+    }
+    for p in &packets[cut..cut + 40] {
+        rec.push(p).unwrap();
+    }
+    std::mem::forget(rec);
+    assert!(checkpointed_video > 100, "{checkpointed_video}");
+
+    let recover = |part: &Path| {
+        let journal = std::fs::read(&journal_path).unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(part).unwrap();
+        let r = rewind::mux::recover_recording(&mut file, &journal).unwrap().expect("video was kept");
+        file.set_len(r.len).unwrap();
+        r
+    };
+    let r = recover(&part);
+    let errs = decode_errors(&part);
+    assert!(errs.is_empty(), "{errs}");
+    // The checkpoint flushed every sample before it, and the BufWriter may
+    // have written some after it; the journal lists only the former.
+    assert_eq!(probe_packets(&part, "v:0").len(), checkpointed_video, "every journaled sample is kept");
+    // Shown frames end with the audio, which lags (see
+    // `clip_ends_with_its_audio`), and are exactly the source's first ones.
+    let frames = video_frame_hashes(&part);
+    assert!(frames.len() + 30 > checkpointed_video, "{} of {checkpointed_video}", frames.len());
+    assert_eq!(frames[..], src_frames[..frames.len()]);
+    let expected = checkpointed_video as f64 / 120.0;
+    assert!((r.duration.as_secs_f64() - expected).abs() < 0.05, "{:?} vs {expected}", r.duration);
+    let rows = stream_times(&part);
+    assert!(rows.len() >= 2, "{rows:?}");
+    for (_, dur) in &rows {
+        assert!((dur - rows[0].1).abs() < 0.2, "track lengths differ: {rows:?}");
+    }
+    assert_eq!(top_level_boxes(&part).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["ftyp", "mdat", "moov"]);
+
+    // A file cut in the middle of a sample. Start again from the journal,
+    // with the data cut 1000 bytes into the 100th video sample's position.
+    let cut_file = fx.dir.join("cut.mp4.part");
+    {
+        let mut rec = Mp4Recorder::with_journal(
+            BufWriter::new(std::fs::File::create(&cut_file).unwrap()),
+            Box::new(BufWriter::new(std::fs::File::create(&journal_path).unwrap())),
+            fx.video.clone(),
+            tracks(),
+        )
+        .unwrap();
+        for p in &packets[..cut] {
+            rec.push(p).unwrap();
+        }
+        rec.checkpoint().unwrap();
+        std::mem::forget(rec);
+    }
+    let len = std::fs::metadata(&cut_file).unwrap().len();
+    let shorter = len * 2 / 3;
+    std::fs::OpenOptions::new().write(true).open(&cut_file).unwrap().set_len(shorter).unwrap();
+    // Junk where the moov will go must not survive past the rebuilt file.
+    let mut f = std::fs::OpenOptions::new().write(true).open(&cut_file).unwrap();
+    f.seek(SeekFrom::End(0)).unwrap();
+    drop(f.write_all(&[0xAB; 7]));
+    drop(f);
+    recover(&cut_file);
+    let errs = decode_errors(&cut_file);
+    assert!(errs.is_empty(), "{errs}");
+    let cut_frames = video_frame_hashes(&cut_file);
+    assert!(cut_frames.len() > 50 && cut_frames.len() < checkpointed_video, "{}", cut_frames.len());
+    assert_eq!(cut_frames[..], src_frames[..cut_frames.len()]);
+    top_level_boxes(&cut_file);
+
+    // A journal from a recording with no video yet keeps nothing.
+    let empty = fx.dir.join("empty.mp4.part");
+    let mut rec = Mp4Recorder::with_journal(
+        BufWriter::new(std::fs::File::create(&empty).unwrap()),
+        Box::new(BufWriter::new(std::fs::File::create(&journal_path).unwrap())),
+        fx.video.clone(),
+        tracks(),
+    )
+    .unwrap();
+    rec.checkpoint().unwrap();
+    std::mem::forget(rec);
+    let journal = std::fs::read(&journal_path).unwrap();
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&empty).unwrap();
+    assert_eq!(rewind::mux::recover_recording(&mut file, &journal).unwrap(), None);
+
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}

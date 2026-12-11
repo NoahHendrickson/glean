@@ -387,13 +387,17 @@ impl Config {
     }
 
     /// Whether going from these settings to `new` means restarting capture
-    /// (and clearing the replay buffer). Only the update, notice and
-    /// overlay settings can change without a restart.
+    /// (and clearing the replay buffer). The update, notice, overlay,
+    /// hotkey and clips folder settings change without a restart.
     pub fn needs_capture_restart(&self, new: &Config) -> bool {
+        // The capture threads never read these: hotkeys are registered by
+        // the tray, and the clips folder is only used when a file is saved.
         let same_otherwise = Config {
             updates: self.updates.clone(),
             notice: self.notice.clone(),
             overlay: self.overlay.clone(),
+            hotkeys: self.hotkeys.clone(),
+            output: self.output.clone(),
             ..new.clone()
         };
         same_otherwise != *self
@@ -715,6 +719,13 @@ mod tests {
         let mut faster = off.clone();
         faster.video.fps = 60;
         assert!(base.needs_capture_restart(&faster));
+        // Nor do new hotkeys or a new clips folder: the buffer keeps running.
+        let mut moved = base.clone();
+        moved.hotkeys.save_clip = "Alt+F9".into();
+        moved.output.folder = "D:\\Clips".into();
+        assert!(!base.needs_capture_restart(&moved));
+        moved.audio.mic_device = "{0.0.1.00000000}.{mic}".into();
+        assert!(base.needs_capture_restart(&moved));
     }
 
     #[test]

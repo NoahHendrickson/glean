@@ -24,7 +24,7 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
 
 | What rewind does | How | Who else does it |
 |---|---|---|
-| Capture the monitor | `Windows.Graphics.Capture` (`CreateForMonitor`), with DXGI Desktop Duplication as the fallback | Discord, OBS Display Capture, Snipping Tool, Teams |
+| Capture the monitor | `Windows.Graphics.Capture` (`CreateForMonitor`) only. There is no other capture path | Discord, OBS Display Capture, Snipping Tool, Teams |
 | Encode video | NVENC through `nvEncodeAPI64.dll` from the installed driver, on rewind's own D3D11 device | OBS, Discord, Sunshine, NVIDIA App |
 | Capture game-only audio, and everything except the game | WASAPI process loopback (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) by PID, in include or exclude mode. The PID comes from the foreground-window check (or is rewind's own, when no game is detected); no handle is opened. The capture runs inside the Windows audio service, not in the game | OBS Application Audio Capture, Discord app audio |
 | Capture the system mix and the mic | WASAPI loopback and capture | Every recorder and voice chat app |
@@ -34,6 +34,7 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
 | Overlay panel (Alt+P) | A normal, opaque focused popup window, created on demand and destroyed on close | Discord, Spotify, Steam's own windows, any app you alt-tab to |
 | "Clip saved" notice | A small, normal, opaque window (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, not topmost) shown only on a monitor that is neither recorded nor covered by a fullscreen window, so never over the game. It never takes focus, plays no sound and is destroyed after a few seconds. With no such monitor, a tray notification only while nothing is fullscreen. No `SetWindowDisplayAffinity` (cheats use it to hide overlays from anti-cheat screenshots) | Discord and Steam's own notification popups, any app's window on a second monitor |
 | Keep the replay buffer on the SSD | One ordinary file in rewind's own `%LOCALAPPDATA%\rewind` folder, opened only by rewind as the current user: unbuffered I/O, preallocated with `SetFileInformationByHandle(FileAllocationInfo)`, deleted on close. No `SetFileValidData`, no `SE_MANAGE_VOLUME_NAME` or any other privilege, no driver, no service | NVIDIA Instant Replay (its temp file), OBS recording, every browser and game launcher cache |
+| Restart after a crash | `RegisterApplicationRestart`, a per-user registration with Windows Error Reporting, which starts rewind's own exe again after a crash or hang. After a crash on its UI thread, rewind starts its own exe itself, as the updater does. Never within a minute of starting. No service, no scheduled task, no watchdog process | Office, Visual Studio, browsers and most apps with crash recovery |
 | Check for and install updates | An HTTPS request to GitHub through WinHTTP. On your click it replaces its own `rewind.exe`, in its own folder, as the current user, then restarts itself. No elevation, no service, no scheduled task, and never during a recording | Discord, Spotify, OBS and most tray apps' self-updaters |
 
 ## Review checklist for every change

@@ -34,6 +34,19 @@ pub struct Timeline {
     /// Absolute sample index of `buf[0]`. Always a multiple of FRAME.
     buf_start: Option<i64>,
     buf: VecDeque<i16>,
+    stats: TimelineStats,
+}
+
+/// What `push` had to correct, since the last `take_stats`. Silence filled
+/// into a gap isn't counted: a loopback source sends nothing while nothing
+/// plays, so gaps are normal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimelineStats {
+    /// Buffers that arrived after their place had already been filled
+    /// (more than 20 ms late), so some or all of their samples were dropped.
+    pub late: u32,
+    /// One-sample drift corrections.
+    pub drift: u32,
 }
 
 /// One frame of interleaved samples on the shared grid.
@@ -53,7 +66,18 @@ impl PcmFrame {
 
 impl Timeline {
     pub fn new(rate: u32, channels: u16) -> Self {
-        Self { rate: rate as i64, channels: channels as usize, buf_start: None, buf: VecDeque::new() }
+        Self {
+            rate: rate as i64,
+            channels: channels as usize,
+            buf_start: None,
+            buf: VecDeque::new(),
+            stats: TimelineStats::default(),
+        }
+    }
+
+    /// The corrections made since the last call.
+    pub fn take_stats(&mut self) -> TimelineStats {
+        std::mem::take(&mut self.stats)
     }
 
     /// Nearest sample index. Rounding (not truncating) matters: HNS is not
@@ -102,7 +126,9 @@ impl Timeline {
             self.push_silence((idx - pos) as usize);
         } else if diff < -DISCONTINUITY_HNS {
             skip = ((pos - idx) as usize).min(n);
+            self.stats.late += 1;
         } else if diff > DRIFT_DEADBAND_HNS {
+            self.stats.drift += 1;
             // Device clock running slow vs QPC: stretch by one sample.
             let last = self.buf.len().saturating_sub(self.channels);
             let dup: Vec<i16> = self.buf.range(last..).copied().collect();
@@ -114,6 +140,7 @@ impl Timeline {
         } else if diff < -DRIFT_DEADBAND_HNS {
             // Device clock running fast: drop one sample.
             skip = 1;
+            self.stats.drift += 1;
         }
         self.buf.extend(&samples[skip * self.channels..n * self.channels]);
     }
@@ -217,6 +244,8 @@ mod tests {
         let frames: Vec<_> = std::iter::from_fn(|| t.pop()).collect();
         assert_eq!(frames.len(), 4);
         assert!(frames[1].samples.iter().all(|&s| s == 0));
+        // A gap is normal (loopback sends nothing while nothing plays).
+        assert_eq!(t.take_stats(), TimelineStats::default());
     }
 
     #[test]
@@ -226,6 +255,8 @@ mod tests {
         // A buffer claiming to start 30 ms in the past overlaps 1440 samples.
         t.push(hns(2048 - 1440), &ramp(5000, 1440 + 100));
         assert_eq!(t.write_pos(), Some(2048 + 100));
+        assert_eq!(t.take_stats(), TimelineStats { late: 1, drift: 0 });
+        assert_eq!(t.take_stats(), TimelineStats::default());
     }
 
     #[test]
@@ -243,6 +274,9 @@ mod tests {
         let pos = t.write_pos().unwrap();
         let err_ms = (clock - pos as f64) * 1000.0 / RATE as f64;
         assert!(err_ms.abs() < 2.0, "drift not corrected: {err_ms} ms");
+        let stats = t.take_stats();
+        assert_eq!(stats.late, 0);
+        assert!(stats.drift > 0);
     }
 
     #[test]

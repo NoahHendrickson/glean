@@ -27,11 +27,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::Interface;
 
-use super::capture::{Capture, monitor};
+use super::capture::{Capture, device_name, monitor};
 use super::clock::now_hns;
 use super::nvenc::{Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
+use crate::health::{Counter, Health};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
 use crate::pacing::{RateGuard, Verdict};
 use crate::replay::ReplayBuffer;
@@ -50,11 +51,13 @@ pub struct Shared {
     /// Replay buffer paused (a full recording keeps running regardless).
     pub paused: AtomicBool,
     /// While a full recording runs, every packet is also sent here.
-    pub tap: Mutex<Option<Sender<Packet>>>,
+    tap: Mutex<Option<Sender<Packet>>>,
     /// Ask the encoder for a keyframe now (a recording starts on one).
     pub force_keyframe: AtomicBool,
     /// Write a thumbnail of the next frame to this path.
     pub thumbnail: Mutex<Option<PathBuf>>,
+    /// Counters and problems, for the health line and the tray icon.
+    pub health: Health,
 }
 
 impl Shared {
@@ -67,11 +70,29 @@ impl Shared {
             tap: Mutex::new(None),
             force_keyframe: AtomicBool::new(false),
             thumbnail: Mutex::new(None),
+            health: Health::default(),
         }
     }
 
+    /// The recording tap. A writer can only ever be set or taken here, so
+    /// a lock poisoned by a panicking thread is still safe to use, and
+    /// stopping a crashed engine must not panic.
+    fn tap(&self) -> std::sync::MutexGuard<'_, Option<Sender<Packet>>> {
+        self.tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn recording(&self) -> bool {
-        self.tap.lock().unwrap().is_some()
+        self.tap().is_some()
+    }
+
+    pub fn set_tap(&self, tx: Sender<Packet>) {
+        *self.tap() = Some(tx);
+    }
+
+    /// Ends the recording, if one runs: dropping the sender ends its
+    /// writer's loop. Returns whether one ran.
+    pub fn take_tap(&self) -> bool {
+        self.tap().take().is_some()
     }
 
     /// Whether capture should run at all (buffer on, or a recording going).
@@ -90,7 +111,7 @@ impl Shared {
     /// the ring, the recording layout's to the recording.
     pub fn push_to(&self, packet: Packet, to_ring: bool, to_tap: bool) {
         if to_tap {
-            let mut tap = self.tap.lock().unwrap();
+            let mut tap = self.tap();
             // A failed send means the writer stopped (write error): end the recording.
             if let Some(tx) = &*tap
                 && tx.send(packet.clone()).is_err()
@@ -188,16 +209,29 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
     // Restart the whole pipeline on any failure (device lost, driver update,
-    // monitor unplugged), with a short backoff.
+    // monitor unplugged or powered off), with a short backoff.
+    let mut failures = 0u32;
     while !shared.stop.load(Ordering::Relaxed) {
-        if let Err(e) = run_once(&cfg, &shared) {
-            log::error!("video pipeline stopped: {e:#}");
-            // The restarted encoder may differ, so a recording can't continue.
-            if shared.tap.lock().unwrap().take().is_some() {
-                log::warn!("recording ended because capture restarted");
-            }
-            std::thread::sleep(Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        let Err(e) = run_once(&cfg, &shared) else { continue };
+        let error = format!("{e:#}");
+        shared.health.bump(Counter::PipelineRestarts);
+        shared.health.set_capture_error(Some(error.clone()));
+        // A pipeline that ran a while before failing starts a new streak.
+        if started.elapsed() > Duration::from_secs(60) {
+            failures = 0;
         }
+        failures += 1;
+        // A monitor that stays off fails every 2 s: log the first few, then
+        // one in 30 (about a minute apart).
+        if failures <= 3 || failures.is_multiple_of(30) {
+            log::error!("video pipeline stopped (attempt {failures}): {error}");
+        }
+        // The restarted encoder may differ, so a recording can't continue.
+        if shared.take_tap() {
+            log::warn!("recording ended because capture restarted");
+        }
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
@@ -214,18 +248,48 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let mut next_tick = now_hns();
     // Two seconds of ticks per judgement; see `crate::pacing::RateGuard`.
     let mut rate_guard = RateGuard::new(2 * fps);
+    let mut had_error = shared.health.capture_error().is_some();
+    let mut ticks: u64 = 0;
 
     while !shared.stop.load(Ordering::Relaxed) {
         pacer.sleep_until(next_tick);
         let tick = next_tick;
         next_tick += frame;
-        // Fell far behind (system stall): skip ahead rather than burst.
+        let health = &shared.health;
+        health.bump(Counter::Ticks);
         let now = now_hns();
+        if now > next_tick {
+            health.bump(Counter::LateTicks);
+        }
+        // Fell far behind (system stall): skip ahead rather than burst.
         if now > next_tick + 4 * frame {
             next_tick = now + frame;
+            health.bump(Counter::Skips);
+        }
+        if capture.is_closed() {
+            bail!("the captured monitor went away (powered off, unplugged or changed mode)");
+        }
+        // Every 2 s: the setting names a monitor by position (0 = primary).
+        // If that is now another monitor (the recorded one came back after
+        // another stood in as primary), capture the right one again.
+        ticks += 1;
+        if ticks.is_multiple_of(2 * fps as u64) {
+            let wanted = device_name(monitor(cfg.video.monitor));
+            if wanted.is_some() && wanted.as_deref() != capture.device() {
+                bail!(
+                    "the monitor to record is now {} (was {})",
+                    wanted.unwrap_or_default(),
+                    capture.device().unwrap_or("unknown")
+                );
+            }
         }
 
         let latest = capture.latest()?;
+        if had_error && latest.is_some() {
+            // Frames are coming in again after a restart.
+            had_error = false;
+            health.set_capture_error(None);
+        }
         if capture.is_limited() {
             match rate_guard.tick(latest.is_some()) {
                 Verdict::Fine => {}
@@ -263,6 +327,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                 };
                 log::info!("starting encoder {}x{} @ {} fps, {} Mbps, {}", settings.width, settings.height, fps, cfg.video.bitrate_mbps, settings.codec.label());
                 let enc = Encoder::new(&device, settings.clone())?;
+                health.bump(Counter::EncoderStarts);
                 {
                     let mut ring = shared.ring.lock().unwrap();
                     ring.clear();
@@ -270,7 +335,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     *shared.video.lock().unwrap() = None;
                 }
                 // A recording can't change resolution mid-file: end it.
-                if shared.tap.lock().unwrap().take().is_some() {
+                if shared.take_tap() {
                     log::warn!("resolution changed; the recording in progress was ended");
                 }
                 encoder = Some(enc);
@@ -297,10 +362,12 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     context.CopySubresourceRegion(enc.next_input(), 0, 0, 0, 0, &f.texture, 0, Some(&region));
                 }
                 have_image = true;
+                health.bump(Counter::NewFrames);
             },
             None if have_image => unsafe {
                 // Nothing new on screen: repeat the previous image.
                 context.CopyResource(enc.next_input(), enc.last_input());
+                health.bump(Counter::Repeats);
             },
             None => continue,
         }

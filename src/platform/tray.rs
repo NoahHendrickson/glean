@@ -27,7 +27,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    GetCursorPos, GetMessageW, IDI_APPLICATION, IDI_WARNING, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
     WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
@@ -54,10 +54,10 @@ const TIMER_UPDATE_CHECK: usize = 1;
 const FIRST_CHECK_MS: u32 = 30_000;
 const CHECK_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
 
-/// Replay buffer housekeeping (`App::tick`): retrying the SSD after a
-/// fallback, the hourly write summary, notifying a fallback.
+/// Housekeeping (`App::tick`): the watchdog, the health line, retrying the
+/// SSD after a fallback, notes for the user, and the tray icon's state.
 const TIMER_TICK: usize = 2;
-const TICK_MS: u32 = 60_000;
+const TICK_MS: u32 = 5_000;
 
 const HK_SAVE: i32 = 1;
 const HK_RECORD: i32 = 2;
@@ -112,6 +112,8 @@ struct State {
     app: App,
     overlay: Option<Overlay>,
     taskbar_created: u32,
+    /// The problem the tray icon shows, if any (see `App::problems`).
+    problem: Option<String>,
 }
 
 thread_local! {
@@ -157,6 +159,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
                 app,
                 overlay: None,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                problem: None,
             })
         });
         add_icon(hwnd)?;
@@ -176,6 +179,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        super::crash::exiting();
 
         // Close the overlay outside any STATE borrow (it may send messages).
         let overlay = with_state(|st| st.overlay.take()).flatten();
@@ -264,12 +268,18 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
 
+/// The stock warning icon while something is wrong, else the plain one.
+fn icon(problem: bool) -> windows::core::Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    unsafe { LoadIconW(None, if problem { IDI_WARNING } else { IDI_APPLICATION }) }
+}
+
 fn add_icon(hwnd: HWND) -> Result<()> {
+    let problem = with_state(|st| st.problem.is_some()).unwrap_or(false);
     unsafe {
         let mut nid = icon_data(hwnd);
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = LoadIconW(None, IDI_APPLICATION)?;
+        nid.hIcon = icon(problem)?;
         nid.szTip = wide(&tooltip());
         if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
             bail!("could not add the tray icon");
@@ -279,13 +289,40 @@ fn add_icon(hwnd: HWND) -> Result<()> {
 }
 
 fn tick(hwnd: HWND) {
-    if let Some(Some(notice)) = with_state(|st| st.app.tick()) {
-        notify(hwnd, "Replay buffer in RAM", &notice, true);
+    let Some((notes, problem, changed)) = with_state(|st| {
+        let notes = st.app.tick();
+        let problem = st.app.problems().into_iter().next();
+        let changed = problem != st.problem;
+        st.problem = problem.clone();
+        (notes, problem, changed)
+    }) else {
+        return;
+    };
+    for note in notes {
+        notify(hwnd, &note.title, &note.text, note.error);
+    }
+    if changed {
+        match &problem {
+            Some(p) => log::warn!("tray: showing a problem: {p}"),
+            None => log::info!("tray: no problems"),
+        }
+        unsafe {
+            let mut nid = icon_data(hwnd);
+            nid.uFlags = NIF_ICON | NIF_TIP;
+            if let Ok(h) = icon(problem.is_some()) {
+                nid.hIcon = h;
+            }
+            nid.szTip = wide(&tooltip());
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 }
 
 fn tooltip() -> String {
     with_state(|st| {
+        if let Some(p) = &st.problem {
+            return format!("rewind: {p}");
+        }
         let recording = st.app.is_recording();
         let h = &st.app.cfg.hotkeys;
         match (st.app.paused(), recording) {

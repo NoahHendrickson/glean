@@ -7,6 +7,7 @@ mod app;
 mod audio;
 mod capture;
 mod clock;
+mod crash;
 mod disk;
 mod game;
 mod http;
@@ -16,6 +17,7 @@ mod nvenc;
 mod nvenc_sys;
 mod overlay;
 mod paths;
+mod recording;
 mod thumbs;
 mod tray;
 mod updater;
@@ -59,12 +61,19 @@ pub fn run() -> Result<()> {
     let dirs = paths::Dirs::resolve()?;
     logger::init(&dirs.log_file);
     log::info!("rewind {} starting", env!("CARGO_PKG_VERSION"));
+    crash::install();
 
-    // Started by the previous version at the end of an update: it is
-    // exiting now, so wait for it to let go of the single-instance lock.
-    let after_update = std::env::args().skip(1).any(|a| a == crate::update::AFTER_UPDATE_ARG);
+    // Started by the previous version at the end of an update, or after a
+    // crash: that process is exiting now, so wait for it to let go of the
+    // single-instance lock.
+    let has_arg = |arg: &str| std::env::args().skip(1).any(|a| a == arg);
+    let after_update = has_arg(crate::update::AFTER_UPDATE_ARG);
+    let after_crash = has_arg(crash::AFTER_CRASH_ARG);
     let wait = if after_update {
         log::info!("started by an update; waiting for the previous version to exit");
+        Duration::from_secs(10)
+    } else if after_crash {
+        log::warn!("restarted after a crash; waiting for the crashed process to exit");
         Duration::from_secs(10)
     } else {
         Duration::ZERO
@@ -93,6 +102,9 @@ pub fn run() -> Result<()> {
     );
 
     let app = app::App::start(cfg, dirs)?;
+    if after_crash {
+        app.note("rewind restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
+    }
     let result = tray::run(app, after_update);
     log::info!("rewind stopped");
     result

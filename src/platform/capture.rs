@@ -4,6 +4,9 @@
 //! Protected content (DRM video, capture-excluded windows) comes through as
 //! black, and capture keeps running.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -34,6 +37,10 @@ pub struct Capture {
     size: SizeInt32,
     /// Whether a minimum frame interval is in effect (see `crate::pacing`).
     limited: bool,
+    /// Set by the item's `Closed` event.
+    closed: Arc<AtomicBool>,
+    /// The captured monitor's device name, e.g. `\\.\DISPLAY1`.
+    device: Option<String>,
 }
 
 pub struct Frame {
@@ -110,14 +117,28 @@ impl Capture {
                 false
             }
         };
-        // The item closes if the monitor disappears; the video thread sees
-        // frames stop and restarts capture.
-        let _ = item.Closed(&TypedEventHandler::new(|_, _| {
-            log::warn!("capture item closed (monitor removed or mode change)");
+        // The item closes if the monitor goes away (unplugged, powered off,
+        // a display mode change). No more frames come after that, so the
+        // video thread checks `is_closed` and restarts capture.
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        item.Closed(&TypedEventHandler::new(move |_, _| {
+            flag.store(true, Ordering::Release);
             Ok(())
-        }));
+        }))
+        .context("watching the capture item")?;
         session.StartCapture()?;
-        Ok(Self { _item: item, pool, session, winrt_device, size, limited })
+        Ok(Self { _item: item, pool, session, winrt_device, size, limited, closed, device: device_name(monitor) })
+    }
+
+    /// Whether the monitor went away. Capture must be started again.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// The device name of the monitor being captured.
+    pub fn device(&self) -> Option<&str> {
+        self.device.as_deref()
     }
 
     /// Whether a minimum frame interval is in effect.
@@ -153,6 +174,20 @@ impl Capture {
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
         Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, _frame: frame }))
+    }
+}
+
+/// The monitor's device name (`\\.\DISPLAY1`), which stays the same while
+/// its handle can change when displays are reconfigured.
+pub fn device_name(monitor: HMONITOR) -> Option<String> {
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut _).as_bool() {
+            return None;
+        }
+        let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+        Some(String::from_utf16_lossy(&info.szDevice[..len]))
     }
 }
 
