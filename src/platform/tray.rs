@@ -37,7 +37,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 use super::app::{self, App, SaveResult};
 use super::overlay::{Action, Model, Overlay, clip_detail, show_notice};
 use super::updater;
-use crate::config::{Hotkey, Key};
+use crate::config::{Hotkey, Key, NoticeCorner};
 use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -314,15 +314,17 @@ fn remove_icon(hwnd: HWND) {
 }
 
 /// Tells the user something without sound and without taking focus: as a
-/// card on a monitor that isn't recorded and has no fullscreen window
-/// (see `overlay::notice`). With no such monitor, a tray notification, but
+/// card in the chosen corner of a monitor that isn't recorded and has no
+/// fullscreen window (see `overlay::notice`). With the card off or no such
+/// monitor, a tray notification, but
 /// only when nothing is fullscreen, so it never draws over a game; over a
 /// game it is only logged (the overlay still shows the result).
 fn notify(hwnd: HWND, title: &str, text: &str, error: bool) {
-    let index = with_state(|st| st.app.cfg.video.monitor).unwrap_or(0);
+    let (index, corner) = with_state(|st| (st.app.cfg.video.monitor, st.app.cfg.notice_corner()))
+        .unwrap_or((0, Ok(NoticeCorner::DEFAULT)));
     let recorded = super::capture::monitor(index);
     let busy = super::game::fullscreen_monitor();
-    if show_notice(recorded, busy, title, text, error) {
+    if show_notice(recorded, busy, corner.unwrap_or(NoticeCorner::DEFAULT), title, text, error) {
         return;
     }
     if busy.is_none() {

@@ -16,6 +16,7 @@ pub struct Config {
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
     pub output: OutputConfig,
+    pub notice: NoticeConfig,
     pub updates: UpdatesConfig,
 }
 
@@ -200,6 +201,43 @@ pub struct OutputConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
+pub struct NoticeConfig {
+    /// Where the "Clip saved" card appears on a monitor that isn't
+    /// recorded: "bottom_left" (the default), "bottom_right", "top_left",
+    /// "top_right", or "off" for no card (then a tray notification, only
+    /// while nothing is fullscreen).
+    pub corner: String,
+}
+
+/// Where the notice card goes (`notice.corner`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeCorner {
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+    Off,
+}
+
+impl NoticeCorner {
+    pub const ALL: [NoticeCorner; 5] =
+        [NoticeCorner::BottomLeft, NoticeCorner::BottomRight, NoticeCorner::TopLeft, NoticeCorner::TopRight, NoticeCorner::Off];
+    pub const DEFAULT: NoticeCorner = NoticeCorner::BottomLeft;
+
+    /// The value written to rewind.toml.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoticeCorner::BottomLeft => "bottom_left",
+            NoticeCorner::BottomRight => "bottom_right",
+            NoticeCorner::TopLeft => "top_left",
+            NoticeCorner::TopRight => "top_right",
+            NoticeCorner::Off => "off",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct UpdatesConfig {
     /// Look for a new version about 30 s after startup and then once a day.
     /// Updates are only ever installed when you click "Update".
@@ -247,6 +285,12 @@ impl Default for OutputConfig {
     }
 }
 
+impl Default for NoticeConfig {
+    fn default() -> Self {
+        Self { corner: NoticeCorner::DEFAULT.as_str().into() }
+    }
+}
+
 impl Default for UpdatesConfig {
     fn default() -> Self {
         Self { check_automatically: true }
@@ -290,6 +334,7 @@ impl Config {
         self.storage()?;
         self.clip_layout()?;
         self.recording_layout()?;
+        self.notice_corner()?;
         if self.replay.max_ram_mb != 0 && self.replay.max_ram_mb < 64 {
             bail!("replay.max_ram_mb must be 0 (automatic) or at least 64");
         }
@@ -306,11 +351,11 @@ impl Config {
     }
 
     /// Whether going from these settings to `new` means restarting capture
-    /// (and clearing the replay buffer). Only the update settings can
-    /// change without a restart.
+    /// (and clearing the replay buffer). Only the update and notice
+    /// settings can change without a restart.
     pub fn needs_capture_restart(&self, new: &Config) -> bool {
-        let same_but_updates = Config { updates: self.updates.clone(), ..new.clone() };
-        same_but_updates != *self
+        let same_otherwise = Config { updates: self.updates.clone(), notice: self.notice.clone(), ..new.clone() };
+        same_otherwise != *self
     }
 
     pub fn codec(&self) -> Result<VideoCodec> {
@@ -327,6 +372,17 @@ impl Config {
             "disk" => Ok(ReplayStorage::Disk),
             "memory" => Ok(ReplayStorage::Memory),
             other => bail!("replay.storage must be \"disk\" or \"memory\", got {other:?}"),
+        }
+    }
+
+    pub fn notice_corner(&self) -> Result<NoticeCorner> {
+        let lower = self.notice.corner.to_ascii_lowercase();
+        match NoticeCorner::ALL.into_iter().find(|c| c.as_str() == lower) {
+            Some(c) => Ok(c),
+            None => bail!(
+                "notice.corner must be \"bottom_left\", \"bottom_right\", \"top_left\", \"top_right\" or \"off\", got {:?}",
+                self.notice.corner
+            ),
         }
     }
 
@@ -610,6 +666,19 @@ mod tests {
         let mut faster = off.clone();
         faster.video.fps = 60;
         assert!(base.needs_capture_restart(&faster));
+    }
+
+    #[test]
+    fn notice_corner() {
+        // Bottom left by default, and older files without the section load.
+        assert_eq!(Config::default().notice_corner().unwrap(), NoticeCorner::BottomLeft);
+        assert_eq!(Config::from_toml("[video]\nfps = 60\n").unwrap().notice_corner().unwrap(), NoticeCorner::BottomLeft);
+        let top = Config::from_toml("[notice]\ncorner = \"top_right\"\n").unwrap();
+        assert_eq!(top.notice_corner().unwrap(), NoticeCorner::TopRight);
+        assert_eq!(Config::from_toml(&top.to_toml()).unwrap(), top);
+        assert!(Config::from_toml("[notice]\ncorner = \"middle\"\n").is_err());
+        // Moving the card doesn't restart capture.
+        assert!(!Config::default().needs_capture_restart(&top));
     }
 
     #[test]

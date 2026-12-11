@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::config::{Config, Hotkey, ReplayStorage, TrackLayout};
+use crate::config::{Config, Hotkey, NoticeCorner, ReplayStorage, TrackLayout};
 
 use super::format::{self, Mods};
 use super::render::Text;
@@ -162,6 +162,8 @@ pub enum Select {
     ClipAudio,
     /// The audio track layout of recordings.
     RecordingAudio,
+    /// Where the "Clip saved" card goes.
+    Notice,
     Device(DeviceKind),
 }
 
@@ -177,6 +179,14 @@ const TRACK_CHOICES: [(TrackLayout, &str, &str); 4] = [
     (TrackLayout::MixSeparate, "Mix + separate", "mixed first, then each apart"),
 ];
 
+const NOTICE_CHOICES: [(NoticeCorner, &str, &str); 5] = [
+    (NoticeCorner::BottomLeft, "Bottom left", ""),
+    (NoticeCorner::BottomRight, "Bottom right", ""),
+    (NoticeCorner::TopLeft, "Top left", ""),
+    (NoticeCorner::TopRight, "Top right", ""),
+    (NoticeCorner::Off, "Off", "no card"),
+];
+
 /// One row in a dropdown's list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -190,8 +200,9 @@ impl Choice {
         Self { label: label.into(), detail: None }
     }
 
+    /// A choice from a table; an empty detail means none.
     fn detailed<T>(&(_, label, detail): &(T, &str, &str)) -> Self {
-        Self { label: label.into(), detail: Some(detail.into()) }
+        Self { label: label.into(), detail: (!detail.is_empty()).then(|| detail.into()) }
     }
 }
 
@@ -382,6 +393,7 @@ impl Panel {
         match select {
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
             Select::ClipAudio | Select::RecordingAudio => TRACK_CHOICES.iter().map(Choice::detailed).collect(),
+            Select::Notice => NOTICE_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Device(kind) => self.device_options(kind).into_iter().map(|o| Choice::new(o.label)).collect(),
         }
     }
@@ -400,6 +412,10 @@ impl Panel {
             }
             Select::ClipAudio => layout(cfg.clip_layout(), TrackLayout::CLIP_DEFAULT),
             Select::RecordingAudio => layout(cfg.recording_layout(), TrackLayout::RECORDING_DEFAULT),
+            Select::Notice => {
+                let corner = cfg.notice_corner().unwrap_or(NoticeCorner::DEFAULT);
+                NOTICE_CHOICES.iter().position(|c| c.0 == corner)
+            }
             Select::Device(kind) => Some(self.device_selected(kind, &self.device_options(kind))),
         }
     }
@@ -468,6 +484,11 @@ impl Panel {
                         Select::ClipAudio => c.audio.clip_tracks = value,
                         _ => c.audio.recording_tracks = value,
                     });
+                }
+            }
+            Select::Notice => {
+                if let Some(&(corner, ..)) = NOTICE_CHOICES.get(index) {
+                    self.edit(|c| c.notice.corner = corner.as_str().into());
                 }
             }
             Select::Device(kind) => {
@@ -1194,6 +1215,16 @@ mod tests {
         assert_eq!(p.settings().recording_layout().unwrap(), TrackLayout::Two);
         assert_eq!(p.select_label(Select::RecordingAudio), "Two tracks");
         assert_eq!(p.choices(Select::ClipAudio)[3].detail.as_deref(), Some("mixed first, then each apart"));
+    }
+
+    #[test]
+    fn notice_corner_dropdown() {
+        let mut p = panel(Config::default());
+        assert_eq!(p.select_label(Select::Notice), "Bottom left");
+        assert_eq!(p.choices(Select::Notice)[0].detail, None);
+        p.activate(Id::Choice(Select::Notice, 3));
+        assert_eq!(p.settings().notice_corner().unwrap(), NoticeCorner::TopRight);
+        assert_eq!(p.select_label(Select::Notice), "Top right");
     }
 
     #[test]

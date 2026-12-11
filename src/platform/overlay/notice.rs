@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 use super::format;
+use crate::config::NoticeCorner;
 use super::render::{EndResult, Renderer};
 use super::theme::{self, Align, Color, Font, Rect};
 use super::ui::{apply_dwm_style, monitor_dpi};
@@ -43,7 +44,7 @@ const TIMER_HIDE: usize = 1;
 const SHOW_MS: u32 = 3_000;
 const SHOW_ERROR_MS: u32 = 8_000;
 
-/// The card's size and inset from the work area's bottom-right corner, in DIPs.
+/// The card's size and inset from the work area's corner, in DIPs.
 const WIDTH: f32 = 360.0;
 const HEIGHT: f32 = 68.0;
 const MARGIN: f32 = 24.0;
@@ -72,14 +73,24 @@ pub fn clip_detail(path: &Path) -> String {
     }
 }
 
-/// Shows a notice on a monitor other than `recorded` and the one a
-/// fullscreen window covers (`busy`), replacing any notice already up.
-/// Returns false, showing nothing, when there is no such monitor or the
-/// window can't be made.
-pub fn show_notice(recorded: HMONITOR, busy: Option<HMONITOR>, title: &str, detail: &str, error: bool) -> bool {
+/// Shows a notice in `corner` of a monitor other than `recorded` and the
+/// one a fullscreen window covers (`busy`), replacing any notice already
+/// up. Returns false, showing nothing, when the corner is `Off`, there is
+/// no such monitor, or the window can't be made.
+pub fn show_notice(
+    recorded: HMONITOR,
+    busy: Option<HMONITOR>,
+    corner: NoticeCorner,
+    title: &str,
+    detail: &str,
+    error: bool,
+) -> bool {
     hide_notice();
+    if corner == NoticeCorner::Off {
+        return false;
+    }
     let Some(monitor) = free_monitor(recorded, busy) else { return false };
-    match create(monitor, title, detail, error) {
+    match create(monitor, corner, title, detail, error) {
         Ok(()) => true,
         Err(e) => {
             log::warn!("notice: {e:#}");
@@ -115,7 +126,7 @@ fn free_monitor(recorded: HMONITOR, busy: Option<HMONITOR>) -> Option<HMONITOR> 
     list.into_iter().find(|&m| m != recorded && Some(m) != busy)
 }
 
-fn create(monitor: HMONITOR, title: &str, detail: &str, error: bool) -> anyhow::Result<()> {
+fn create(monitor: HMONITOR, corner: NoticeCorner, title: &str, detail: &str, error: bool) -> anyhow::Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         register_class(instance)?;
@@ -124,7 +135,7 @@ fn create(monitor: HMONITOR, title: &str, detail: &str, error: bool) -> anyhow::
             anyhow::bail!("GetMonitorInfoW failed");
         }
         let dpi = monitor_dpi(monitor);
-        let r = card_rect(mi.rcWork, dpi);
+        let r = card_rect(mi.rcWork, dpi, corner);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS_NAME,
@@ -151,7 +162,7 @@ fn create(monitor: HMONITOR, title: &str, detail: &str, error: bool) -> anyhow::
                 return Err(e);
             }
         };
-        let r = card_rect(mi.rcWork, dpi);
+        let r = card_rect(mi.rcWork, dpi, corner);
         NOTICE.with(|n| {
             *n.borrow_mut() =
                 Some(Notice { hwnd, renderer, error, title: title.to_string(), detail: detail.to_string() })
@@ -172,17 +183,23 @@ fn create(monitor: HMONITOR, title: &str, detail: &str, error: bool) -> anyhow::
     Ok(())
 }
 
-/// The card's rectangle in pixels, in the bottom-right corner of the work
-/// area (that monitor's taskbar is visible, since no fullscreen window
-/// covers it).
-fn card_rect(work: RECT, dpi: u32) -> RECT {
+/// The card's rectangle in pixels, in `corner` of the work area (that
+/// monitor's taskbar is visible, since no fullscreen window covers it, so
+/// the card keeps clear of it).
+fn card_rect(work: RECT, dpi: u32, corner: NoticeCorner) -> RECT {
     let scale = dpi as f32 / 96.0;
     let w = (WIDTH * scale).round() as i32;
     let h = (HEIGHT * scale).round() as i32;
     let m = (MARGIN * scale).round() as i32;
-    let right = work.right - m;
-    let bottom = work.bottom - m;
-    RECT { left: right - w, top: bottom - h, right, bottom }
+    let left = match corner {
+        NoticeCorner::BottomLeft | NoticeCorner::TopLeft => work.left + m,
+        _ => work.right - m - w,
+    };
+    let top = match corner {
+        NoticeCorner::TopLeft | NoticeCorner::TopRight => work.top + m,
+        _ => work.bottom - m - h,
+    };
+    RECT { left, top, right: left + w, bottom: top + h }
 }
 
 fn register_class(instance: HINSTANCE) -> anyhow::Result<()> {
