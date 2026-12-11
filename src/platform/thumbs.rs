@@ -3,7 +3,9 @@
 //!
 //! The GPU copy is issued on one tick and read back on a later tick (map
 //! with DO_NOT_WAIT), so taking a thumbnail never stalls the video thread
-//! waiting for the GPU.
+//! waiting for the GPU. The video thread only copies the pixels out and
+//! unmaps; scaling and JPEG encoding (tens of ms) run on a short-lived
+//! background thread.
 
 use std::path::PathBuf;
 
@@ -16,7 +18,10 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
     IWICImagingFactory, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::IPropertyBag2};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    StructuredStorage::IPropertyBag2,
+};
 use windows::core::HSTRING;
 
 const THUMB_WIDTH: u32 = 480;
@@ -67,14 +72,34 @@ impl Thumbnailer {
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { staging.GetDesc(&mut desc) };
-        let result = unsafe {
-            let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, (mapped.RowPitch * desc.Height) as usize);
-            save_jpeg(bytes, desc.Width, desc.Height, mapped.RowPitch, &path)
-        };
-        unsafe { context.Unmap(&staging, 0) };
-        match result {
-            Ok(()) => log::info!("thumbnail {}", path.display()),
-            Err(e) => log::warn!("thumbnail failed: {e:#}"),
+        // Copy the rows out tightly packed and unmap at once: a few ms for
+        // a 1440p frame, against the 20-80 ms that scaling and encoding take.
+        let (width, height) = (desc.Width, desc.Height);
+        let row = width as usize * 4;
+        let mut pixels = Vec::with_capacity(row * height as usize);
+        unsafe {
+            for y in 0..height as usize {
+                let src = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(src, row));
+            }
+            context.Unmap(&staging, 0);
+        }
+        drop(staging);
+        let spawned = std::thread::Builder::new().name("thumbnail".into()).spawn(move || {
+            super::background_thread();
+            // WIC needs COM; the thread's own apartment, like the audio thread's.
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let result = save_jpeg(&pixels, width, height, row as u32, &path);
+            if com {
+                unsafe { CoUninitialize() };
+            }
+            match result {
+                Ok(()) => log::info!("thumbnail {}", path.display()),
+                Err(e) => log::warn!("thumbnail failed: {e:#}"),
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("thumbnail failed: starting a thread: {e}");
         }
     }
 }
