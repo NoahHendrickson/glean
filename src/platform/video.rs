@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +37,10 @@ use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
 use crate::pacing::{RateGuard, Verdict};
 use crate::replay::ReplayBuffer;
 
+/// How many packets a recording's writer may fall behind before the
+/// recording ends: about 45 s at 120 fps with five audio tracks.
+pub const TAP_QUEUE: usize = 16_384;
+
 pub struct Shared {
     /// The replay buffer, in RAM or on the SSD.
     pub ring: Mutex<ReplayBuffer>,
@@ -50,8 +54,12 @@ pub struct Shared {
     pub stop: AtomicBool,
     /// Replay buffer paused (a full recording keeps running regardless).
     pub paused: AtomicBool,
-    /// While a full recording runs, every packet is also sent here.
-    tap: Mutex<Option<Sender<Packet>>>,
+    /// While a full recording runs, every packet is also sent here. The
+    /// queue is bounded (`TAP_QUEUE`): a writer that falls that far behind
+    /// ends the recording rather than filling RAM.
+    tap: Mutex<Option<SyncSender<Packet>>>,
+    /// Why the capture side ended the recording, if it did.
+    tap_ended: Mutex<Option<&'static str>>,
     /// Ask the encoder for a keyframe now (a recording starts on one).
     pub force_keyframe: AtomicBool,
     /// Write a thumbnail of the next frame to this path.
@@ -68,6 +76,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             tap: Mutex::new(None),
+            tap_ended: Mutex::new(None),
             force_keyframe: AtomicBool::new(false),
             thumbnail: Mutex::new(None),
             health: Health::default(),
@@ -77,7 +86,7 @@ impl Shared {
     /// The recording tap. A writer can only ever be set or taken here, so
     /// a lock poisoned by a panicking thread is still safe to use, and
     /// stopping a crashed engine must not panic.
-    fn tap(&self) -> std::sync::MutexGuard<'_, Option<Sender<Packet>>> {
+    fn tap(&self) -> std::sync::MutexGuard<'_, Option<SyncSender<Packet>>> {
         self.tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -85,7 +94,8 @@ impl Shared {
         self.tap().is_some()
     }
 
-    pub fn set_tap(&self, tx: Sender<Packet>) {
+    pub fn set_tap(&self, tx: SyncSender<Packet>) {
+        *self.tap_ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self.tap() = Some(tx);
     }
 
@@ -93,6 +103,21 @@ impl Shared {
     /// writer's loop. Returns whether one ran.
     pub fn take_tap(&self) -> bool {
         self.tap().take().is_some()
+    }
+
+    /// Ends the recording from the capture side, saying why (for the
+    /// user). Returns whether one ran.
+    pub fn end_tap(&self, why: &'static str) -> bool {
+        let ended = self.take_tap();
+        if ended {
+            *self.tap_ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why);
+        }
+        ended
+    }
+
+    /// Why the capture side ended the last recording, if it did.
+    pub fn tap_end_reason(&self) -> Option<&'static str> {
+        *self.tap_ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether capture should run at all (buffer on, or a recording going).
@@ -112,11 +137,17 @@ impl Shared {
     pub fn push_to(&self, packet: Packet, to_ring: bool, to_tap: bool) {
         if to_tap {
             let mut tap = self.tap();
-            // A failed send means the writer stopped (write error): end the recording.
-            if let Some(tx) = &*tap
-                && tx.send(packet.clone()).is_err()
-            {
-                *tap = None;
+            match tap.as_ref().map(|tx| tx.try_send(packet.clone())) {
+                // The writer stopped (a write error, or the drive is nearly
+                // full) and says why itself.
+                Some(Err(TrySendError::Disconnected(_))) => *tap = None,
+                Some(Err(TrySendError::Full(_))) => {
+                    *tap = None;
+                    log::error!("recording: the writer fell {TAP_QUEUE} packets behind; ending the recording");
+                    *self.tap_ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some("The drive couldn't keep up with the recording");
+                }
+                _ => {}
             }
         }
         if to_ring && !self.paused.load(Ordering::Relaxed) {
@@ -228,7 +259,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
             log::error!("video pipeline stopped (attempt {failures}): {error}");
         }
         // The restarted encoder may differ, so a recording can't continue.
-        if shared.take_tap() {
+        if shared.end_tap("Capture restarted") {
             log::warn!("recording ended because capture restarted");
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -274,6 +305,11 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         // another stood in as primary), capture the right one again.
         ticks += 1;
         if ticks.is_multiple_of(2 * fps as u64) {
+            // A GPU reset (driver crash or update) can leave capture
+            // handing over nothing while NVENC carries on with the old image.
+            if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
+                bail!("the GPU was reset ({e})");
+            }
             let wanted = device_name(monitor(cfg.video.monitor));
             if wanted.is_some() && wanted.as_deref() != capture.device() {
                 bail!(
@@ -335,7 +371,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     *shared.video.lock().unwrap() = None;
                 }
                 // A recording can't change resolution mid-file: end it.
-                if shared.take_tap() {
+                if shared.end_tap("The screen resolution changed") {
                     log::warn!("resolution changed; the recording in progress was ended");
                 }
                 encoder = Some(enc);

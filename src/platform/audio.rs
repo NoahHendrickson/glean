@@ -37,7 +37,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, EDataFlow, IActivateAudioInterfaceAsyncOperation,
@@ -72,6 +72,10 @@ const FRAME_HNS: i64 = FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
 /// `MARGIN_HNS` (about one 21 ms AAC frame a pass), and the 200 ms WASAPI
 /// buffers hold ten passes' worth.
 const TICK: Duration = Duration::from_millis(20);
+/// The most audio frames one pass encodes to catch up (about 2 s). A longer
+/// backlog (the PC slept, or the thread was starved) is skipped, as the
+/// video loop skips ahead, instead of encoding all of it at once.
+const MAX_CATCH_UP: i64 = 2 * SAMPLE_RATE as i64 / FRAME;
 
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -164,17 +168,24 @@ impl Source {
             };
             let done = CreateEventW(None, false, false, None)?;
             let handler: IActivateAudioInterfaceCompletionHandler = Completion { done: done.0 as isize }.into();
-            let op = ActivateAudioInterfaceAsync(
+            let op = match ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
                 Some(&var as *const _ as *const _),
                 &handler,
-            )?;
-            let waited = WaitForSingleObject(done, 5000);
-            let _ = CloseHandle(done);
-            if waited != WAIT_OBJECT_0 {
+            ) {
+                Ok(op) => op,
+                Err(e) => {
+                    let _ = CloseHandle(done);
+                    return Err(e.into());
+                }
+            };
+            if WaitForSingleObject(done, 5000) != WAIT_OBJECT_0 {
+                // The completion may still signal the event later, so it
+                // stays open: one handle, only after this rare timeout.
                 return Err(anyhow!("process loopback activation timed out"));
             }
+            let _ = CloseHandle(done);
             let mut hr = windows::core::HRESULT(0);
             let mut unknown: Option<IUnknown> = None;
             op.GetActivateResult(&mut hr, &mut unknown)?;
@@ -201,10 +212,18 @@ impl Source {
                 let mut qpc = 0u64;
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 let n = frames as usize * CHANNELS as usize;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    timeline.push(qpc as i64, &vec![0i16; n]);
+                let zeros;
+                let samples: &[i16] = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    zeros = vec![0i16; n];
+                    &zeros
                 } else {
-                    timeline.push(qpc as i64, std::slice::from_raw_parts(data as *const i16, n));
+                    std::slice::from_raw_parts(data as *const i16, n)
+                };
+                if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+                    // The timestamp can't be trusted: carry on from the last samples.
+                    timeline.append(samples);
+                } else {
+                    timeline.push(qpc as i64, samples);
                 }
                 self.capture.ReleaseBuffer(frames)?;
             }
@@ -742,7 +761,17 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             }
         }
         let target = (until as i128 * SAMPLE_RATE as i128 / HNS_PER_SECOND as i128) as i64 / FRAME;
-        let start = *next_k.get_or_insert(target);
+        let mut start = *next_k.get_or_insert(target);
+        if target - start > MAX_CATCH_UP {
+            log::warn!(
+                "audio: skipped {:.1} s of audio after a stall (sleep, or the thread was held up)",
+                (target - start) as f64 * FRAME as f64 / SAMPLE_RATE as f64
+            );
+            for (input, _) in &mut inputs {
+                input.timeline.discard_before(target);
+            }
+            start = target;
+        }
         if !shared.active() {
             // Nothing is being kept: drop captured audio so it can't pile up.
             for (input, _) in &mut inputs {
@@ -767,7 +796,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             } else {
                 Vec::new()
             };
-            let pts = k * FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
+            let pts = (k as i128 * FRAME as i128 * HNS_PER_SECOND as i128 / SAMPLE_RATE as i128) as i64;
 
             for out in always.iter_mut().chain(for_recording.iter_mut()) {
                 let pcm: &[i16] = match out.stream {

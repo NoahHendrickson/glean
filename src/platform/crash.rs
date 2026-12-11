@@ -20,7 +20,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Recovery::{RESTART_NO_PATCH, RESTART_NO_REBOOT, RegisterApplicationRestart};
+use windows::Win32::System::Recovery::{
+    RESTART_NO_PATCH, RESTART_NO_REBOOT, RegisterApplicationRestart, UnregisterApplicationRestart,
+};
 use windows::core::HSTRING;
 
 /// The argument a restarted rewind gets: wait for the crashed one to exit.
@@ -33,9 +35,11 @@ static STARTED: OnceLock<Instant> = OnceLock::new();
 /// Set once rewind is quitting on purpose: a panic then doesn't restart it.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
-/// rewind is quitting (Exit, or an update): don't restart after this.
+/// rewind is quitting (Exit, or an update): don't restart after this,
+/// whether shutting down panics or crashes outright.
 pub fn exiting() {
     EXITING.store(true, Ordering::SeqCst);
+    let _ = unsafe { UnregisterApplicationRestart() };
 }
 
 /// Installs the panic hook and registers with Windows for a restart. Call

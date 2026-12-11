@@ -27,6 +27,10 @@ pub const FRAME: i64 = 1024;
 const DISCONTINUITY_HNS: i64 = 20 * HNS_PER_SECOND / 1000;
 /// Drift below this is left alone (jitter).
 const DRIFT_DEADBAND_HNS: i64 = HNS_PER_SECOND / 1000;
+/// A gap longer than this (the PC slept, or a bad timestamp) isn't filled
+/// with silence: the timeline starts again where the new samples are.
+/// Filling 8 hours of sleep would take gigabytes.
+const MAX_FILL_HNS: i64 = HNS_PER_SECOND;
 
 pub struct Timeline {
     rate: i64,
@@ -122,7 +126,9 @@ impl Timeline {
         };
         let diff = self.to_hns(idx - pos); // + means the buffer starts after our write head
         let mut skip = 0usize;
-        if diff > DISCONTINUITY_HNS {
+        if diff > MAX_FILL_HNS {
+            self.start_at(idx);
+        } else if diff > DISCONTINUITY_HNS {
             self.push_silence((idx - pos) as usize);
         } else if diff < -DISCONTINUITY_HNS {
             skip = ((pos - idx) as usize).min(n);
@@ -151,8 +157,18 @@ impl Timeline {
         let idx = self.to_index(hns);
         match self.write_pos() {
             None => self.start_at(idx),
+            Some(pos) if self.to_hns(idx - pos) > MAX_FILL_HNS => self.start_at(idx),
             Some(pos) if idx > pos => self.push_silence((idx - pos) as usize),
             _ => {}
+        }
+    }
+
+    /// Add samples right after the last ones, for a buffer whose timestamp
+    /// Windows flagged as wrong. Dropped if nothing has been placed yet.
+    pub fn append(&mut self, samples: &[i16]) {
+        if self.buf_start.is_some() {
+            let n = samples.len() / self.channels;
+            self.buf.extend(&samples[..n * self.channels]);
         }
     }
 
@@ -246,6 +262,37 @@ mod tests {
         assert!(frames[1].samples.iter().all(|&s| s == 0));
         // A gap is normal (loopback sends nothing while nothing plays).
         assert_eq!(t.take_stats(), TimelineStats::default());
+    }
+
+    #[test]
+    fn a_long_gap_starts_over_instead_of_filling() {
+        let mut t = Timeline::new(RATE, 2);
+        t.push(hns(0), &ramp(1, 1024));
+        // Eight hours later (the PC slept): no 8 hours of silence.
+        let later = 8 * 3600 * RATE as i64;
+        t.advance_to(hns(later));
+        assert!(t.buf.len() < 2 * 2048, "{} samples buffered", t.buf.len());
+        assert_eq!(t.write_pos(), Some(later));
+        // Samples after a long gap start a new run too.
+        let much_later = later + 10 * RATE as i64;
+        t.push(hns(much_later), &ramp(1, 1024));
+        assert_eq!(t.write_pos(), Some(much_later + 1024));
+        assert!(t.buf.len() < 2 * 4096);
+        // A gap under a second is still filled, so it stays in place.
+        let mut t = Timeline::new(RATE, 2);
+        t.push(hns(0), &ramp(1, 1024));
+        t.advance_to(hns(1024 + RATE as i64 / 2));
+        assert_eq!(t.write_pos(), Some(1024 + RATE as i64 / 2));
+    }
+
+    #[test]
+    fn append_continues_at_the_write_head() {
+        let mut t = Timeline::new(RATE, 2);
+        t.append(&ramp(1, 100));
+        assert_eq!(t.write_pos(), None, "nothing placed yet: dropped");
+        t.push(hns(0), &ramp(1, 1000));
+        t.append(&ramp(1, 24));
+        assert_eq!(t.write_pos(), Some(1024));
     }
 
     #[test]

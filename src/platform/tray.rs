@@ -289,17 +289,22 @@ fn add_icon(hwnd: HWND) -> Result<()> {
 }
 
 fn tick(hwnd: HWND) {
-    let Some((notes, problem, changed)) = with_state(|st| {
+    let Some((notes, problem, changed, recording_ended)) = with_state(|st| {
+        let was_recording = st.app.has_recording();
         let notes = st.app.tick();
         let problem = st.app.problems().into_iter().next();
         let changed = problem != st.problem;
         st.problem = problem.clone();
-        (notes, problem, changed)
+        (notes, problem, changed, was_recording && !st.app.has_recording())
     }) else {
         return;
     };
     for note in notes {
         notify(hwnd, &note.title, &note.text, note.error);
+    }
+    // A recording that ended on its own: the tooltip still says recording.
+    if recording_ended && !changed {
+        update_tip(hwnd);
     }
     if changed {
         match &problem {
@@ -400,7 +405,13 @@ fn save_clip(hwnd: HWND) {
 fn toggle_recording(hwnd: HWND) {
     match with_state(|st| (st.app.has_recording(), st.app.toggle_recording())) {
         Some((_, Ok(started))) => {
-            notify(hwnd, if started { "Recording started" } else { "Recording saved" }, "", false);
+            // A balloon with no text never shows, so each has a line.
+            let (title, text) = if started {
+                ("Recording started", "Press the record hotkey again to stop.")
+            } else {
+                ("Recording saved", "It's in the clips folder.")
+            };
+            notify(hwnd, title, text, false);
         }
         Some((was_recording, Err(e))) => {
             let title = if was_recording { "Recording failed" } else { "Couldn't start recording" };

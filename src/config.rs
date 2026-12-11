@@ -376,6 +376,23 @@ impl Config {
         }
         let keys = [&self.hotkeys.save_clip, &self.hotkeys.record, &self.hotkeys.overlay];
         let parsed: Vec<Hotkey> = keys.iter().map(|k| Hotkey::parse(k)).collect::<Result<_>>()?;
+        // The overlay's rules, also for a hand-edited file: a global hotkey
+        // takes its key from every app.
+        for (text, hk) in keys.iter().zip(&parsed) {
+            let mods = hk.ctrl || hk.alt || hk.shift || hk.win;
+            if matches!(hk.key, Key::Char(_)) && !mods {
+                bail!("hotkey {text:?} needs Ctrl, Alt or Shift: a bare letter or digit would be taken from every app");
+            }
+            if hk.key == Key::F(4) && hk.alt && !hk.ctrl && !hk.shift && !hk.win {
+                bail!("hotkey {text:?}: Alt+F4 closes windows");
+            }
+        }
+        if !folder_is_absolute(&self.output.folder) {
+            bail!(
+                "output.folder must be a full path like C:\\Users\\you\\Videos\\rewind or %USERPROFILE%\\Videos\\rewind, got {:?}",
+                self.output.folder
+            );
+        }
         for i in 0..parsed.len() {
             for j in i + 1..parsed.len() {
                 if parsed[i] == parsed[j] {
@@ -564,6 +581,16 @@ impl Hotkey {
     }
 }
 
+/// A Windows path that doesn't depend on the working directory: `C:\...`,
+/// `\\server\...`, or one starting with an environment variable.
+fn folder_is_absolute(folder: &str) -> bool {
+    let f = folder.trim();
+    let b = f.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || f.starts_with("\\\\")
+        || (f.starts_with('%') && f[1..].contains('%'))
+}
+
 fn parse_key(k: &str) -> Result<Key> {
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
         && (1..=24).contains(&n) {
@@ -719,6 +746,24 @@ mod tests {
         let mut faster = off.clone();
         faster.video.fps = 60;
         assert!(base.needs_capture_restart(&faster));
+        // Hand-edited files follow the overlay's hotkey rules, and the clips
+        // folder must be a full path.
+        for (key, ok) in [("S", false), ("5", false), ("Alt+F4", false), ("F10", true), ("Alt+S", true), ("Ctrl+Alt+F4", true)] {
+            let mut c = base.clone();
+            c.hotkeys.save_clip = key.into();
+            assert_eq!(c.validate().is_ok(), ok, "{key}");
+        }
+        for (folder, ok) in [
+            ("", false),
+            ("clips", false),
+            ("\\\\nas\\clips", true),
+            ("D:\\Clips", true),
+            ("%USERPROFILE%\\Videos\\rewind", true),
+        ] {
+            let mut c = base.clone();
+            c.output.folder = folder.into();
+            assert_eq!(c.validate().is_ok(), ok, "{folder:?}");
+        }
         // Nor do new hotkeys or a new clips folder: the buffer keeps running.
         let mut moved = base.clone();
         moved.hotkeys.save_clip = "Alt+F9".into();

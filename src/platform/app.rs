@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -15,7 +15,8 @@ use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
+    SHFileOperationW,
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -31,7 +32,7 @@ use super::video::Shared;
 use super::{audio, video};
 use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
-use crate::health::Counts;
+use crate::health::{Counter, Counts};
 use crate::media::{AudioParams, HNS_PER_SECOND};
 use crate::mux::mp4_duration;
 use crate::replay::{ReplayBuffer, write_clip};
@@ -47,6 +48,10 @@ const ENGINE_RETRY_EVERY: Duration = Duration::from_secs(60);
 /// straight away or show another card: capture is tried again every
 /// `ENGINE_RETRY_EVERY` instead, and the tray icon shows it's down.
 const CRASH_QUIET: Duration = Duration::from_secs(10 * 60);
+/// A video loop that hasn't ticked for this long is stuck. It ticks at the
+/// frame rate whenever it runs, paused or not; between failed restarts it
+/// doesn't, but a capture error is shown then instead.
+const STUCK_AFTER: Duration = Duration::from_secs(5);
 /// How long capture may take to deliver its first frame before the tray
 /// shows a problem.
 const START_GRACE: Duration = Duration::from_secs(15);
@@ -77,6 +82,9 @@ struct Engine {
     started: Instant,
     /// The health counters at the last health line.
     last_counts: Counts,
+    /// The video loop's tick count at the last `tick`, and when it last
+    /// moved: a loop that stops ticking is stuck.
+    ticks_seen: (u64, Instant),
 }
 
 /// An engine's SSD buffer: where its file goes and how big it is.
@@ -147,7 +155,17 @@ impl Engine {
                 std::thread::Builder::new().name("audio".into()).spawn(move || audio::run(cfg, shared, game, notices))?,
             );
         }
-        Ok(Self { shared, game, audio_notices, threads, disk, started: Instant::now(), last_counts: Counts::default() })
+        let now = Instant::now();
+        Ok(Self {
+            shared,
+            game,
+            audio_notices,
+            threads,
+            disk,
+            started: now,
+            last_counts: Counts::default(),
+            ticks_seen: (0, now),
+        })
     }
 
     /// Never panics, even after one of its threads did (a poisoned lock).
@@ -177,7 +195,7 @@ impl Engine {
     /// and hand it to the buffer, which switches over once it is full.
     fn retry_disk(&self, stats: &Arc<WriteStats>) {
         let Some(target) = self.disk.clone() else { return };
-        if !self.shared.ring.lock().unwrap().begin_disk_retry(Instant::now()) {
+        if !self.shared.ring.lock().unwrap_or_else(PoisonError::into_inner).begin_disk_retry(Instant::now()) {
             return;
         }
         let (shared, stats) = (self.shared.clone(), stats.clone());
@@ -186,8 +204,13 @@ impl Engine {
             // Held until the ring is installed or closed, so a capture
             // restart can't create the file meanwhile.
             let _creating = disk::creation_lock();
+            // Capture restarted while this thread waited: the new engine
+            // owns the file now, so don't create (and so delete) it.
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let result = target.open(&stats);
-            let mut buffer = shared.ring.lock().unwrap();
+            let mut buffer = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
             match result {
                 Ok((ring, _)) if shared.stop.load(Ordering::Relaxed) => {
                     drop(buffer);
@@ -198,7 +221,7 @@ impl Engine {
             }
         });
         if let Err(e) = spawned {
-            self.shared.ring.lock().unwrap().disk_retry_failed(&format!("starting a thread: {e}"), Instant::now());
+            self.shared.ring.lock().unwrap_or_else(PoisonError::into_inner).disk_retry_failed(&format!("starting a thread: {e}"), Instant::now());
         }
     }
 }
@@ -276,12 +299,20 @@ pub type SaveResult = Result<PathBuf, String>;
 impl App {
     pub fn start(cfg: Config, dirs: Dirs) -> Result<Self> {
         let output = PathBuf::from(paths::expand(&cfg.output.folder));
-        std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
+        // A clips folder on a drive that isn't there yet mustn't stop the
+        // replay buffer: saves try to create it again (`ensure_output`).
+        let folder_problem = std::fs::create_dir_all(&output).err().map(|e| {
+            log::error!("clips folder {}: {e}", output.display());
+            format!("The clips folder {} isn't available ({e}). Saves will fail until it is.", output.display())
+        });
         let write_stats = Arc::new(WriteStats::new(disk::day_key));
         let engine = Engine::start(&cfg, &dirs, &write_stats)?;
         let notice = replay_fit_notice(&cfg);
         let notes = Arc::new(Mutex::new(Vec::new()));
         recover_recordings(&output, notes.clone());
+        if let Some(problem) = folder_problem {
+            notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note::new("Clips folder missing", problem, true));
+        }
         Ok(Self {
             cfg,
             dirs,
@@ -320,6 +351,12 @@ impl App {
     pub fn tick(&mut self) -> Vec<Note> {
         self.watch();
         self.is_recording();
+        if let Some(engine) = &mut self.engine {
+            let ticks = engine.shared.health.counts().get(Counter::Ticks);
+            if ticks != engine.ticks_seen.0 {
+                engine.ticks_seen = (ticks, Instant::now());
+            }
+        }
         if let Some(engine) = &self.engine {
             engine.retry_disk(&self.write_stats);
         }
@@ -341,7 +378,7 @@ impl App {
                 self.buffer_mode(),
             );
         }
-        let notice = self.shared().and_then(|s| s.ring.lock().unwrap().notice().map(str::to_string));
+        let notice = self.shared().and_then(|s| s.ring.lock().unwrap_or_else(PoisonError::into_inner).notice().map(str::to_string));
         if self.last_buffer_notice.is_none()
             && let Some(n) = &notice
         {
@@ -357,7 +394,7 @@ impl App {
         if shared.paused.load(Ordering::Relaxed) {
             return "paused".into();
         }
-        match shared.ring.lock().unwrap().status() {
+        match shared.ring.lock().unwrap_or_else(PoisonError::into_inner).status() {
             st if st.on_disk => format!("on the SSD ({} MB file)", st.size_bytes / 1_000_000),
             st => format!("in RAM ({} MB used)", st.ram_bytes / 1_000_000),
         }
@@ -426,10 +463,13 @@ impl App {
             None => {}
             Some(engine) => {
                 let shared = &engine.shared;
+                let stuck = engine.ticks_seen.1.elapsed();
                 if let Some(error) = shared.health.capture_error() {
                     out.push(format!("Capture is restarting: {error}"));
+                } else if stuck >= STUCK_AFTER && engine.started.elapsed() >= START_GRACE {
+                    out.push(format!("Capture is stuck: the video loop hasn't run for {} s.", stuck.as_secs()));
                 } else if shared.active()
-                    && shared.video.lock().unwrap().is_none()
+                    && shared.video.lock().unwrap_or_else(PoisonError::into_inner).is_none()
                     && engine.started.elapsed() >= START_GRACE
                 {
                     out.push("Capture hasn't started: no frames from the monitor yet.".to_string());
@@ -437,7 +477,7 @@ impl App {
                 if let Some(why) = shared.health.audio_off() {
                     out.push(format!("Audio is off: {why}"));
                 }
-                if let Some(n) = shared.ring.lock().unwrap().notice() {
+                if let Some(n) = shared.ring.lock().unwrap_or_else(PoisonError::into_inner).notice() {
                     out.push(n.to_string());
                 }
                 out.extend(engine.audio_notices.lines());
@@ -464,7 +504,7 @@ impl App {
     }
 
     fn game_name(&self) -> String {
-        let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap().clone());
+        let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap_or_else(PoisonError::into_inner).clone());
         game.map(|g| g.name).unwrap_or_else(|| "Desktop".into())
     }
 
@@ -479,9 +519,16 @@ impl App {
             .collect()
     }
 
+    /// A new clip or recording's path, not used by any other file.
     fn new_path(&self, suffix: &str) -> PathBuf {
         let name = sanitize(&self.game_name());
-        self.output.join(format!("{name} {}{suffix}.mp4", paths::timestamp()))
+        recording::unique_path(&self.output, &format!("{name} {}{suffix}", paths::timestamp()))
+    }
+
+    /// Creates the clips folder if it's missing (its drive wasn't there at
+    /// startup, or it was deleted).
+    fn ensure_output(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.output).with_context(|| format!("creating clip folder {}", self.output.display()))
     }
 
     pub fn thumbnail_path(&self, clip: &Path) -> PathBuf {
@@ -497,9 +544,20 @@ impl App {
             return;
         };
         let seconds = self.cfg.replay.seconds as i64;
+        if let Err(e) = self.ensure_output() {
+            done(Err(format!("{e:#}")));
+            return;
+        }
         let path = self.new_path("");
+        // Reserve the name now, on this thread: the next save, even in the
+        // same second, then picks another.
+        let tmp = recording::part_path(&path);
+        if let Err(e) = std::fs::File::create_new(&tmp) {
+            done(Err(format!("creating {}: {e}", tmp.display())));
+            return;
+        }
         let audio = Self::audio_tracks(self.cfg.clip_layout().unwrap_or(TrackLayout::CLIP_DEFAULT));
-        *shared.thumbnail.lock().unwrap() = Some(self.thumbnail_path(&path));
+        *shared.thumbnail.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.thumbnail_path(&path));
         self.clip_cache = None;
         let in_flight = self.saves_in_flight.clone();
         in_flight.fetch_add(1, Ordering::SeqCst);
@@ -516,13 +574,12 @@ impl App {
             // Audio runs ~150 ms behind video (capture margin + encoder), so
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
-            let tmp = path.with_extension("mp4.part");
             let result = (|| -> Result<PathBuf> {
                 // Streamed: from the SSD each payload is read from the file
                 // as the MP4 needs it, from RAM it is written straight from
                 // the buffer. Capture keeps running. A read that races an
                 // overwrite starts the file over (`File::create` truncates).
-                let video = || shared.video.lock().unwrap().clone();
+                let video = || shared.video.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let out = write_clip(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, || {
                     let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
                     Ok(std::io::BufWriter::with_capacity(8 << 20, file))
@@ -562,13 +619,13 @@ impl App {
                     self.notice = Some(format!("Recording stopped: {text}"));
                     self.note("Recording stopped", text, true);
                 }
-                // Only the video thread ends a recording this way: capture
-                // restarted, or the resolution changed.
-                Some(Ok(saved)) => self.note(
-                    "Recording stopped",
-                    format!("Capture restarted or the resolution changed, so the recording ended. It was saved as {}.", file_name(&saved.path)),
-                    true,
-                ),
+                // The capture side ended it, and said why.
+                Some(Ok(saved)) => {
+                    let why = self.shared().and_then(|s| s.tap_end_reason()).unwrap_or("Capture restarted");
+                    let text = format!("{why}, so the recording ended. It was saved as {}.", file_name(&saved.path));
+                    self.notice = Some(format!("Recording stopped: {text}"));
+                    self.note("Recording stopped", text, true);
+                }
                 None => {}
             }
         }
@@ -600,16 +657,17 @@ impl App {
         let Some(shared) = self.shared().cloned() else {
             bail!("capture isn't running");
         };
-        let Some(video) = shared.video.lock().unwrap().clone() else {
+        let Some(video) = shared.video.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
             bail!("capture hasn't started yet");
         };
+        self.ensure_output()?;
         recording::check_space_to_start(&self.output)?;
         let path = self.new_path(" recording");
         let thumb = self.thumbnail_path(&path);
         let audio = Self::audio_tracks(self.cfg.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT));
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(video::TAP_QUEUE);
         let writer = recording::start_writer(path, video, audio, rx)?;
-        *shared.thumbnail.lock().unwrap() = Some(thumb);
+        *shared.thumbnail.lock().unwrap_or_else(PoisonError::into_inner) = Some(thumb);
         // Tap first, then the keyframe request, so the forced keyframe can't
         // be encoded before the recording receives packets.
         shared.set_tap(tx);
@@ -641,7 +699,7 @@ impl App {
         let Some(shared) = self.shared() else { return };
         shared.paused.store(paused, Ordering::Relaxed);
         if paused {
-            shared.ring.lock().unwrap().clear();
+            shared.ring.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
         log::info!("replay {}", if paused { "paused" } else { "resumed" });
     }
@@ -786,10 +844,10 @@ impl App {
         let (buffered, bytes, status, capture_label) = match self.shared() {
             Some(shared) => {
                 let (buffered, bytes, status) = {
-                    let ring = shared.ring.lock().unwrap();
+                    let ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
                     (ring.span().max(0), ring.bytes(), ring.status())
                 };
-                let label = match (&*shared.video.lock().unwrap(), shared.health.capture_error()) {
+                let label = match (&*shared.video.lock().unwrap_or_else(PoisonError::into_inner), shared.health.capture_error()) {
                     (_, Some(_)) => "Capture restarting".into(),
                     (Some(v), None) => format!("{} x {} at {} fps \u{b7} {}", v.width, v.height, v.fps, v.codec.label()),
                     (None, None) => "Starting capture".into(),
@@ -798,7 +856,7 @@ impl App {
             }
             None => (0, 0, Default::default(), "Capture stopped".into()),
         };
-        let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap().as_ref().map(|g| g.name.clone()));
+        let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|g| g.name.clone()));
         Model {
             replay_on: !self.paused(),
             buffered: Duration::from_nanos(buffered as u64 * 100),
@@ -965,7 +1023,9 @@ pub fn delete_clip(output: &Path, path: &Path, thumbnail: &Path) -> Result<()> {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        // No question for the Recycle Bin, but Windows asks before deleting
+        // for good (a file too big for the bin, or the bin turned off).
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI).0 as u16,
         ..Default::default()
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
@@ -993,12 +1053,16 @@ fn shell_open(file: &str, args: Option<&str>) {
 }
 
 /// Makes recordings a crash cut short playable, on a background thread, and
-/// queues a note for each one recovered.
+/// queues a note for each one recovered. The list is taken here, before any
+/// recording can start.
 fn recover_recordings(output: &Path, notes: Arc<Mutex<Vec<Note>>>) {
-    let output = output.to_path_buf();
+    let journals = recording::unfinished(output);
+    if journals.is_empty() {
+        return;
+    }
     let _ = std::thread::Builder::new().name("recording-recovery".into()).spawn(move || {
         super::background_thread();
-        for (path, kept) in recording::recover_all(&output) {
+        for (path, kept) in recording::recover_all(journals) {
             let text = format!("{} ({}) was cut short last time; it plays up to where it stopped.", file_name(&path), recording::length(kept));
             notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note::new("Recording recovered", text, false));
         }

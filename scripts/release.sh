@@ -65,10 +65,10 @@ else
 fi
 
 echo "release: testing"
-cargo test --quiet
+cargo test --quiet --locked
 
 echo "release: building rewind $version"
-cargo xwin build --release --target "$target"
+cargo xwin build --release --locked --target "$target"
 cp "target/$target/release/rewind.exe" dist/rewind.exe
 
 echo "release: signing"

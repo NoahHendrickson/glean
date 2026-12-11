@@ -75,15 +75,30 @@ const HEADER: &str = "\
 
 ";
 
-pub fn load_or_create_config(path: &Path) -> Result<Config> {
+/// Also returns a problem to tell the user about: a settings file that
+/// doesn't load (a typo in a hand edit, say) is renamed to `rewind.toml.bad`
+/// and replaced with the defaults, so rewind still starts.
+pub fn load_or_create_config(path: &Path) -> Result<(Config, Option<String>)> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Config::from_toml(&text).with_context(|| format!("in {}", path.display())),
+        Ok(text) => match Config::from_toml(&text) {
+            Ok(cfg) => Ok((cfg, None)),
+            Err(e) => {
+                let bad = path.with_extension("toml.bad");
+                log::error!("settings: {} doesn't load ({e:#}); moving it to {} and using the defaults", path.display(), bad.display());
+                std::fs::rename(path, &bad).with_context(|| format!("moving {} aside", path.display()))?;
+                let cfg = Config::default();
+                std::fs::write(path, format!("{HEADER}{}", cfg.to_toml()))
+                    .with_context(|| format!("writing {}", path.display()))?;
+                let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                Ok((cfg, Some(format!("{} had an error ({e:#}), so rewind is using the default settings. The old file is {}.", name(path), name(&bad)))))
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = Config::default();
             std::fs::write(path, format!("{HEADER}{}", cfg.to_toml()))
                 .with_context(|| format!("writing {}", path.display()))?;
             log::info!("wrote default settings to {}", path.display());
-            Ok(cfg)
+            Ok((cfg, None))
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }

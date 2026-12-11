@@ -38,7 +38,22 @@ pub struct Saved {
     pub stopped_early: Option<String>,
 }
 
-fn part_path(path: &Path) -> PathBuf {
+/// `<base>.mp4` in `dir`, or `<base> (2).mp4` and so on: the first name no
+/// clip, unfinished save or recording uses. Times in names are to the
+/// second, so two saves in one second would otherwise share a file.
+pub fn unique_path(dir: &Path, base: &str) -> PathBuf {
+    let mut n = 1u32;
+    loop {
+        let name = if n == 1 { format!("{base}.mp4") } else { format!("{base} ({n}).mp4") };
+        let path = dir.join(name);
+        if !path.exists() && !part_path(&path).exists() && !journal_path(&path).exists() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+pub fn part_path(path: &Path) -> PathBuf {
     path.with_extension("mp4.part")
 }
 
@@ -79,7 +94,7 @@ pub fn start_writer(
 ) -> Result<JoinHandle<Result<Saved>>> {
     let part = part_path(&path);
     let journal = journal_path(&path);
-    let file = File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+    let file = File::create_new(&part).with_context(|| format!("creating {}", part.display()))?;
     let journal_file = File::create(&journal).with_context(|| format!("creating {}", journal.display()))?;
     let mut recorder = Mp4Recorder::with_journal(
         BufWriter::with_capacity(8 << 20, file),
@@ -146,15 +161,21 @@ pub fn start_writer(
     Ok(writer)
 }
 
-/// Makes every recording in `dir` that a crash cut short playable. Run once
-/// at startup, on a background thread. Returns the recovered files and how
-/// much each kept.
-pub fn recover_all(dir: &Path) -> Vec<(PathBuf, Duration)> {
+/// The journals in `dir`: recordings a crash cut short. List them at
+/// startup before any recording can start, so a live recording's journal
+/// is never among them.
+pub fn unfinished(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let journals: Vec<PathBuf> = entries
+    entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && p.to_string_lossy().to_lowercase().ends_with(".mp4.journal"))
-        .collect();
+        .collect()
+}
+
+/// Makes the recordings `journals` belong to (from `unfinished`) playable.
+/// Run on a background thread. Returns the recovered files and how much
+/// each kept.
+pub fn recover_all(journals: Vec<PathBuf>) -> Vec<(PathBuf, Duration)> {
     let mut recovered = Vec::new();
     for journal in journals {
         match recover(&journal) {
@@ -196,7 +217,11 @@ fn recover(journal: &Path) -> Result<Option<(PathBuf, Duration)>> {
         file.sync_all()?;
         r.duration
     };
-    let target = if path.exists() { path.with_file_name(format!("{} (recovered).mp4", stem(&path))) } else { path };
+    let target = if path.exists() {
+        unique_path(path.parent().unwrap_or(Path::new("")), &format!("{} (recovered)", stem(&path)))
+    } else {
+        path
+    };
     std::fs::rename(&part, &target)?;
     std::fs::remove_file(journal)?;
     Ok(Some((target, kept)))

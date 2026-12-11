@@ -51,6 +51,15 @@ pub(crate) fn below_normal_thread() {
 }
 
 pub fn run() -> Result<()> {
+    let result = start();
+    // There is no console: an error that ends rewind must reach the log.
+    if let Err(e) = &result {
+        log::error!("rewind couldn't run: {e:#}");
+    }
+    result
+}
+
+fn start() -> Result<()> {
     // Per-monitor DPI awareness: the overlay renders at the monitor's real
     // scale and Windows never bitmap-stretches it. This only affects our own
     // windows; it does not touch the mouse or system settings.
@@ -71,7 +80,9 @@ pub fn run() -> Result<()> {
     let after_crash = has_arg(crash::AFTER_CRASH_ARG);
     let wait = if after_update {
         log::info!("started by an update; waiting for the previous version to exit");
-        Duration::from_secs(10)
+        // Generous: the files are already swapped, so giving up here would
+        // leave no rewind running.
+        Duration::from_secs(30)
     } else if after_crash {
         log::warn!("restarted after a crash; waiting for the crashed process to exit");
         Duration::from_secs(10)
@@ -82,12 +93,11 @@ pub fn run() -> Result<()> {
         log::info!("already running; exiting");
         return Ok(());
     };
-    // Only now, holding the lock, is it safe to delete what an update left,
-    // or a replay buffer file a power cut left.
-    updater::clean_up(after_update);
+    // Only now, holding the lock, is it safe to delete a replay buffer
+    // file a power cut left.
     disk::remove_stale(&dirs.replay_buffer);
 
-    let cfg = paths::load_or_create_config(&dirs.config_file)?;
+    let (cfg, settings_problem) = paths::load_or_create_config(&dirs.config_file)?;
     log::info!(
         "settings: {}, {} fps, {} Mbps, {} s buffer (~{} MB) in {}, save {}, record {}, overlay {}",
         cfg.video.codec,
@@ -102,6 +112,12 @@ pub fn run() -> Result<()> {
     );
 
     let app = app::App::start(cfg, dirs)?;
+    // And what an update left, once this version has started: until then,
+    // the previous version is still there to go back to.
+    updater::clean_up(after_update);
+    if let Some(problem) = settings_problem {
+        app.note("Settings reset", problem, true);
+    }
     if after_crash {
         app.note("rewind restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
     }

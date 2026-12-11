@@ -31,6 +31,21 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("SetCursorPos", "moves the cursor"),
     ("SystemParametersInfo", "can change mouse speed or other global settings"),
     ("requireAdministrator", "elevation manifest"),
+    ("SetWindowDisplayAffinity", "hides windows from capture, as cheat overlays do"),
+    ("WS_EX_LAYERED", "layered window, the basis of see-through overlays"),
+    ("SetLayeredWindowAttributes", "see-through window over the game"),
+    ("SetWinEventHook", "installs an event hook"),
+    ("TH32CS_SNAPMODULE", "lists another process's modules"),
+    ("Module32First", "lists another process's modules"),
+    ("NtQueryInformationProcess", "queries another process"),
+    ("GetProcessImageFileName", "needs a handle to the target process"),
+    ("OpenThread", "opens a handle to another process's thread"),
+    ("DebugActiveProcess", "attaches a debugger to another process"),
+    ("BlockInput", "blocks the user's input"),
+    ("GetAsyncKeyState", "polls the keyboard globally, like a keylogger"),
+    ("RegisterRawInputDevices", "can read input meant for other windows"),
+    ("RIDEV_INPUTSINK", "reads input meant for other windows"),
+    ("\"runas\"", "asks for elevation"),
 ];
 
 fn scan(dir: &Path, hits: &mut Vec<String>) {

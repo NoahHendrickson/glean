@@ -1052,6 +1052,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packets_bigger_than_a_block_round_trip() {
+        // Keyframes of ~3.4 blocks and frames that straddle block edges,
+        // as real 1440p keyframes are bigger than the 1 MiB block: each
+        // spans several blocks, read back from staging, queue and file.
+        // A 1 MiB file holds a second of this ~2.4 MB stream and wraps twice.
+        let store = MemStore::new(256 * BLK, 512);
+        let dur = HNS_PER_SECOND;
+        let mut disk = DiskRing::new(store.clone(), dur, opts(), stats()).unwrap();
+        let mut ram: ReplayRing = ReplayRing::new(dur, usize::MAX);
+        let packets = stream(600, 30, 3500);
+        assert!(packets.iter().any(|p| p.data.len() > 3 * BLK));
+        for (n, p) in packets.into_iter().enumerate() {
+            disk.push(&p).unwrap();
+            ram.push(p);
+            if n % 41 == 0 {
+                disk.wait_written();
+            }
+            if n % 67 == 0 {
+                same(&disk.clip(dur).read().unwrap(), &ram.snapshot(dur));
+            }
+        }
+        assert!(store.writes.load(Ordering::SeqCst) > 2 * 256, "the file should have wrapped");
+        disk.wait_written();
+        same(&disk.clip(dur).read().unwrap(), &ram.snapshot(dur));
+        disk.shutdown();
+    }
+
+    #[test]
     fn streamed_mp4_is_byte_identical_to_ram_and_holds_only_the_cache() {
         // ~2.5 MB of stream over a 256-block (1 MiB) file: it wraps twice,
         // and a 2 s clip is ~60 blocks, far more than the cache.
