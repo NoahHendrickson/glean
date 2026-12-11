@@ -87,8 +87,12 @@ pub struct Model {
     /// Total size of every clip and recording in the clips folder, not
     /// just the ones listed.
     pub clips_bytes: u64,
-    /// Current settings (the Settings tab edits a copy).
+    /// Current settings (the Settings tab edits a copy), including saved
+    /// ones that wait for a recording to stop (`settings_pending`).
     pub settings: Config,
+    /// Saved capture settings (video, replay buffer, audio) that apply once
+    /// the recording in progress stops: restarting capture would end it.
+    pub settings_pending: bool,
     /// glean starts when you sign in to Windows (its per-user Run entry).
     /// Not part of `settings`: it lives in the registry, and the tray menu
     /// changes it too.

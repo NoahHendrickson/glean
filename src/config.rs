@@ -424,6 +424,13 @@ impl Config {
         same_otherwise != *self
     }
 
+    /// These settings with the capture threads' part (video, replay buffer,
+    /// audio) taken from `running`: what applies at once while a change
+    /// that needs a capture restart waits.
+    pub fn with_capture_of(&self, running: &Config) -> Config {
+        Config { video: running.video.clone(), replay: running.replay.clone(), audio: running.audio.clone(), ..self.clone() }
+    }
+
     pub fn codec(&self) -> Result<VideoCodec> {
         match self.video.codec.to_ascii_lowercase().as_str() {
             "hevc" | "h265" => Ok(VideoCodec::Hevc),
@@ -922,5 +929,22 @@ mod tests {
         assert!(!two.to_toml().contains("system_track"));
         assert_eq!(Config::from_toml(&two.to_toml()).unwrap(), two);
         assert!(Config::from_toml("[audio]\nmix_track = \"yes\"\n").is_err(), "not a bool");
+    }
+
+    #[test]
+    fn capture_part_can_wait() {
+        let running = Config::default();
+        let mut new = running.clone();
+        new.video.bitrate_mbps += 10;
+        new.replay.seconds = 90;
+        new.hotkeys.save_clip = "Alt+F11".into();
+        new.notice.sound = false;
+        assert!(running.needs_capture_restart(&new));
+        let now = new.with_capture_of(&running);
+        assert!(!running.needs_capture_restart(&now));
+        assert_eq!(now.video, running.video);
+        assert_eq!(now.replay, running.replay);
+        assert_eq!(now.hotkeys, new.hotkeys);
+        assert_eq!(now.notice, new.notice);
     }
 }

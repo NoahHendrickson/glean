@@ -152,7 +152,6 @@ pub enum Kind {
         label_w: f32,
         detail: Option<String>,
         selected: bool,
-        highlighted: bool,
     },
 }
 
@@ -465,7 +464,6 @@ impl Panel {
                     label_w,
                     detail: c.detail,
                     selected: Some(i) == selected,
-                    highlighted: i == d.highlight,
                 },
             );
         }
@@ -918,7 +916,7 @@ impl Panel {
         let status = match &self.status {
             Some(Status::Error(e)) => (e.clone(), RED),
             Some(Status::Info(i)) => (i.clone(), TEXT_SECONDARY),
-            None if self.save_pending() => ("Saving\u{2026}".to_string(), TEXT_TERTIARY),
+            None if self.save_pending() || self.saving() => ("Saving\u{2026}".to_string(), TEXT_TERTIARY),
             None => return,
         };
         let tabs_y = top - TABS_GAP - CONTROL_H;
@@ -1232,10 +1230,13 @@ impl Panel {
                     t.fill_round(Rect { y: track.y + (track.h - thumb_h) * k, h: thumb_h, ..track }, 1.5, Color::white(0.24));
                 }
             }
-            Kind::MenuRow { label, label_w, detail, selected, highlighted } => {
+            Kind::MenuRow { label, label_w, detail, selected } => {
                 let k = if s.enabled { 1.0 } else { DISABLED };
                 let (fg, fg_detail) = (TEXT.fade(k), TEXT_TERTIARY.fade(k));
-                if *highlighted && s.enabled {
+                // Read now, not at layout: the pointer moves the highlight
+                // without a new layout, and the row must follow it at once.
+                let highlighted = self.dropdown.is_some_and(|d| item.id == Some(Id::Choice(d.select, d.highlight)));
+                if highlighted && s.enabled {
                     t.fill_round(r, RADIUS, Color::white(if s.pressed { 0.12 } else { 0.08 }));
                 }
                 let check = Rect::new(r.x + MENU_ROW_INSET, r.center_y() - ICON / 2.0, ICON, ICON);

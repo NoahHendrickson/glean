@@ -318,6 +318,14 @@ pub enum Status {
     Info(String),
 }
 
+/// Settings sent to the app to save.
+struct Sent {
+    at: Instant,
+    settings: Config,
+    /// They restart capture (and so clear the replay buffer).
+    restart: bool,
+}
+
 pub struct Panel {
     pub model: Model,
     pub tab: Tab,
@@ -352,8 +360,11 @@ pub struct Panel {
     status_at: Option<Instant>,
     /// When the pending change saves (`AUTOSAVE_DELAY` after the last).
     save_at: Option<Instant>,
-    /// When the last save was sent, until the app reports it back.
-    sent_at: Option<Instant>,
+    /// The last settings sent and when, until the app reports them back.
+    sent: Option<Sent>,
+    /// The settings menu's rows, fixed while it is open: an update check
+    /// finishing then can't move a row under the pointer or the highlight.
+    open_menu: Vec<MenuItem>,
     /// The open dropdown, if any.
     pub dropdown: Option<Dropdown>,
     /// Rows the open dropdown shows at once; set by layout.
@@ -390,7 +401,8 @@ impl Panel {
             check_finished: None,
             status_at: None,
             save_at: None,
-            sent_at: None,
+            sent: None,
+            open_menu: Vec::new(),
         }
     }
 
@@ -445,7 +457,15 @@ impl Panel {
         choices
     }
 
+    /// The settings menu's rows: as they were when it opened, while open.
     pub fn menu_items(&self) -> Vec<MenuItem> {
+        match self.dropdown {
+            Some(d) if d.select == Select::Menu => self.open_menu.clone(),
+            _ => self.live_menu_items(),
+        }
+    }
+
+    fn live_menu_items(&self) -> Vec<MenuItem> {
         let mut items = vec![MenuItem::Autostart, MenuItem::ChangeFolder];
         if self.model.update.available.is_some() {
             items.push(MenuItem::InstallUpdate);
@@ -475,7 +495,8 @@ impl Panel {
                 let version = update.available.as_ref().map(|r| r.version.clone()).unwrap_or_default();
                 // glean never updates during a recording.
                 let detail = if recording { "stop recording first" } else { "restarts glean" };
-                (format!("Update to {version}"), Some(detail.to_string()), !recording && !update.busy())
+                let enabled = update.available.is_some() && !recording && !update.busy();
+                (format!("Update to {version}"), Some(detail.to_string()), enabled)
             }
             MenuItem::CheckUpdates => {
                 let detail = match self.update_status() {
@@ -548,6 +569,9 @@ impl Panel {
     }
 
     fn open_dropdown(&mut self, select: Select) {
+        if select == Select::Menu {
+            self.open_menu = self.live_menu_items();
+        }
         let highlight = self.chosen(select).unwrap_or(0);
         self.dropdown = Some(Dropdown { select, highlight, first: 0 });
         self.focus = Some(Id::Select(select));
@@ -578,9 +602,11 @@ impl Panel {
         if self.choices(select).get(index).is_some_and(|c| !c.enabled) {
             return;
         }
+        // Read before closing: an open menu's rows are fixed.
+        let item = self.menu_items().get(index).copied();
         self.close_dropdown();
         match select {
-            Select::Menu => match self.menu_items().get(index) {
+            Select::Menu => match item {
                 Some(MenuItem::Autostart) => out.push(Effect::Send(Action::SetAutostart(!self.model.autostart))),
                 Some(MenuItem::ChangeFolder) => out.push(Effect::PickFolder),
                 Some(MenuItem::InstallUpdate) => out.push(Effect::Send(Action::InstallUpdate)),
@@ -671,6 +697,11 @@ impl Panel {
         self.save_at.is_some()
     }
 
+    /// Settings were sent and the app hasn't reported them back yet.
+    pub fn saving(&self) -> bool {
+        self.sent.is_some()
+    }
+
     pub fn set_model(&mut self, model: Model) {
         if self.model.update.checking && !model.update.checking {
             self.check_finished = Some(Instant::now());
@@ -684,11 +715,20 @@ impl Panel {
                 open.first = d.first.min(open.highlight);
             }
         }
-        // After Save the app saves the settings and reports them back;
-        // once they match, the draft has done its job.
+        // The app saves the settings and reports them back: only then do
+        // they count as saved, and the draft has done its job.
+        if let Some(sent) = self.sent.take_if(|s| s.settings == self.model.settings) {
+            let note = if self.model.settings_pending {
+                "Saved. Applies when the recording stops."
+            } else if sent.restart {
+                "Saved. The replay buffer restarted."
+            } else {
+                "Saved."
+            };
+            self.set_status(Status::Info(note.into()));
+        }
         if self.draft.as_ref() == Some(&self.model.settings) {
             self.draft = None;
-            self.sent_at = None;
         }
         if let Some((path, _)) = &self.confirm_delete
             && !self.model.clips.iter().any(|c| &c.path == path)
@@ -716,12 +756,13 @@ impl Panel {
         if self.save_at.is_some_and(|at| now >= at) && !busy {
             self.save(&mut out);
         }
-        if self.sent_at.is_some_and(|at| at.elapsed() >= SAVE_TIMEOUT) && self.save_at.is_none() {
-            self.sent_at = None;
-            if self.dirty() {
+        // Never reported back: the app couldn't save them (its notice says
+        // why). The draft goes too, unless it has changed since.
+        if let Some(sent) = self.sent.take_if(|s| s.at.elapsed() >= SAVE_TIMEOUT) {
+            if self.draft.as_ref() == Some(&sent.settings) {
                 self.draft = None;
-                self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
             }
+            self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
         }
         out
     }
@@ -1197,14 +1238,11 @@ impl Panel {
         }
         match cfg.validate() {
             Ok(()) => {
-                let note = if self.model.settings.needs_capture_restart(&cfg) {
-                    "Saved. The replay buffer is restarting."
-                } else {
-                    "Saved."
-                };
-                self.set_status(Status::Info(note.into()));
+                // "Saving…" until the app reports them back (`set_model`).
+                self.status = None;
                 self.hotkey_error = None;
-                self.sent_at = Some(Instant::now());
+                let restart = self.model.settings.needs_capture_restart(&cfg);
+                self.sent = Some(Sent { at: Instant::now(), settings: cfg.clone(), restart });
                 out.push(Effect::Send(Action::ApplySettings(Box::new(cfg))));
             }
             Err(e) => {
@@ -1298,6 +1336,7 @@ mod tests {
             buffer_max: Duration::from_secs(120),
             buffer_bytes: 0,
             recording: None,
+            settings_pending: false,
             capture_label: String::new(),
             game: None,
             clips: Vec::new(),
@@ -1488,6 +1527,83 @@ mod tests {
         p.model.update.checking = true;
         assert!(!p.choices(Select::Menu)[2].enabled);
         assert!(p.activate(Id::Choice(Select::Menu, 2)).is_empty());
+    }
+
+    #[test]
+    fn the_open_menu_keeps_its_rows() {
+        let mut p = panel(Config::default());
+        p.activate(Id::Select(Select::Menu));
+        // An update check finishes while the menu is open.
+        let mut m = p.model.clone();
+        m.update.available = Some(crate::update::Release {
+            version: "9.9.9".into(),
+            notes: String::new(),
+            pub_date: String::new(),
+            url: String::new(),
+            signature: String::new(),
+            sha256: String::new(),
+        });
+        p.set_model(m);
+        // Row 2 is still "Check for updates", not "Update to 9.9.9".
+        assert_eq!(p.menu_items(), vec![MenuItem::Autostart, MenuItem::ChangeFolder, MenuItem::CheckUpdates]);
+        let out = p.activate(Id::Choice(Select::Menu, 2));
+        assert!(out.iter().any(|e| matches!(e, Effect::Send(Action::CheckForUpdates))));
+        assert!(!out.iter().any(|e| matches!(e, Effect::Send(Action::InstallUpdate))));
+        // Reopened, it offers the update.
+        p.activate(Id::Select(Select::Menu));
+        assert_eq!(p.menu_items()[2], MenuItem::InstallUpdate);
+    }
+
+    fn sent_settings(effects: Vec<Effect>) -> Option<Config> {
+        effects.into_iter().find_map(|e| match e {
+            Effect::Send(Action::ApplySettings(cfg)) => Some(*cfg),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn saved_only_once_the_app_reports_it() {
+        let mut p = panel(Config::default());
+        p.activate(Id::BitrateUp);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        let sent = sent_settings(p.tick()).expect("sent");
+        assert!(p.saving());
+        assert!(p.status.is_none(), "\"Saved\" before the app saved");
+        // A refresh from before the app handled it changes nothing.
+        p.set_model(p.model.clone());
+        assert!(p.saving());
+        let mut m = p.model.clone();
+        m.settings = sent;
+        m.settings_pending = true;
+        p.set_model(m);
+        assert!(!p.saving());
+        assert!(p.draft.is_none());
+        assert!(matches!(&p.status, Some(Status::Info(s)) if s.contains("when the recording stops")), "{:?}", p.status.as_ref().map(|_| ()));
+    }
+
+    #[test]
+    fn a_save_never_reported_back_keeps_newer_edits() {
+        let mut p = panel(Config::default());
+        p.activate(Id::BitrateUp);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(sent_settings(p.tick()).is_some());
+        // Another change, not yet saved, when the first save times out.
+        p.activate(Id::BitrateUp);
+        if let Some(sent) = &mut p.sent {
+            sent.at = Instant::now() - SAVE_TIMEOUT;
+        }
+        p.save_at = Some(Instant::now() + Duration::from_secs(60));
+        p.tick();
+        assert!(matches!(p.status, Some(Status::Error(_))));
+        assert!(p.dirty(), "the newer change was dropped");
+        // A save that times out with no change since drops the draft.
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(sent_settings(p.tick()).is_some());
+        if let Some(sent) = &mut p.sent {
+            sent.at = Instant::now() - SAVE_TIMEOUT;
+        }
+        p.tick();
+        assert!(!p.dirty());
     }
 
     #[test]

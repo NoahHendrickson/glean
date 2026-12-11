@@ -143,6 +143,9 @@ struct State {
     taskbar_created: u32,
     /// The problem the tray icon shows, if any (see `App::problems`).
     problem: Option<String>,
+    /// The tray icon is in the notification area. Adding it fails while
+    /// Explorer isn't ready (at sign-in, say): `tick` tries again.
+    icon_added: bool,
 }
 
 thread_local! {
@@ -189,9 +192,11 @@ pub fn run(app: App, updated: bool) -> Result<()> {
                 overlay: None,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 problem: None,
+                icon_added: false,
             })
         });
-        add_icon(hwnd)?;
+        // Capture and hotkeys run without the icon; `tick` keeps trying.
+        try_add_icon(hwnd);
         register_hotkeys(hwnd);
         if updated {
             notify(hwnd, "glean updated", &format!("Now running glean {CURRENT_VERSION}."), false);
@@ -359,8 +364,14 @@ fn logo_icon(problem: bool) -> windows::core::Result<HICON> {
         for (px, &a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&alpha) {
             px.copy_from_slice(&[b, g, r, a]);
         }
-        // The AND mask is all zeros: the alpha channel decides.
-        let mask = CreateBitmap(size as i32, size as i32, 1, 1, None);
+        // The AND mask is all zeros: the alpha channel decides. Rows of a
+        // 1-bit bitmap are padded to 16 bits.
+        let zeros = vec![0u8; size.div_ceil(16) * 2 * size];
+        let mask = CreateBitmap(size as i32, size as i32, 1, 1, Some(zeros.as_ptr().cast()));
+        if mask.is_invalid() {
+            let _ = DeleteObject(color.into());
+            return Err(windows::core::Error::from_thread());
+        }
         let icon = CreateIconIndirect(&ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: color, ..Default::default() });
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());
@@ -415,7 +426,22 @@ fn add_icon(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
+/// Adds the tray icon, recording whether it worked.
+fn try_add_icon(hwnd: HWND) {
+    let added = match add_icon(hwnd) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("tray: {e:#}; trying again shortly");
+            false
+        }
+    };
+    with_state(|st| st.icon_added = added);
+}
+
 fn tick(hwnd: HWND) {
+    if with_state(|st| !st.icon_added).unwrap_or(false) {
+        try_add_icon(hwnd);
+    }
     let Some((notes, problem, changed, recording_ended)) = with_state(|st| {
         let was_recording = st.app.has_recording();
         let notes = st.app.tick();
@@ -966,7 +992,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 && msg == tc
                 && tc != 0
             {
-                let _ = add_icon(h);
+                try_add_icon(h);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }

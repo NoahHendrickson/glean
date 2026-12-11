@@ -273,8 +273,13 @@ pub struct App {
     /// Hotkeys another app already owns.
     pub hotkey_notice: Option<String>,
     /// Clip saves still writing on their worker threads. An update waits
-    /// for them, since it exits the process.
+    /// for them, since it exits the process; so do a capture restart and
+    /// Exit.
     saves_in_flight: Arc<AtomicUsize>,
+    /// Saved settings whose capture part waits until no recording or clip
+    /// save is running (restarting capture would end or spoil them). Their
+    /// other parts already apply (`Config::with_capture_of`).
+    pending: Option<Config>,
     /// Update checks and the offered update, for the overlay and tray.
     pub update: UpdateState,
     /// Bytes written to the SSD buffer, this session and today.
@@ -326,6 +331,7 @@ impl App {
             notice,
             hotkey_notice: None,
             saves_in_flight: Arc::new(AtomicUsize::new(0)),
+            pending: None,
             update: UpdateState::default(),
             write_stats,
             last_summary: Instant::now(),
@@ -350,6 +356,35 @@ impl App {
     /// appears (the buffer just left the SSD; later changes to its wording
     /// stay in the overlay), and any queued notes.
     pub fn tick(&mut self) -> Vec<Note> {
+        let mut notes = self.apply_pending();
+        notes.extend(self.tick_inner());
+        notes
+    }
+
+    /// Restarts capture with settings that waited for a recording or a
+    /// clip save, once neither is running.
+    fn apply_pending(&mut self) -> Vec<Note> {
+        if self.pending.is_none() || self.capture_in_use() {
+            return Vec::new();
+        }
+        let Some(cfg) = self.pending.take() else { return Vec::new() };
+        log::info!("applying the settings that waited for the recording");
+        match self.apply_settings(cfg) {
+            Ok(()) => Vec::new(),
+            Err(e) => {
+                log::error!("apply settings: {e:#}");
+                // The file has the settings that failed; put back the ones
+                // running.
+                if let Err(e) = paths::save_config(&self.dirs.config_file, &self.cfg) {
+                    log::error!("saving settings: {e:#}");
+                }
+                self.notice = Some(format!("Settings not applied: {e:#}"));
+                vec![Note { title: "Settings not applied".into(), text: format!("{e:#}"), error: true }]
+            }
+        }
+    }
+
+    fn tick_inner(&mut self) -> Vec<Note> {
         self.watch();
         self.is_recording();
         if let Some(engine) = &mut self.engine {
@@ -488,7 +523,22 @@ impl App {
         out
     }
 
+    /// Whether a recording or a clip save would be cut short by stopping
+    /// capture now.
+    fn capture_in_use(&self) -> bool {
+        self.recording.is_some() || self.saves_in_flight.load(Ordering::SeqCst) > 0
+    }
+
     pub fn shutdown(&mut self) {
+        // A clip being saved reads the buffer for a while: let it finish
+        // (the process exits after this).
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.saves_in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if self.saves_in_flight.load(Ordering::SeqCst) > 0 {
+            log::warn!("exit: a clip save didn't finish in 30 s");
+        }
         self.stop_recording();
         if let Some(e) = self.engine.take() {
             e.stop();
@@ -705,27 +755,38 @@ impl App {
         log::info!("replay {}", if paused { "paused" } else { "resumed" });
     }
 
-    /// Save new settings to disk and restart capture with them.
+    /// Save new settings to disk and restart capture with them. While a
+    /// recording or a clip save runs, the restart waits for it (`pending`):
+    /// the rest applies now and `tick` restarts capture afterwards.
     pub fn apply_settings(&mut self, cfg: Config) -> Result<()> {
         cfg.validate()?;
         let output = PathBuf::from(paths::expand(&cfg.output.folder));
         std::fs::create_dir_all(&output).with_context(|| format!("creating clip folder {}", output.display()))?;
         // Nothing the capture threads use changed (hotkeys, the clips
-        // folder, notices, updates): save, keep capturing. The tray
-        // registers new hotkeys after this returns. A recording in progress
-        // finishes in the folder it started in.
-        if self.engine.is_some() && !self.cfg.needs_capture_restart(&cfg) {
+        // folder, notices, updates), or capture is busy: save, keep
+        // capturing. The tray registers new hotkeys after this returns. A
+        // recording in progress finishes in the folder it started in.
+        let restart = self.cfg.needs_capture_restart(&cfg);
+        if self.engine.is_some() && (!restart || self.capture_in_use()) {
             paths::save_config(&self.dirs.config_file, &cfg)?;
+            let now = if restart { cfg.with_capture_of(&self.cfg) } else { cfg.clone() };
             self.notice = replay_fit_notice(&cfg);
             if output != self.output {
                 log::info!("clips folder is now {}", output.display());
                 self.output = output;
                 self.clip_cache = None;
             }
-            self.cfg = cfg;
-            log::info!("settings applied (no capture restart)");
+            self.cfg = now;
+            if restart {
+                log::info!("settings saved; the capture restart waits for the recording or clip save");
+                self.pending = Some(cfg);
+            } else {
+                self.pending = None;
+                log::info!("settings applied (no capture restart)");
+            }
             return Ok(());
         }
+        self.pending = None;
         self.stop_recording();
         if let Some(e) = self.engine.take() {
             e.stop();
@@ -873,7 +934,8 @@ impl App {
             clips,
             clips_bytes,
             autostart: super::tray::autostart_enabled(),
-            settings: self.cfg.clone(),
+            settings: self.pending.clone().unwrap_or_else(|| self.cfg.clone()),
+            settings_pending: self.pending.is_some(),
             system_ram_mb: system_ram_mb(),
             storage: StorageInfo {
                 running: self.engine.is_some(),
