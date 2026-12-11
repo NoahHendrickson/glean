@@ -9,7 +9,13 @@
 
 use std::collections::VecDeque;
 
-use crate::media::{Packet, StreamId};
+use crate::media::{HNS_PER_SECOND, Packet, StreamId};
+
+/// How far past a cut `drop_audio_before` looks for audio older than it.
+/// Audio arrives at most ~150 ms plus WASAPI's buffering behind the video
+/// of the same moment, so anything older than the cut sits within a few
+/// hundred ms of the front; this is a generous bound on that.
+const LATE_AUDIO_SPAN: i64 = 5 * HNS_PER_SECOND;
 
 /// What the ring needs to know about an entry.
 pub trait RingEntry: Clone {
@@ -201,15 +207,33 @@ impl<E: RingEntry> ReplayRing<E> {
         None
     }
 
+    /// Drops audio that ends at or before `pts`. Only the front of the
+    /// ring can hold any: entries arrive in time order, give or take the
+    /// audio's lag, so only the prefix up to the first entry more than
+    /// `LATE_AUDIO_SPAN` past `pts` is examined, and only it is touched.
+    /// This runs under the ring's lock on every GOP eviction.
     fn drop_audio_before(&mut self, pts: i64) {
+        let is_old = |p: &E| matches!(p.stream(), StreamId::Audio(_)) && p.pts() + p.duration() <= pts;
+        let limit = pts.saturating_add(LATE_AUDIO_SPAN);
+        let end = self.packets.iter().position(|p| p.pts() > limit).unwrap_or(self.packets.len());
+        if !self.packets.range(..end).any(is_old) {
+            return;
+        }
         let mut removed = 0usize;
-        self.packets.retain(|p| {
-            let drop = matches!(p.stream(), StreamId::Audio(_)) && p.pts() + p.duration() <= pts;
-            if drop {
-                removed += p.size();
-            }
-            !drop
-        });
+        let kept: Vec<E> = self
+            .packets
+            .drain(..end)
+            .filter(|p| {
+                let old = is_old(p);
+                if old {
+                    removed += p.size();
+                }
+                !old
+            })
+            .collect();
+        for p in kept.into_iter().rev() {
+            self.packets.push_front(p);
+        }
         self.bytes -= removed;
     }
 
@@ -259,6 +283,80 @@ mod tests {
 
     const FRAME: i64 = HNS_PER_SECOND / 120;
     const AAC: i64 = 1024 * HNS_PER_SECOND / 48_000;
+
+    /// `secs` of 120 fps video with two audio tracks arriving `lag` HNS
+    /// behind it, as live capture delivers them.
+    fn fill_lagged(ring: &mut ReplayRing, secs: i64, gop: i64, lag: i64) {
+        let mut a = 0i64;
+        for i in 0..secs * 120 {
+            ring.push(video(i, gop));
+            while a * AAC + lag <= i * FRAME {
+                ring.push(audio(0, a));
+                ring.push(audio(2, a));
+                a += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn late_audio_past_the_cut_is_dropped_and_the_rest_kept() {
+        // Audio 300 ms behind: every eviction leaves audio older than the
+        // new front keyframe just behind it, which must go.
+        let lag = HNS_PER_SECOND * 3 / 10;
+        let mut ring = ReplayRing::new(5 * HNS_PER_SECOND, usize::MAX);
+        let mut evictions = 0;
+        let mut front = 0;
+        let mut a = 0i64;
+        for i in 0..30 * 120 {
+            ring.push(video(i, 120));
+            while a * AAC + lag <= i * FRAME {
+                ring.push(audio(0, a));
+                ring.push(audio(2, a));
+                a += 1;
+            }
+            let first = ring.packets.iter().find(|p| p.stream == StreamId::Video).unwrap().pts;
+            if first != front {
+                evictions += 1;
+                front = first;
+                assert!(ring.packets.front().unwrap().keyframe && ring.packets.front().unwrap().stream == StreamId::Video);
+                // Nothing older than the cut is left, anywhere...
+                assert!(ring.packets.iter().all(|p| p.pts + p.duration > first), "audio before the cut at {first}");
+                // ...and everything newer is: each track's audio is a
+                // contiguous run from the first frame ending after the cut.
+                for track in [0u8, 2] {
+                    let idx: Vec<i64> =
+                        ring.packets.iter().filter(|p| p.stream == StreamId::Audio(track)).map(|p| p.pts / AAC).collect();
+                    let want_first = (first / AAC..).find(|&k| k * AAC + AAC > first).unwrap();
+                    assert_eq!(idx.first(), Some(&want_first));
+                    assert!(idx.windows(2).all(|w| w[1] == w[0] + 1), "a gap in track {track}");
+                }
+            }
+            assert_eq!(ring.bytes(), ring.packets.iter().map(|p| p.size()).sum::<usize>());
+        }
+        assert!(evictions >= 20, "{evictions}");
+    }
+
+    #[test]
+    fn audio_far_past_the_cut_is_left_alone() {
+        // Audio older than the cut but arriving more than LATE_AUDIO_SPAN
+        // of video after it isn't looked for; nothing else is disturbed.
+        let mut ring = ReplayRing::new(8 * HNS_PER_SECOND, usize::MAX);
+        fill_lagged(&mut ring, 12, 120, 0);
+        let first = ring.packets.front().unwrap().pts;
+        assert!(ring.span() > LATE_AUDIO_SPAN + HNS_PER_SECOND);
+        let stray = Packet { pts: first - 10 * AAC, ..audio(0, 0) };
+        let count = ring.len();
+        // Directly: push() would evict around it first.
+        ring.packets.push_back(stray);
+        ring.bytes += 100;
+        ring.drop_audio_before(first);
+        assert_eq!(ring.len(), count + 1);
+        // Within the span it does go.
+        let mut ring = ReplayRing::new(2 * HNS_PER_SECOND, usize::MAX);
+        fill_lagged(&mut ring, 4, 120, HNS_PER_SECOND);
+        let first = ring.packets.iter().find(|p| p.stream == StreamId::Video).unwrap().pts;
+        assert!(ring.packets.iter().all(|p| p.pts + p.duration > first));
+    }
 
     fn video(i: i64, gop: i64) -> Packet {
         Packet {
