@@ -234,7 +234,7 @@ fn monitor_rect(monitor: HMONITOR) -> RECT {
     }
 }
 
-fn monitor_dpi(monitor: HMONITOR) -> u32 {
+pub(super) fn monitor_dpi(monitor: HMONITOR) -> u32 {
     let (mut x, mut y) = (0u32, 0u32);
     match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
         Ok(()) if x > 0 => x,
@@ -260,7 +260,7 @@ fn panel_rect(area: RECT, dpi: u32) -> RECT {
 /// harmlessly on Windows 10, which keeps square corners; the panel paints
 /// its own hairline as well, so the border is there either way. The panel
 /// is solid: no system backdrop, no frame extended into the client area.
-fn apply_dwm_style(hwnd: HWND) {
+pub(super) fn apply_dwm_style(hwnd: HWND) {
     fn set<T>(hwnd: HWND, attr: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE, value: &T) -> bool {
         unsafe {
             DwmSetWindowAttribute(hwnd, attr, value as *const T as *const _, std::mem::size_of::<T>() as u32).is_ok()

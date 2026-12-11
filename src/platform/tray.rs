@@ -11,7 +11,6 @@ use anyhow::{Result, bail};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegDeleteValueW,
@@ -28,7 +27,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MB_ICONHAND, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
     WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
@@ -36,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::app::{self, App, SaveResult};
-use super::overlay::{Action, Model, Overlay};
+use super::overlay::{Action, Model, Overlay, clip_detail, show_notice};
 use super::updater;
 use crate::config::{Hotkey, Key};
 use crate::update::{CURRENT_VERSION, Release};
@@ -314,9 +313,27 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-/// A tray notification. Windows hides these during fullscreen games (focus
-/// assist), so saves also play a short sound.
+/// Tells the user something without sound and without taking focus: as a
+/// card on a monitor that isn't recorded and has no fullscreen window
+/// (see `overlay::notice`). With no such monitor, a tray notification, but
+/// only when nothing is fullscreen, so it never draws over a game; over a
+/// game it is only logged (the overlay still shows the result).
 fn notify(hwnd: HWND, title: &str, text: &str, error: bool) {
+    let index = with_state(|st| st.app.cfg.video.monitor).unwrap_or(0);
+    let recorded = super::capture::monitor(index);
+    let busy = super::game::fullscreen_monitor();
+    if show_notice(recorded, busy, title, text, error) {
+        return;
+    }
+    if busy.is_none() {
+        balloon(hwnd, title, text, error);
+    } else {
+        log::info!("notice not shown over a fullscreen window: {title} {text}");
+    }
+}
+
+/// A tray notification.
+fn balloon(hwnd: HWND, title: &str, text: &str, error: bool) {
     unsafe {
         let mut nid = icon_data(hwnd);
         nid.uFlags = NIF_INFO;
@@ -324,12 +341,6 @@ fn notify(hwnd: HWND, title: &str, text: &str, error: bool) {
         nid.szInfo = wide(text);
         nid.dwInfoFlags = if error { NIIF_ERROR } else { NIIF_INFO };
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-    }
-}
-
-fn beep(ok: bool) {
-    unsafe {
-        let _ = MessageBeep(if ok { MB_OK } else { MB_ICONHAND });
     }
 }
 
@@ -350,11 +361,9 @@ fn save_clip(hwnd: HWND) {
 fn toggle_recording(hwnd: HWND) {
     match with_state(|st| (st.app.has_recording(), st.app.toggle_recording())) {
         Some((_, Ok(started))) => {
-            beep(true);
             notify(hwnd, if started { "Recording started" } else { "Recording saved" }, "", false);
         }
         Some((was_recording, Err(e))) => {
-            beep(false);
             let title = if was_recording { "Recording failed" } else { "Couldn't start recording" };
             notify(hwnd, title, &format!("{e:#}"), true);
         }
@@ -716,13 +725,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SAVED => {
             let result = unsafe { Box::from_raw(lparam.0 as *mut SaveResult) };
             match *result {
-                Ok(path) => {
-                    beep(true);
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    notify(hwnd, "Clip saved", &name, false);
-                }
+                Ok(path) => notify(hwnd, "Clip saved", &clip_detail(&path), false),
                 Err(e) => {
-                    beep(false);
                     notify(hwnd, "Clip not saved", &e, true);
                 }
             }

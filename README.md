@@ -47,7 +47,7 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
 | WASAPI system, mic and game capture, and AAC encoding (Media Foundation) | Compiles; untested |
 | Full-length recording (streamed MP4, any length) | Writer tested against ffmpeg; Windows side compiles, untested |
 | Alt+P overlay (Direct2D panel: status, clips gallery, settings) | Compiles; untested |
-| Tray, hotkeys, notifications, start-with-Windows | Compiles; untested |
+| Tray, hotkeys, notifications (the second-monitor notice card), start-with-Windows | Compiles; untested |
 | Self-update (latest.json parsing, version compare, minisign + SHA-256 verification) | Unit-tested, including a real minisign signature |
 | Self-update (WinHTTP download, exe swap, restart) | Compiles; untested |
 | H.264, HDR | Not started |
@@ -64,6 +64,8 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
    | **Alt+P** | Open or close the overlay |
 
    If NVIDIA's overlay still owns one of these, rewind shows a notification; change it in Settings.
+
+   Saves and recordings are confirmed silently, with a small card in the corner of a monitor rewind isn't recording (and that has no fullscreen window). It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, rewind confirms with a tray notification when nothing is fullscreen, and over a game it stays quiet: the clip appears in the overlay.
 3. **The overlay (Alt+P)** is a centered panel with:
    - replay status, how much is buffered, and a Save clip button;
    - Start/Stop recording with the running time;

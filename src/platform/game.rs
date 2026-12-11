@@ -12,7 +12,7 @@
 //! foreground.
 
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -95,6 +95,19 @@ impl GameDetector {
             return true;
         }
         is_running(game.pid)
+    }
+}
+
+/// The monitor the foreground window covers, if it is fullscreen or
+/// borderless (not the desktop or taskbar): where a game would be. Any
+/// app, not only a detected game.
+pub fn fullscreen_monitor() -> Option<HMONITOR> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() || hwnd == GetShellWindow() || is_shell_class(hwnd) || !covers_monitor(hwnd) {
+            return None;
+        }
+        Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
     }
 }
 
