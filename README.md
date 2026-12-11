@@ -65,8 +65,8 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
 
    If NVIDIA's overlay still owns one of these, rewind shows a notification; change it in Settings.
 
-   Saves and recordings are confirmed silently, with a small card in a corner of a monitor rewind isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, rewind confirms with a tray notification when nothing is fullscreen, and over a game it stays quiet: the clip appears in the overlay.
-3. **The overlay (Alt+P)** is a centered panel with:
+   Saves and recordings are confirmed silently, with a small card in a corner of a monitor rewind isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, rewind confirms with a tray notification when nothing is fullscreen, and over a game it stays quiet: the clip appears in the overlay.
+3. **The overlay (Alt+P)** is a panel centered on your primary monitor (or, under Settings > Screens, on the monitor you're using) with:
    - replay status, how much is buffered, and a Save clip button;
    - Start/Stop recording with the running time;
    - your recent clips with thumbnails (click to play; right-click to show in folder or delete to the Recycle Bin);

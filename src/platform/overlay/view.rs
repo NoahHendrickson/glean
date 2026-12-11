@@ -799,7 +799,12 @@ impl Panel {
         b.push(Rect::new(path_x + path_w + 2.0, y + CONTROL_DY, bw, CONTROL_H), Some(Id::ChangeFolder), true, kind);
         y += ROW_H;
 
-        // Where the "Clip saved" card shows, on the monitor not recorded.
+        // Which monitor the overlay opens on, and where the "Clip saved"
+        // card shows (on a monitor that isn't recorded).
+        heading(b, &mut y, w, "Screens", false);
+        row_label(b, y, "Overlay opens on");
+        self.select(b, control(y, select_w), Select::OverlayMonitor);
+        y += ROW_H;
         row_label(b, y, "Saved notice");
         self.select(b, control(y, select_w), Select::Notice);
         y += ROW_H;

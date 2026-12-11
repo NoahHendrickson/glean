@@ -70,6 +70,7 @@ const HEADER: &str = "\
 # output.folder        where clips are saved
 # notice.corner        where the \"Clip saved\" card shows on the monitor that isn't recorded:
 #                      \"bottom_left\" (default), \"bottom_right\", \"top_left\", \"top_right\" or \"off\"
+# overlay.monitor      where the overlay opens: \"primary\" (default) or \"focused\" (the monitor you're using)
 # updates.check_automatically  look for a new version at startup and daily; installs only on your click
 
 ";

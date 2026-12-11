@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::config::{Config, Hotkey, NoticeCorner, ReplayStorage, TrackLayout};
+use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
 
 use super::format::{self, Mods};
 use super::render::Text;
@@ -164,6 +164,8 @@ pub enum Select {
     RecordingAudio,
     /// Where the "Clip saved" card goes.
     Notice,
+    /// Which monitor the overlay opens on.
+    OverlayMonitor,
     Device(DeviceKind),
 }
 
@@ -185,6 +187,11 @@ const NOTICE_CHOICES: [(NoticeCorner, &str, &str); 5] = [
     (NoticeCorner::TopLeft, "Top left", ""),
     (NoticeCorner::TopRight, "Top right", ""),
     (NoticeCorner::Off, "Off", "no card"),
+];
+
+const OVERLAY_MONITOR_CHOICES: [(OverlayMonitor, &str, &str); 2] = [
+    (OverlayMonitor::Primary, "Primary monitor", ""),
+    (OverlayMonitor::Focused, "Where you're working", "the monitor in use"),
 ];
 
 /// One row in a dropdown's list.
@@ -394,6 +401,7 @@ impl Panel {
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
             Select::ClipAudio | Select::RecordingAudio => TRACK_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Notice => NOTICE_CHOICES.iter().map(Choice::detailed).collect(),
+            Select::OverlayMonitor => OVERLAY_MONITOR_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Device(kind) => self.device_options(kind).into_iter().map(|o| Choice::new(o.label)).collect(),
         }
     }
@@ -415,6 +423,10 @@ impl Panel {
             Select::Notice => {
                 let corner = cfg.notice_corner().unwrap_or(NoticeCorner::DEFAULT);
                 NOTICE_CHOICES.iter().position(|c| c.0 == corner)
+            }
+            Select::OverlayMonitor => {
+                let monitor = cfg.overlay_monitor().unwrap_or(OverlayMonitor::DEFAULT);
+                OVERLAY_MONITOR_CHOICES.iter().position(|c| c.0 == monitor)
             }
             Select::Device(kind) => Some(self.device_selected(kind, &self.device_options(kind))),
         }
@@ -489,6 +501,11 @@ impl Panel {
             Select::Notice => {
                 if let Some(&(corner, ..)) = NOTICE_CHOICES.get(index) {
                     self.edit(|c| c.notice.corner = corner.as_str().into());
+                }
+            }
+            Select::OverlayMonitor => {
+                if let Some(&(monitor, ..)) = OVERLAY_MONITOR_CHOICES.get(index) {
+                    self.edit(|c| c.overlay.monitor = monitor.as_str().into());
                 }
             }
             Select::Device(kind) => {
@@ -1225,6 +1242,15 @@ mod tests {
         p.activate(Id::Choice(Select::Notice, 3));
         assert_eq!(p.settings().notice_corner().unwrap(), NoticeCorner::TopRight);
         assert_eq!(p.select_label(Select::Notice), "Top right");
+    }
+
+    #[test]
+    fn overlay_monitor_dropdown() {
+        let mut p = panel(Config::default());
+        assert_eq!(p.select_label(Select::OverlayMonitor), "Primary monitor");
+        p.activate(Id::Choice(Select::OverlayMonitor, 1));
+        assert_eq!(p.settings().overlay_monitor().unwrap(), OverlayMonitor::Focused);
+        assert_eq!(p.select_label(Select::OverlayMonitor), "Where you're working");
     }
 
     #[test]

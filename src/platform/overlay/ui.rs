@@ -57,6 +57,7 @@ use super::render::{EndResult, Renderer};
 use super::theme::{self, PANEL_HEIGHT, PANEL_WIDTH};
 use super::thumbnails::Thumbnails;
 use super::{Action, Model, dialogs};
+use crate::config::OverlayMonitor;
 
 const CLASS_NAME: PCWSTR = w!("rewind_overlay");
 const TIMER_REFRESH: usize = 1;
@@ -91,8 +92,11 @@ impl Overlay {
             let instance = GetModuleHandleW(None)?;
             register_class(instance.into())?;
 
-            // Open on the monitor the user was looking at.
-            let monitor = if prev.is_invalid() {
+            // Open on the primary monitor, or (if chosen in Settings) on
+            // the one the user was looking at.
+            let first = model();
+            let focused = first.settings.overlay_monitor().is_ok_and(|m| m == OverlayMonitor::Focused);
+            let monitor = if prev.is_invalid() || !focused {
                 MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
             } else {
                 MonitorFromWindow(prev, MONITOR_DEFAULTTOPRIMARY)
@@ -101,7 +105,6 @@ impl Overlay {
             let dpi = monitor_dpi(monitor);
             let renderer = Renderer::new(dpi)?;
             let thumbs = Thumbnails::new()?;
-            let first = model();
 
             let r = panel_rect(area, dpi);
             let hwnd = create_window(instance.into(), r)?;

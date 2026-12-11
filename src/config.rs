@@ -17,6 +17,7 @@ pub struct Config {
     pub hotkeys: HotkeyConfig,
     pub output: OutputConfig,
     pub notice: NoticeConfig,
+    pub overlay: OverlayConfig,
     pub updates: UpdatesConfig,
 }
 
@@ -209,6 +210,34 @@ pub struct NoticeConfig {
     pub corner: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayConfig {
+    /// Which monitor the overlay (Alt+P) opens on: "primary" (the default)
+    /// or "focused", the monitor of the window you were using.
+    pub monitor: String,
+}
+
+/// Which monitor the overlay opens on (`overlay.monitor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayMonitor {
+    Primary,
+    Focused,
+}
+
+impl OverlayMonitor {
+    pub const ALL: [OverlayMonitor; 2] = [OverlayMonitor::Primary, OverlayMonitor::Focused];
+    pub const DEFAULT: OverlayMonitor = OverlayMonitor::Primary;
+
+    /// The value written to rewind.toml.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OverlayMonitor::Primary => "primary",
+            OverlayMonitor::Focused => "focused",
+        }
+    }
+}
+
 /// Where the notice card goes (`notice.corner`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeCorner {
@@ -291,6 +320,12 @@ impl Default for NoticeConfig {
     }
 }
 
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self { monitor: OverlayMonitor::DEFAULT.as_str().into() }
+    }
+}
+
 impl Default for UpdatesConfig {
     fn default() -> Self {
         Self { check_automatically: true }
@@ -335,6 +370,7 @@ impl Config {
         self.clip_layout()?;
         self.recording_layout()?;
         self.notice_corner()?;
+        self.overlay_monitor()?;
         if self.replay.max_ram_mb != 0 && self.replay.max_ram_mb < 64 {
             bail!("replay.max_ram_mb must be 0 (automatic) or at least 64");
         }
@@ -351,10 +387,15 @@ impl Config {
     }
 
     /// Whether going from these settings to `new` means restarting capture
-    /// (and clearing the replay buffer). Only the update and notice
-    /// settings can change without a restart.
+    /// (and clearing the replay buffer). Only the update, notice and
+    /// overlay settings can change without a restart.
     pub fn needs_capture_restart(&self, new: &Config) -> bool {
-        let same_otherwise = Config { updates: self.updates.clone(), notice: self.notice.clone(), ..new.clone() };
+        let same_otherwise = Config {
+            updates: self.updates.clone(),
+            notice: self.notice.clone(),
+            overlay: self.overlay.clone(),
+            ..new.clone()
+        };
         same_otherwise != *self
     }
 
@@ -383,6 +424,14 @@ impl Config {
                 "notice.corner must be \"bottom_left\", \"bottom_right\", \"top_left\", \"top_right\" or \"off\", got {:?}",
                 self.notice.corner
             ),
+        }
+    }
+
+    pub fn overlay_monitor(&self) -> Result<OverlayMonitor> {
+        let lower = self.overlay.monitor.to_ascii_lowercase();
+        match OverlayMonitor::ALL.into_iter().find(|m| m.as_str() == lower) {
+            Some(m) => Ok(m),
+            None => bail!("overlay.monitor must be \"primary\" or \"focused\", got {:?}", self.overlay.monitor),
         }
     }
 
@@ -679,6 +728,18 @@ mod tests {
         assert!(Config::from_toml("[notice]\ncorner = \"middle\"\n").is_err());
         // Moving the card doesn't restart capture.
         assert!(!Config::default().needs_capture_restart(&top));
+    }
+
+    #[test]
+    fn overlay_monitor() {
+        // The primary monitor by default, also for files from before the setting.
+        assert_eq!(Config::default().overlay_monitor().unwrap(), OverlayMonitor::Primary);
+        assert_eq!(Config::from_toml("[video]\nfps = 60\n").unwrap().overlay_monitor().unwrap(), OverlayMonitor::Primary);
+        let focused = Config::from_toml("[overlay]\nmonitor = \"focused\"\n").unwrap();
+        assert_eq!(focused.overlay_monitor().unwrap(), OverlayMonitor::Focused);
+        assert_eq!(Config::from_toml(&focused.to_toml()).unwrap(), focused);
+        assert!(Config::from_toml("[overlay]\nmonitor = \"second\"\n").is_err());
+        assert!(!Config::default().needs_capture_restart(&focused));
     }
 
     #[test]
