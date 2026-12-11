@@ -23,6 +23,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::{
@@ -117,6 +118,51 @@ struct Av1Output {
     logged_layout: bool,
 }
 
+/// How long `nvEncLockBitstream` blocks, measured to decide whether async
+/// mode is worth it: a line a minute, and one line the first time a single
+/// wait exceeds `LONG_LOCK_WAIT`. Two `Instant::now` calls per output.
+struct LockWaits {
+    since: Instant,
+    count: u32,
+    total: Duration,
+    max: Duration,
+    logged_long: bool,
+}
+
+const LOCK_WAIT_REPORT_EVERY: Duration = Duration::from_secs(60);
+const LONG_LOCK_WAIT: Duration = Duration::from_millis(4);
+
+impl LockWaits {
+    fn new() -> Self {
+        Self { since: Instant::now(), count: 0, total: Duration::ZERO, max: Duration::ZERO, logged_long: false }
+    }
+
+    /// One lock that started at `start` and returned at `end`.
+    fn add(&mut self, start: Instant, end: Instant) {
+        let waited = end.duration_since(start);
+        self.count += 1;
+        self.total += waited;
+        self.max = self.max.max(waited);
+        if !self.logged_long && waited > LONG_LOCK_WAIT {
+            self.logged_long = true;
+            log::info!("nvenc: a lock wait took {:.2} ms (the first over {} ms)", ms(waited), LONG_LOCK_WAIT.as_millis());
+        }
+        if end.duration_since(self.since) >= LOCK_WAIT_REPORT_EVERY {
+            log::info!(
+                "nvenc: lock wait avg {:.2} ms, max {:.2} ms over {} outputs",
+                ms(self.total / self.count.max(1)),
+                ms(self.max),
+                self.count
+            );
+            *self = Self { since: end, logged_long: self.logged_long, ..Self::new() };
+        }
+    }
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
 pub struct Encoder {
     api: NV_ENCODE_API_FUNCTION_LIST,
     session: *mut c_void,
@@ -131,6 +177,7 @@ pub struct Encoder {
     pending: Vec<usize>,
     settings: EncoderSettings,
     force_idr: bool,
+    lock_waits: LockWaits,
 }
 
 // The encoder session is used from one thread at a time (the video thread).
@@ -174,6 +221,7 @@ impl Encoder {
             pending: Vec::new(),
             settings: settings.clone(),
             force_idr: false,
+            lock_waits: LockWaits::new(),
         };
 
         let mut open = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
@@ -429,7 +477,11 @@ impl Encoder {
                 outputBitstream: self.slots[i].bitstream,
                 ..unsafe { std::mem::zeroed() }
             };
-            check(call!(self.nvEncLockBitstream(self.session, &mut lock)), "lock bitstream")?;
+            // Synchronous mode: this blocks until the frame is encoded.
+            let start = Instant::now();
+            let locked = call!(self.nvEncLockBitstream(self.session, &mut lock));
+            self.lock_waits.add(start, Instant::now());
+            check(locked, "lock bitstream")?;
             let data = unsafe {
                 std::slice::from_raw_parts(lock.bitstreamBufferPtr as *const u8, lock.bitstreamSizeInBytes as usize)
             };
