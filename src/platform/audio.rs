@@ -28,6 +28,7 @@
 //! opened and closed with them. Only the captures some running stream
 //! needs are open.
 
+use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -644,6 +645,13 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
                 input.close();
             }
         }
+        // A closed input's device warning no longer applies.
+        if !needs_system {
+            *notices.system.lock().unwrap() = None;
+        }
+        if !needs_mic {
+            *notices.mic.lock().unwrap() = None;
+        }
 
         // Follow the foreground game once a second.
         if last_game_check.elapsed() >= Duration::from_secs(1) {
@@ -733,13 +741,15 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         }
 
         for k in start..target {
-            let frame = |input: &mut Input, needed: bool| if needed { input.frame(k) } else { silence.clone() };
+            // Unneeded inputs lend the shared silence instead of a new buffer.
+            let frame =
+                |input: &mut Input, needed: bool| if needed { Cow::Owned(input.frame(k)) } else { Cow::Borrowed(&silence[..]) };
             let sys = frame(&mut system, needs_system);
             let mic_pcm = frame(&mut mic, needs_mic);
             let game_pcm = frame(&mut game_in, needs_game);
             let others_pcm = frame(&mut others_in, needs_others);
             let mix = if uses(AudioStream::Mix) {
-                let mut mix = sys.clone();
+                let mut mix = sys.to_vec();
                 mix_into(&mut mix, &mic_pcm);
                 mix
             } else {

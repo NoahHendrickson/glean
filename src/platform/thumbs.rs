@@ -104,10 +104,22 @@ impl Thumbnailer {
     }
 }
 
+/// Writes the JPEG beside `path` and renames it into place once complete,
+/// so the clip list never finds a half-written thumbnail.
 fn save_jpeg(bgra: &[u8], width: u32, height: u32, stride: u32, path: &std::path::Path) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let part = path.with_extension("jpg.part");
+    let written = encode_jpeg(bgra, width, height, stride, &part).and_then(|()| Ok(std::fs::rename(&part, path)?));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
+/// Encodes the frame as a JPEG at `part`. The file is closed on return.
+fn encode_jpeg(bgra: &[u8], width: u32, height: u32, stride: u32, part: &std::path::Path) -> Result<()> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let bitmap = wic.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, stride, bgra)?;
@@ -127,7 +139,7 @@ fn save_jpeg(bgra: &[u8], width: u32, height: u32, stride: u32, path: &std::path
         )?;
 
         let stream = wic.CreateStream()?;
-        stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), 0x4000_0000 /* GENERIC_WRITE */)?;
+        stream.InitializeFromFilename(&HSTRING::from(part.as_os_str()), 0x4000_0000 /* GENERIC_WRITE */)?;
         let encoder = wic.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
         encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
         let mut frame = None;

@@ -41,8 +41,8 @@ const NOT_GAMES: &[&str] = &[
 #[derive(Default)]
 pub struct GameDetector {
     /// The (window, process) last looked up, and the executable name the
-    /// snapshot gave (None: not in it).
-    last: Option<((isize, u32), Option<String>)>,
+    /// snapshot gave for it.
+    last: Option<((isize, u32), String)>,
 }
 
 impl GameDetector {
@@ -70,11 +70,13 @@ impl GameDetector {
             let name = match &self.last {
                 Some((k, name)) if *k == key => name.clone(),
                 _ => {
-                    let name = process_name(pid);
+                    // A failed lookup isn't cached, so a transient failure is
+                    // retried on the next check.
+                    let name = process_name(pid)?;
                     self.last = Some((key, name.clone()));
                     name
                 }
-            }?;
+            };
             if NOT_GAMES.contains(&name.to_ascii_lowercase().as_str()) {
                 return None;
             }
