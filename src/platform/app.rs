@@ -165,8 +165,9 @@ impl Engine {
 
 /// The startup line for an SSD buffer: its size, and the RAM it costs.
 fn log_disk_buffer(cfg: &Config, target: &DiskTarget, sector: usize) {
-    // Video frames plus three AAC tracks at 48 kHz, 1024 samples a frame.
-    let entries_per_second = cfg.video.fps as u64 + 3 * 48_000 / 1024;
+    // Video frames plus the clip layout's AAC tracks at 48 kHz, 1024
+    // samples a frame (recording-only tracks are never buffered).
+    let entries_per_second = cfg.video.fps as u64 + cfg.clip_streams().len() as u64 * 48_000 / 1024;
     let index = entries_per_second * (cfg.replay.seconds as u64 + 2) * std::mem::size_of::<DiskEntry>() as u64;
     // The staging block plus up to two kept for reuse.
     let blocks = 3 * BLOCK as u64;

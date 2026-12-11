@@ -81,15 +81,24 @@ impl Shared {
 
     /// Route an encoded packet to the replay ring and any recording.
     pub fn push(&self, packet: Packet) {
-        let mut tap = self.tap.lock().unwrap();
-        // A failed send means the writer stopped (write error): end the recording.
-        if let Some(tx) = &*tap
-            && tx.send(packet.clone()).is_err()
-        {
-            *tap = None;
+        self.push_to(packet, true, true);
+    }
+
+    /// Route an encoded packet to the replay ring (unless paused) if
+    /// `to_ring`, and to the recording (if one runs) if `to_tap`. Audio
+    /// streams go only where their layouts put them: the clip layout's to
+    /// the ring, the recording layout's to the recording.
+    pub fn push_to(&self, packet: Packet, to_ring: bool, to_tap: bool) {
+        if to_tap {
+            let mut tap = self.tap.lock().unwrap();
+            // A failed send means the writer stopped (write error): end the recording.
+            if let Some(tx) = &*tap
+                && tx.send(packet.clone()).is_err()
+            {
+                *tap = None;
+            }
         }
-        drop(tap);
-        if !self.paused.load(Ordering::Relaxed) {
+        if to_ring && !self.paused.load(Ordering::Relaxed) {
             self.ring.lock().unwrap().push(packet);
         }
     }

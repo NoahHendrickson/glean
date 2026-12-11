@@ -338,22 +338,25 @@ impl Config {
         TrackLayout::parse("audio.recording_tracks", &self.audio.recording_tracks)
     }
 
-    /// The audio streams to capture and keep in the replay buffer: every
-    /// stream either layout uses, by index. A layout that doesn't parse
-    /// counts as its default (`validate` rejects it anyway).
-    pub fn audio_streams(&self) -> Vec<AudioStream> {
-        let clip = self.clip_layout().unwrap_or(TrackLayout::CLIP_DEFAULT);
-        let recording = self.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT);
-        let mut all: Vec<AudioStream> = clip.streams().iter().chain(recording.streams()).copied().collect();
-        all.sort();
-        all.dedup();
-        all
+    /// The audio streams the replay buffer keeps: the clip layout's, in
+    /// file order. They are captured and encoded all the time. A layout
+    /// that doesn't parse counts as its default (`validate` rejects it
+    /// anyway).
+    pub fn clip_streams(&self) -> &'static [AudioStream] {
+        self.clip_layout().unwrap_or(TrackLayout::CLIP_DEFAULT).streams()
+    }
+
+    /// The audio streams a recording gets: the recording layout's, in file
+    /// order. Those the clip layout doesn't share (and any capture only
+    /// they need) run only while a recording does.
+    pub fn recording_streams(&self) -> &'static [AudioStream] {
+        self.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT).streams()
     }
 
     /// Bytes per second the buffer takes: the video bitrate plus one AAC
-    /// track at ~192 kbps per audio stream kept.
+    /// track at ~192 kbps per audio stream kept (the clip layout's).
     fn buffer_bytes_per_second(&self) -> u64 {
-        (self.video.bitrate_mbps as u64 * 1_000_000 + self.audio_streams().len() as u64 * 192_000) / 8
+        (self.video.bitrate_mbps as u64 * 1_000_000 + self.clip_streams().len() as u64 * 192_000) / 8
     }
 
     /// Estimated bytes the replay buffer holds at these settings, in MB.
@@ -674,24 +677,26 @@ mod tests {
     }
 
     #[test]
-    fn audio_streams_are_the_union_of_both_layouts() {
+    fn the_buffer_keeps_only_the_clip_streams() {
         use AudioStream::*;
         let mut cfg = Config::default(); // One + Mix + separate
-        assert_eq!(cfg.audio_streams(), [Mix, Game, Mic, PcSounds]);
-        cfg.audio.recording_tracks = "one".into();
-        assert_eq!(cfg.audio_streams(), [Mix]);
+        assert_eq!(cfg.clip_streams(), [Mix]);
+        assert_eq!(cfg.recording_streams(), [Mix, Game, PcSounds, Mic]);
         cfg.audio.clip_tracks = "two".into();
-        assert_eq!(cfg.audio_streams(), [Mix, Mic, PcSound]);
         cfg.audio.recording_tracks = "three".into();
-        assert_eq!(cfg.audio_streams(), [Game, Mic, PcSound, PcSounds]);
-        cfg.audio.clip_tracks = "mix_separate".into();
-        cfg.audio.recording_tracks = "two".into();
-        assert_eq!(cfg.audio_streams(), AudioStream::ALL);
-        // The buffer estimate counts one AAC track per stream kept.
-        let one = Config::from_toml("[audio]\nrecording_tracks = \"one\"\n").unwrap();
-        let five = cfg;
-        assert_eq!(five.buffer_bytes_per_second(), one.buffer_bytes_per_second() + 4 * 192_000 / 8);
-        assert!(five.estimated_buffer_mb() > one.estimated_buffer_mb());
+        assert_eq!(cfg.clip_streams(), [PcSound, Mic]);
+        assert_eq!(cfg.recording_streams(), [Game, PcSounds, Mic]);
+        // A layout that doesn't parse counts as its default.
+        cfg.audio.clip_tracks = "five".into();
+        assert_eq!(cfg.clip_streams(), [Mix]);
+        // The buffer estimate counts one AAC track per clip stream: the
+        // recording's own tracks are never buffered.
+        let one = Config::default();
+        let solo = Config::from_toml("[audio]\nrecording_tracks = \"one\"\n").unwrap();
+        assert_eq!(one.buffer_bytes_per_second(), solo.buffer_bytes_per_second());
+        let four = Config::from_toml("[audio]\nclip_tracks = \"mix_separate\"\n").unwrap();
+        assert_eq!(four.buffer_bytes_per_second(), one.buffer_bytes_per_second() + 3 * 192_000 / 8);
+        assert!(four.estimated_buffer_mb() > one.estimated_buffer_mb());
     }
 
     #[test]

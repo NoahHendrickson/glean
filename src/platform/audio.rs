@@ -20,8 +20,13 @@
 //! plugging it back in works.
 //!
 //! The streams (`AudioStream`): Mix = system + mic, Game, Mic, PC sound =
-//! system alone, PC sounds = others. Only those the clip and recording
-//! layouts use are encoded, and only the captures they need are opened.
+//! system alone, PC sounds = others. The clip layout's streams are encoded
+//! all the time and go to the replay buffer. The recording layout's go to
+//! the recording; those the clip layout doesn't share get their encoders
+//! when a recording starts and lose them when it stops, and a capture only
+//! they need (the game and PC sounds loopbacks, with the defaults) is
+//! opened and closed with them. Only the captures some running stream
+//! needs are open.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -263,6 +268,18 @@ impl Input {
                 self.retry_at = Instant::now() + Duration::from_millis(500);
             }
         }
+    }
+
+    /// Stop capturing and forget what was buffered: no running stream
+    /// needs this input.
+    fn close(&mut self) {
+        if self.source.take().is_some() {
+            log::info!("audio: {} capture stopped", self.label);
+        }
+        if self.timeline.write_pos().is_some() {
+            self.timeline = Timeline::new(SAMPLE_RATE, CHANNELS);
+        }
+        self.retry_at = Instant::now();
     }
 
     /// Frame `k` from this input, or silence if it has none.
@@ -508,6 +525,29 @@ impl AudioNotices {
     }
 }
 
+/// One stream's encoder, and where its packets go.
+struct StreamOut {
+    stream: AudioStream,
+    encoder: AacEncoder,
+    /// In the clip layout: to the replay buffer.
+    clip: bool,
+    /// In the recording layout: to the recording, while one runs.
+    recording: bool,
+}
+
+fn encoders(streams: &[AudioStream], clip: &[AudioStream], recording: &[AudioStream]) -> Result<Vec<StreamOut>> {
+    streams
+        .iter()
+        .map(|&s| {
+            Ok(StreamOut { stream: s, encoder: AacEncoder::new()?, clip: clip.contains(&s), recording: recording.contains(&s) })
+        })
+        .collect()
+}
+
+fn names(streams: &[AudioStream]) -> String {
+    streams.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")
+}
+
 pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game>>>, notices: Arc<AudioNotices>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -516,19 +556,21 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         log::error!("audio disabled: {e:#}");
         return;
     }
-    // The streams both layouts need, and an encoder for each.
-    let streams = cfg.audio_streams();
-    let uses = |s: AudioStream| streams.contains(&s);
-    let make = || -> Result<Vec<(AudioStream, AacEncoder)>> {
-        streams.iter().map(|&s| Ok((s, AacEncoder::new()?))).collect()
-    };
-    let mut encoders = match make() {
+    // The clip layout's streams run all the time. The recording layout's
+    // others get encoders only while a recording runs.
+    let clip_streams = cfg.clip_streams();
+    let recording_streams = cfg.recording_streams();
+    let recording_only: Vec<AudioStream> =
+        recording_streams.iter().copied().filter(|s| !clip_streams.contains(s)).collect();
+    let mut always = match encoders(clip_streams, clip_streams, recording_streams) {
         Ok(e) => e,
         Err(e) => {
             log::error!("audio disabled: {e:#}");
             return;
         }
     };
+    let mut for_recording: Vec<StreamOut> = Vec::new();
+    let mut recording = false;
 
     let mut system = Input::new("system");
     let mut mic = Input::new("mic");
@@ -540,9 +582,47 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
     let mut last_game_check = Instant::now() - Duration::from_secs(10);
     let mut last_device_check = Instant::now();
     let mut next_k: Option<i64> = None;
+    let silence = vec![0i16; FRAME as usize * CHANNELS as usize];
 
     while !shared.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(10));
+
+        // A recording started or stopped: start or drop the encoders only it
+        // uses (fresh ones each time, so a recording never begins with the
+        // tail of the last). Checked every tick, so its tracks start within
+        // one; until their captures deliver, they hold silence.
+        let now_recording = shared.recording();
+        if now_recording != recording {
+            recording = now_recording;
+            if recording && !recording_only.is_empty() {
+                match encoders(&recording_only, clip_streams, recording_streams) {
+                    Ok(e) => {
+                        for_recording = e;
+                        log::info!("audio: recording tracks started ({})", names(&recording_only));
+                    }
+                    Err(e) => log::warn!("audio: the recording's own tracks are unavailable: {e:#}"),
+                }
+            } else if !for_recording.is_empty() {
+                for_recording.clear();
+                log::info!("audio: recording tracks stopped ({})", names(&recording_only));
+            }
+        }
+        let running: Vec<AudioStream> = always.iter().chain(&for_recording).map(|s| s.stream).collect();
+        let uses = |s: AudioStream| running.contains(&s);
+        // Which captures the running streams need: system audio feeds Mix
+        // and PC sound, the mic Mix and Mic, the game and PC sounds
+        // loopbacks their own streams. The rest are closed.
+        let needs_system = uses(AudioStream::Mix) || uses(AudioStream::PcSound);
+        let needs_mic = uses(AudioStream::Mix) || uses(AudioStream::Mic);
+        let needs_game = uses(AudioStream::Game);
+        let needs_others = uses(AudioStream::PcSounds);
+        for (input, needed) in
+            [(&mut system, needs_system), (&mut mic, needs_mic), (&mut game_in, needs_game), (&mut others_in, needs_others)]
+        {
+            if !needed {
+                input.close();
+            }
+        }
 
         // Follow the foreground game once a second.
         if last_game_check.elapsed() >= Duration::from_secs(1) {
@@ -583,22 +663,19 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
             }
         }
 
-        // Only captures some stream uses are opened: system audio feeds Mix
-        // and PC sound, the mic feeds Mix and Mic. An input never opened
-        // stays silent.
-        if uses(AudioStream::Mix) || uses(AudioStream::PcSound) {
+        // An input that is needed but can't open (or has no game to
+        // follow) stays silent.
+        if needs_system {
             system.poll(|| system_choice.open(&notices.system));
         }
-        if uses(AudioStream::Mix) || uses(AudioStream::Mic) {
+        if needs_mic {
             mic.poll(|| mic_choice.open(&notices.mic));
         }
-        if uses(AudioStream::Game)
-            && let Some(g) = &game
-        {
+        if needs_game && let Some(g) = &game {
             let pid = g.pid;
             game_in.poll(|| Source::process_loopback(pid, Loopback::Include));
         }
-        if uses(AudioStream::PcSounds) {
+        if needs_others {
             // Everything but the game; with no game, everything but rewind,
             // which plays nothing.
             let pid = game.as_ref().map_or_else(std::process::id, |g| g.pid);
@@ -606,14 +683,23 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         }
 
         let until = now_hns() - MARGIN_HNS;
-        for input in [&mut system, &mut mic, &mut game_in, &mut others_in] {
-            input.timeline.advance_to(until);
+        let mut inputs = [
+            (&mut system, needs_system),
+            (&mut mic, needs_mic),
+            (&mut game_in, needs_game),
+            (&mut others_in, needs_others),
+        ];
+        // Closed inputs aren't advanced, so they hold nothing.
+        for (input, needed) in &mut inputs {
+            if *needed {
+                input.timeline.advance_to(until);
+            }
         }
         let target = (until as i128 * SAMPLE_RATE as i128 / HNS_PER_SECOND as i128) as i64 / FRAME;
         let start = *next_k.get_or_insert(target);
         if !shared.active() {
             // Nothing is being kept: drop captured audio so it can't pile up.
-            for input in [&mut system, &mut mic, &mut game_in, &mut others_in] {
+            for (input, _) in &mut inputs {
                 input.timeline.discard_before(target);
             }
             next_k = Some(target);
@@ -621,35 +707,42 @@ pub fn run(cfg: Config, shared: Arc<Shared>, current_game: Arc<Mutex<Option<Game
         }
 
         for k in start..target {
-            let sys = system.frame(k);
-            let mic_pcm = mic.frame(k);
-            let game_pcm = game_in.frame(k);
-            let others_pcm = others_in.frame(k);
-            let mut mix = sys.clone();
-            mix_into(&mut mix, &mic_pcm);
+            let frame = |input: &mut Input, needed: bool| if needed { input.frame(k) } else { silence.clone() };
+            let sys = frame(&mut system, needs_system);
+            let mic_pcm = frame(&mut mic, needs_mic);
+            let game_pcm = frame(&mut game_in, needs_game);
+            let others_pcm = frame(&mut others_in, needs_others);
+            let mix = if uses(AudioStream::Mix) {
+                let mut mix = sys.clone();
+                mix_into(&mut mix, &mic_pcm);
+                mix
+            } else {
+                Vec::new()
+            };
             let pts = k * FRAME * HNS_PER_SECOND / SAMPLE_RATE as i64;
 
-            for (stream, encoder) in &mut encoders {
-                let pcm: &[i16] = match stream {
+            for out in always.iter_mut().chain(for_recording.iter_mut()) {
+                let pcm: &[i16] = match out.stream {
                     AudioStream::Mix => &mix,
                     AudioStream::Game => &game_pcm,
                     AudioStream::Mic => &mic_pcm,
                     AudioStream::PcSound => &sys,
                     AudioStream::PcSounds => &others_pcm,
                 };
-                match encoder.encode(pcm, pts, FRAME_HNS) {
+                match out.encoder.encode(pcm, pts, FRAME_HNS) {
                     Ok(frames) => {
                         for f in frames {
-                            shared.push(Packet {
-                                stream: stream.id(),
+                            let packet = Packet {
+                                stream: out.stream.id(),
                                 pts: f.pts,
                                 duration: FRAME_HNS,
                                 keyframe: true,
                                 data: Arc::from(f.data),
-                            });
+                            };
+                            shared.push_to(packet, out.clip, out.recording && recording);
                         }
                     }
-                    Err(e) => log::warn!("audio: encode failed on {}: {e:#}", stream.name()),
+                    Err(e) => log::warn!("audio: encode failed on {}: {e:#}", out.stream.name()),
                 }
             }
         }

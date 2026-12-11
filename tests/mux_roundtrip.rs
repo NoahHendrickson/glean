@@ -340,6 +340,53 @@ both_codecs!(recorder_started_mid_stream_is_clean: recorder_started_mid_stream_i
 both_codecs!(recorder_writes_moov_after_mdat: recorder_writes_moov_after_mdat_hevc, recorder_writes_moov_after_mdat_av1);
 both_codecs!(clip_ends_with_its_audio: clip_ends_with_its_audio_hevc, clip_ends_with_its_audio_av1);
 both_codecs!(disk_clip_is_byte_identical: disk_clip_is_byte_identical_hevc, disk_clip_is_byte_identical_av1);
+both_codecs!(recorder_late_track_stays_in_sync: recorder_late_track_stays_in_sync_hevc, recorder_late_track_stays_in_sync_av1);
+
+/// A recording's own tracks (Game, PC sounds, Mic with the defaults) are
+/// only captured once the recording starts, so their first packet can come
+/// after the video's first frame. The edit list's empty lead-in places it
+/// at its real time: the track starts late, in sync, instead of being
+/// pulled forward to time zero.
+fn recorder_late_track_stays_in_sync(codec: VideoCodec) {
+    if !can_test(codec) {
+        return;
+    }
+    let fx = fixture("late-track", codec);
+    let video_start = fx.packets.iter().find(|p| p.stream == StreamId::Video).unwrap().pts;
+    let late = HNS_PER_SECOND / 10;
+    // The mic track (stream 2) begins 100 ms into the recording, give or
+    // take where its frames fall.
+    let packets: Vec<Packet> = live_order(&fx.packets)
+        .into_iter()
+        .filter(|p| p.stream != StreamId::Audio(2) || p.pts >= video_start + late)
+        .collect();
+    let first_mic = packets.iter().filter(|p| p.stream == StreamId::Audio(2)).map(|p| p.pts).min().unwrap();
+    let out = fx.dir.join("recording.mp4");
+    record(&packets, &out, &fx.video);
+
+    let errs = decode_errors(&out);
+    assert!(errs.is_empty(), "{errs}");
+    let rows = stream_times(&out);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    // Video and Mix start at zero; Mic where its first frame was captured.
+    let mic_start = (first_mic - video_start) as f64 / HNS_PER_SECOND as f64;
+    assert!(rows[0].0.abs() < 0.001 && rows[1].0.abs() < 0.001, "{rows:?}");
+    assert!((rows[2].0 - mic_start).abs() < 0.0015, "mic starts at {} not {mic_start}: {rows:?}", rows[2].0);
+    // Every mic packet is presented at its own capture time.
+    let mic = probe_packets(&out, "a:1");
+    let want: Vec<i64> = {
+        let mut p: Vec<i64> = packets.iter().filter(|p| p.stream == StreamId::Audio(2)).map(|p| p.pts - video_start).collect();
+        p.sort();
+        p
+    };
+    assert_eq!(mic.len(), want.len());
+    for ((got, _), want) in mic.iter().zip(&want) {
+        assert!((got - want).abs() <= 10_000, "mic packet at {got} HNS, captured at {want}");
+    }
+    // And the mix is untouched.
+    assert_eq!(audio_md5(&out, "a:0"), audio_md5(&fx.src, "a:0"));
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
 
 /// A clip saved from the SSD buffer is the same file, byte for byte, as one
 /// saved from the RAM ring that saw the same packets: with the buffer file

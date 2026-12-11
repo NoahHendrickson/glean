@@ -15,9 +15,10 @@ pub enum StreamId {
     Audio(u8),
 }
 
-/// The audio streams the audio thread can produce. It encodes the ones
-/// the clip and recording layouts use; each writer picks its own, in its
-/// layout's order.
+/// The audio streams the audio thread can produce. The clip layout's are
+/// encoded all the time and go to the replay buffer; the recording
+/// layout's go to a recording, and those only it uses are encoded only
+/// while it runs. Each writer picks its own, in its layout's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AudioStream {
     /// Everything the output plays (system loopback) plus the mic.
