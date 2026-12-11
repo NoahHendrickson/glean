@@ -13,6 +13,12 @@
 //! stores as a sample. Temporal units come out in presentation order, so
 //! each gets the next input timestamp in submission order: pts is
 //! monotonic, decode time equals presentation time, and no `ctts` is needed.
+//!
+//! Every packet leaves here as a finished MP4 sample (`SampleConverter`),
+//! converted straight from the locked output buffer, so the replay buffer
+//! stores samples and saving a clip never converts or copies a payload.
+//! The codec configuration found on the way (`new_config`) goes into the
+//! stream's `VideoParams`.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -30,6 +36,7 @@ use windows::core::{Interface, PCSTR, w};
 use super::nvenc_sys::*;
 use crate::media::VideoCodec;
 use crate::mux::av1::{TemporalUnits, is_sync_sample};
+use crate::mux::{CodecConfig, SampleConverter};
 
 const fn struct_version(ver: u32) -> u32 {
     NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24) | (ver << 16) | (0x7 << 28)
@@ -84,6 +91,7 @@ pub struct EncoderSettings {
 }
 
 pub struct EncodedPacket {
+    /// One MP4 sample.
     pub data: Vec<u8>,
     pub pts: i64,
     pub keyframe: bool,
@@ -115,6 +123,8 @@ pub struct Encoder {
     codec: VideoCodec,
     codec_guid: GUID,
     av1: Option<Av1Output>,
+    /// Turns output into MP4 samples and collects `hvcC`/`av1C` material.
+    samples: SampleConverter,
     slots: Vec<Slot>,
     next: usize,
     /// Slots submitted but not yet read back, oldest first.
@@ -158,6 +168,7 @@ impl Encoder {
             codec: VideoCodec::Hevc,
             codec_guid: CODEC_HEVC,
             av1: None,
+            samples: SampleConverter::new(VideoCodec::Hevc)?,
             slots: Vec::new(),
             next: 0,
             pending: Vec::new(),
@@ -185,6 +196,7 @@ impl Encoder {
             VideoCodec::Hevc => VideoCodec::Hevc,
             VideoCodec::H264 => bail!("H.264 encoding is not supported"),
         };
+        enc.samples = SampleConverter::new(enc.codec)?;
         if enc.codec == VideoCodec::Av1 {
             enc.codec_guid = CODEC_AV1;
             enc.av1 = Some(Av1Output::default());
@@ -305,6 +317,14 @@ impl Encoder {
         self.codec
     }
 
+    /// The stream's codec configuration, when it is complete and new: after
+    /// the call to `encode` that returned the first key frame (call it
+    /// before storing that call's packets), and again only if the stream
+    /// ever brings a parameter set not seen before.
+    pub fn new_config(&mut self) -> Option<CodecConfig> {
+        self.samples.new_config()
+    }
+
     fn make_slot(&mut self, device: &ID3D11Device) -> Result<Slot> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: self.settings.width,
@@ -412,17 +432,20 @@ impl Encoder {
             check(call!(self.nvEncLockBitstream(self.session, &mut lock)), "lock bitstream")?;
             let data = unsafe {
                 std::slice::from_raw_parts(lock.bitstreamBufferPtr as *const u8, lock.bitstreamSizeInBytes as usize)
-            }
-            .to_vec();
-            check(call!(self.nvEncUnlockBitstream(self.session, self.slots[i].bitstream)), "unlock bitstream")?;
-            match &mut self.av1 {
-                Some(av1) => av1.take(&data, &lock, &mut out)?,
-                None => out.push(EncodedPacket {
-                    data,
-                    pts: lock.outputTimeStamp as i64,
-                    keyframe: lock.pictureType == NV_ENC_PIC_TYPE_IDR,
+            };
+            // Converted while locked: the sample is the only copy made.
+            let taken = match &mut self.av1 {
+                Some(av1) => av1.take(data, &lock, &mut self.samples, &mut out),
+                None => self.samples.convert(data).map(|sample| {
+                    out.push(EncodedPacket {
+                        data: sample,
+                        pts: lock.outputTimeStamp as i64,
+                        keyframe: lock.pictureType == NV_ENC_PIC_TYPE_IDR,
+                    })
                 }),
-            }
+            };
+            check(call!(self.nvEncUnlockBitstream(self.session, self.slots[i].bitstream)), "unlock bitstream")?;
+            taken?;
         }
         // Inputs whose outputs are done can be unmapped and reused.
         for slot in &mut self.slots {
@@ -465,9 +488,15 @@ impl Encoder {
 }
 
 impl Av1Output {
-    /// Regroups one output buffer into temporal units and stamps each with
-    /// the oldest unused input timestamp.
-    fn take(&mut self, data: &[u8], lock: &NV_ENC_LOCK_BITSTREAM, out: &mut Vec<EncodedPacket>) -> Result<()> {
+    /// Regroups one output buffer into temporal units, stamps each with the
+    /// oldest unused input timestamp, and converts it to a sample.
+    fn take(
+        &mut self,
+        data: &[u8],
+        lock: &NV_ENC_LOCK_BITSTREAM,
+        samples: &mut SampleConverter,
+        out: &mut Vec<EncodedPacket>,
+    ) -> Result<()> {
         let units = self.units.push(data).context("reading NVENC AV1 output")?;
         if !self.logged_layout && (units.len() != 1 || self.pts.front() != Some(&(lock.outputTimeStamp as i64))) {
             // Expected with B-frames if NVENC returns one coded frame per
@@ -484,7 +513,7 @@ impl Av1Output {
         for unit in units {
             let pts = self.pts.pop_front().context("NVENC AV1 produced more shown frames than inputs")?;
             let keyframe = is_sync_sample(&unit);
-            out.push(EncodedPacket { data: unit, pts, keyframe });
+            out.push(EncodedPacket { data: samples.convert(&unit)?, pts, keyframe });
         }
         Ok(())
     }

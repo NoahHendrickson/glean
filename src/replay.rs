@@ -9,13 +9,15 @@
 //! RAM ring until it holds the full replay length, and only then replaces
 //! it, so going back to the SSD loses no history.
 
+use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::disk_ring::{DiskClip, DiskRing, ReadError};
-use crate::media::Packet;
+use crate::media::{AudioParams, Packet, VideoParams};
+use crate::mux::{Clip, write_mp4};
 use crate::ring::ReplayRing;
 
 /// How often to try the SSD again after it failed or was refused.
@@ -164,8 +166,8 @@ impl ReplayBuffer {
     }
 
     /// The packets for a clip of the last `duration` HNS, chosen exactly as
-    /// `ReplayRing::snapshot` chooses them. Cheap; call `read_clip` to
-    /// fetch payloads from the SSD outside the buffer's lock.
+    /// `ReplayRing::snapshot` chooses them. Cheap: payloads are fetched
+    /// later, outside the buffer's lock (see `write_clip`).
     pub fn clip(&self, duration: i64) -> ClipSource {
         match &self.mode {
             Mode::Memory(ring) | Mode::Warming { ram: ring, .. } => ClipSource::Ready(ring.snapshot(duration)),
@@ -258,28 +260,59 @@ fn unavailable_notice(reason: &str) -> String {
 }
 
 impl ClipSource {
+    /// Every packet with its payload. From the SSD this holds the whole
+    /// clip in RAM; saving uses `write_mp4`, which doesn't.
     pub fn read(self) -> Result<Vec<Packet>, ReadError> {
         match self {
             ClipSource::Ready(packets) => Ok(packets),
             ClipSource::Disk(clip) => clip.read(),
         }
     }
+
+    /// Writes the clip as an MP4: from RAM straight out of the packets'
+    /// shared buffers, from the SSD through a few blocks of cache.
+    pub fn write_mp4<W: Write>(&self, out: &mut W, video: &VideoParams, audio: &[(u8, AudioParams)]) -> Result<()> {
+        match self {
+            ClipSource::Ready(packets) => write_mp4(out, &Clip { video, audio, packets }),
+            ClipSource::Disk(clip) => clip.write_mp4(out, video, audio),
+        }
+    }
 }
 
-/// A clip of the last `duration` HNS with payloads, from whichever ring
-/// holds the buffer. The buffer is locked only to locate the packets; disk
-/// reads happen after, so capture never waits on them. A read that races
-/// an overwrite of the oldest packets takes a fresh snapshot.
-pub fn read_clip(buffer: &Mutex<ReplayBuffer>, duration: i64) -> Result<Vec<Packet>> {
+/// Saves a clip of the last `duration` HNS from whichever ring holds the
+/// buffer, as an MP4 written to what `create` returns. The buffer is locked
+/// only to locate the packets (`video` is read under the same lock, so the
+/// codec configuration matches them); payloads are read and written after,
+/// so capture never waits on the save.
+///
+/// A read that races an overwrite of the clip's oldest packets is noticed
+/// as soon as the block is read. The save then starts again from a fresh
+/// snapshot, with a new writer from `create` (which must start the file
+/// over, e.g. by truncating it), up to three times in all.
+pub fn write_clip<W: Write>(
+    buffer: &Mutex<ReplayBuffer>,
+    duration: i64,
+    video: impl Fn() -> Option<VideoParams>,
+    audio: &[(u8, AudioParams)],
+    mut create: impl FnMut() -> Result<W>,
+) -> Result<W> {
     for _ in 0..3 {
-        let source = buffer.lock().unwrap().clip(duration);
-        match source.read() {
-            Ok(packets) => return Ok(packets),
-            Err(ReadError::Overwritten) => {
+        let (source, params) = {
+            let buffer = buffer.lock().unwrap();
+            (buffer.clip(duration), video())
+        };
+        let params = params.context("nothing recorded yet")?;
+        let mut out = create()?;
+        let Err(e) = source.write_mp4(&mut out, &params, audio) else {
+            return Ok(out);
+        };
+        match e.downcast_ref::<ReadError>() {
+            Some(ReadError::Overwritten) => {
                 log::warn!("replay buffer: the clip's oldest packets were overwritten while reading; reading again");
             }
             // The ring is marked failed; the next packet moves to RAM.
-            Err(ReadError::Io(e)) => bail!("reading the replay buffer file failed: {e}"),
+            Some(ReadError::Io(e)) => bail!("reading the replay buffer file failed: {e}"),
+            None => return Err(e),
         }
     }
     bail!("the replay buffer kept overwriting the clip while it was being read")
@@ -289,7 +322,7 @@ pub fn read_clip(buffer: &Mutex<ReplayBuffer>, duration: i64) -> Result<Vec<Pack
 mod tests {
     use super::*;
     use crate::disk_ring::DiskOptions;
-    use crate::disk_ring::tests::{MemStore, stats, stream};
+    use crate::disk_ring::tests::{MemStore, audio_tracks, ram_mp4, stats, stream, video_params};
     use crate::media::HNS_PER_SECOND;
     use std::sync::atomic::Ordering;
 
@@ -328,7 +361,7 @@ mod tests {
         assert!(!st.on_disk && st.fallback);
         assert!(buf.notice().unwrap().contains("disk full"), "{:?}", buf.notice());
         // Every packet from the failure on is in the RAM ring.
-        let clip = read_clip(&Mutex::new(buf), HNS_PER_SECOND).unwrap();
+        let clip = buf.clip(HNS_PER_SECOND).read().unwrap();
         assert_eq!(clip.len(), ram.snapshot(HNS_PER_SECOND).len());
     }
 
@@ -386,11 +419,77 @@ mod tests {
         assert!(!buf.begin_disk_retry(t0 + 10 * RETRY_EVERY), "no retries while on disk");
         // Same clip as a RAM ring that saw everything.
         let m = Mutex::new(buf);
-        let clip = read_clip(&m, HNS_PER_SECOND / 2).unwrap();
+        let clip = m.lock().unwrap().clip(HNS_PER_SECOND / 2).read().unwrap();
         let want = ram.snapshot(HNS_PER_SECOND / 2);
         assert_eq!(clip.len(), want.len());
         assert!(clip.iter().zip(&want).all(|(a, b)| a.pts == b.pts && a.data[..] == b.data[..]));
         m.lock().unwrap().shutdown();
+    }
+
+    /// Saving from the SSD streams the same file as from RAM, and a save
+    /// that finds its oldest blocks overwritten mid-file starts over from a
+    /// fresh snapshot in a fresh file.
+    #[test]
+    fn write_clip_starts_over_after_an_overwrite() {
+        let dur = 100 * HNS_PER_SECOND;
+        let store = MemStore::new(32 * BLK, 512);
+        let buf = std::sync::Arc::new(Mutex::new(ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096))));
+        let packets = stream(3000, 30, 300);
+        let (early, late) = packets.split_at(300);
+        for p in early {
+            buf.lock().unwrap().push(p.clone());
+        }
+        wait_written(&buf);
+        let (video, audio) = (video_params(), audio_tracks());
+        let save = |creates: &mut usize| {
+            write_clip(&buf, dur, || Some(video.clone()), &audio, || {
+                *creates += 1;
+                Ok(Vec::new())
+            })
+        };
+        // Nothing interferes: one file, the same as from RAM.
+        let mut creates = 0;
+        let want = ram_mp4(&buf.lock().unwrap().clip(dur).read().unwrap());
+        assert!(save(&mut creates).unwrap() == want);
+        assert_eq!(creates, 1);
+
+        // At the save's first read from the file, the stream laps the file.
+        let weak = std::sync::Arc::downgrade(&buf);
+        let late = late.to_vec();
+        *store.on_read.lock().unwrap() = Some(Box::new(move || {
+            let buf = weak.upgrade().unwrap();
+            for p in late {
+                buf.lock().unwrap().push(p);
+            }
+            wait_written(&buf);
+        }));
+        let mut creates = 0;
+        let got = save(&mut creates).unwrap();
+        assert_eq!(creates, 2, "the save should have started over once");
+        assert!(store.on_read.lock().unwrap().is_none(), "the hook didn't run");
+        // The second try is the newest history, whole.
+        assert!(got == ram_mp4(&buf.lock().unwrap().clip(dur).read().unwrap()));
+        assert!(buf.lock().unwrap().status().on_disk);
+        buf.lock().unwrap().shutdown();
+    }
+
+    fn wait_written(buf: &Mutex<ReplayBuffer>) {
+        match &buf.lock().unwrap().mode {
+            Mode::Disk(disk) => disk.wait_written(),
+            _ => panic!("not on disk"),
+        }
+    }
+
+    #[test]
+    fn write_clip_needs_video_params() {
+        let buf = Mutex::new(ReplayBuffer::in_memory(HNS_PER_SECOND, usize::MAX));
+        for p in stream(240, 30, 300) {
+            buf.lock().unwrap().push(p);
+        }
+        let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), || Ok(Vec::new())).unwrap_err();
+        assert!(e.to_string().contains("nothing recorded yet"), "{e:#}");
+        let out = write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), || Ok(Vec::new())).unwrap();
+        assert!(out == ram_mp4(&buf.lock().unwrap().clip(HNS_PER_SECOND).read().unwrap()));
     }
 
     #[test]

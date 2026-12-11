@@ -31,8 +31,8 @@ use super::{audio, video};
 use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::media::{AudioParams, HNS_PER_SECOND};
-use crate::mux::{Clip, Mp4Recorder, mp4_duration, write_mp4};
-use crate::replay::{ReplayBuffer, read_clip};
+use crate::mux::{Mp4Recorder, mp4_duration};
+use crate::replay::{ReplayBuffer, write_clip};
 use crate::update::UpdateState;
 
 /// The write totals are logged this often.
@@ -344,18 +344,18 @@ impl App {
             // Audio runs ~150 ms behind video (capture margin + encoder), so
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
-            let video = shared.video.lock().unwrap().clone();
             let tmp = path.with_extension("mp4.part");
             let result = (|| -> Result<PathBuf> {
-                // From the SSD this reads the file; capture keeps running.
-                let packets = read_clip(&shared.ring, seconds * HNS_PER_SECOND)?;
-                let video = video.context("nothing recorded yet")?;
-                let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-                write_mp4(std::io::BufWriter::with_capacity(8 << 20, file), &Clip {
-                    video: &video,
-                    audio: &audio,
-                    packets: &packets,
+                // Streamed: from the SSD each payload is read from the file
+                // as the MP4 needs it, from RAM it is written straight from
+                // the buffer. Capture keeps running. A read that races an
+                // overwrite starts the file over (`File::create` truncates).
+                let video = || shared.video.lock().unwrap().clone();
+                let out = write_clip(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, || {
+                    let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+                    Ok(std::io::BufWriter::with_capacity(8 << 20, file))
                 })?;
+                drop(out); // flushed; closes the file before the rename
                 std::fs::rename(&tmp, &path)?;
                 Ok(path)
             })();

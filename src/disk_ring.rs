@@ -14,12 +14,15 @@
 //! will overwrite are evicted (a whole GOP at a time) before any of it is
 //! written.
 //!
-//! A clip is read back on the saving thread: entries still in the staging
-//! block or the queue come from RAM, the rest from the file through the
-//! store's separate read handle. The writer publishes how far it has
-//! started writing before each write, so a read that raced an overwrite is
-//! detected and retried. A clip read this way is the same packets, byte for
-//! byte, that the RAM ring would have returned.
+//! A clip is read back on the saving thread and streamed into its MP4 as
+//! the file needs each payload, through a cache of a few blocks (8 MiB at
+//! the defaults), so a save never holds the clip in RAM: entries still in
+//! the staging block or the queue come from RAM, the rest from the file
+//! through the store's separate read handle. The writer publishes how far
+//! it has started writing before each write, so a read that raced an
+//! overwrite is detected as soon as the block is read, and the save starts
+//! again from a new snapshot. A clip read this way is the same packets,
+//! byte for byte, that the RAM ring would have returned.
 //!
 //! Everything here is platform-independent: the file is behind `Store`,
 //! which the Windows side implements with unbuffered I/O (`FileStore` over
@@ -317,6 +320,17 @@ pub enum ReadError {
     Overwritten,
     Io(io::Error),
 }
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Overwritten => write!(f, "the clip was overwritten while it was being read"),
+            ReadError::Io(e) => write!(f, "reading the buffer file failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
 
 /// State shared by the ring (on the capture threads) and its writer thread.
 struct Writer {
@@ -636,7 +650,8 @@ fn write_loop(store: &dyn Store, w: &Writer, block: usize, stats: &WriteStats) {
     w.idle.notify_all();
 }
 
-/// A clip's packets, located; `read` fetches their payloads.
+/// A clip's packets, located. `write_mp4` streams it into an MP4 with
+/// only a few blocks in RAM at a time; `read` fetches every payload.
 pub struct DiskClip {
     entries: Vec<DiskEntry>,
     staging_block: u64,
@@ -649,6 +664,16 @@ pub struct DiskClip {
     capacity: u64,
 }
 
+/// Blocks a `ClipReader` keeps read from the file: 8 MiB at the default
+/// block size. An MP4 interleaves tracks by time, and audio reaches the
+/// buffer ~150-350 ms after the video of the same moment, so a save reads
+/// two places a few MB apart, both moving forward; this holds both.
+pub const CACHE_BLOCKS: usize = 8;
+/// What the cache may grow to (32 MiB) if it finds itself reading a block
+/// it already dropped: a very high bitrate puts the two read positions
+/// further apart.
+pub const MAX_CACHE_BLOCKS: usize = 32;
+
 impl DiskClip {
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -658,65 +683,107 @@ impl DiskClip {
         self.entries.is_empty()
     }
 
-    /// The clip's packets with their payloads, in the order the ring
-    /// returned them. An I/O error also marks the ring failed, so the next
-    /// packet moves the buffer to RAM.
-    pub fn read(&self) -> Result<Vec<Packet>, ReadError> {
-        let result = self.read_inner();
-        if let Err(ReadError::Io(e)) = &result {
-            self.writer.fail(format!("reading the buffer file failed: {e}"));
-        }
-        result
+    /// The clip's index entries, in the order the ring returned them.
+    pub fn entries(&self) -> &[DiskEntry] {
+        &self.entries
     }
 
-    fn read_inner(&self) -> Result<Vec<Packet>, ReadError> {
-        let block = self.block as u64;
-        let mut reader = BlockReader { clip: self, disk: None, loaded: None, lowest: None };
+    /// A reader for the payloads, in any order.
+    pub fn reader(&self) -> ClipReader<'_> {
+        ClipReader { clip: self, cache: Vec::new(), cap: CACHE_BLOCKS, dropped: VecDeque::new(), peak: 0 }
+    }
+
+    /// Writes the clip as an MP4, streaming each payload from RAM or the
+    /// file as `mdat` needs it. A read that races an overwrite fails with
+    /// `ReadError::Overwritten` (in the `anyhow` error) as soon as it is
+    /// seen; the output is then incomplete and the clip must be taken
+    /// again.
+    pub fn write_mp4<W: io::Write>(
+        &self,
+        out: &mut W,
+        video: &crate::media::VideoParams,
+        audio: &[(u8, crate::media::AudioParams)],
+    ) -> anyhow::Result<()> {
+        let mut reader = self.reader();
+        crate::mux::write_mp4_from(out, video, audio, &self.entries, |e, w| reader.copy(e, w))
+    }
+
+    /// The clip's packets with their payloads, in the order the ring
+    /// returned them. This holds the whole clip in RAM; saving uses
+    /// `write_mp4`, which doesn't.
+    pub fn read(&self) -> Result<Vec<Packet>, ReadError> {
+        let mut reader = self.reader();
         let mut out = Vec::with_capacity(self.entries.len());
-        let mut joined = Vec::new();
         for e in &self.entries {
-            let (start, end) = (e.pos, e.pos + e.len as u64);
-            let data: Arc<[u8]> = if e.len == 0 {
-                Arc::from(&[][..])
-            } else if start / block == (end - 1) / block {
-                let b = start / block;
-                let bytes = reader.block(b).map_err(ReadError::Io)?;
-                Arc::from(&bytes[(start - b * block) as usize..(end - b * block) as usize])
-            } else {
-                joined.clear();
-                for b in start / block..=(end - 1) / block {
-                    let bytes = reader.block(b).map_err(ReadError::Io)?;
-                    let lo = start.max(b * block) - b * block;
-                    let hi = end.min((b + 1) * block) - b * block;
-                    joined.extend_from_slice(&bytes[lo as usize..hi as usize]);
-                }
-                Arc::from(&joined[..])
-            };
-            out.push(Packet { stream: e.stream, pts: e.pts, duration: e.duration, keyframe: e.keyframe, data });
-        }
-        // Block b was intact if the write that replaces it (block b plus a
-        // file's worth) hadn't started by the time the reads finished.
-        if let Some(b) = reader.lowest {
-            let replaced_by_end = b * block + self.capacity + block;
-            if self.writer.writing_end.load(Ordering::Acquire) >= replaced_by_end {
-                return Err(ReadError::Overwritten);
-            }
+            let mut data = Vec::with_capacity(e.len as usize);
+            reader.each_part(e, |part| data.extend_from_slice(part))?;
+            out.push(Packet { stream: e.stream, pts: e.pts, duration: e.duration, keyframe: e.keyframe, data: data.into() });
         }
         Ok(out)
     }
 }
 
-struct BlockReader<'a> {
+/// Reads a clip's payloads through a small cache of whole blocks. `mdat`
+/// order reads the file at two positions that both only move forward (the
+/// video, and the audio of the same moment a little further on), so when
+/// the cache is full the block furthest back goes: everything before the
+/// slower position is done with. Every block read from the file is checked
+/// against the writer as soon as it is read, so an overwrite is caught
+/// before its bytes are used. An I/O error also marks the ring failed, so
+/// the next packet moves the buffer to RAM.
+pub struct ClipReader<'a> {
     clip: &'a DiskClip,
-    disk: Option<AlignedBuf>,
-    loaded: Option<u64>,
-    /// The oldest block read from the file.
-    lowest: Option<u64>,
+    /// (block number, contents).
+    cache: Vec<(u64, AlignedBuf)>,
+    cap: usize,
+    /// The most recently dropped block numbers, to notice re-reads.
+    dropped: VecDeque<u64>,
+    /// The most blocks ever cached at once.
+    peak: usize,
 }
 
-impl BlockReader<'_> {
+impl ClipReader<'_> {
+    /// Writes one entry's payload to `out`. Read errors are `ReadError`s;
+    /// write errors are plain I/O errors.
+    pub fn copy(&mut self, e: &DiskEntry, out: &mut dyn io::Write) -> anyhow::Result<()> {
+        let mut written = Ok(());
+        self.each_part(e, |part| {
+            if written.is_ok() {
+                written = out.write_all(part);
+            }
+        })?;
+        Ok(written?)
+    }
+
+    /// Bytes of file blocks held, at most, so far.
+    pub fn peak_cached_bytes(&self) -> usize {
+        self.peak * self.clip.block
+    }
+
+    /// Calls `f` with the payload's bytes, in order, a block's worth at most
+    /// at a time.
+    fn each_part(&mut self, e: &DiskEntry, mut f: impl FnMut(&[u8])) -> Result<(), ReadError> {
+        let block = self.clip.block as u64;
+        let (start, end) = (e.pos, e.pos + e.len as u64);
+        let mut at = start;
+        while at < end {
+            let b = at / block;
+            let hi = end.min((b + 1) * block);
+            let bytes = self.block(b)?;
+            let (lo, hi) = ((at - b * block) as usize, (hi - b * block) as usize);
+            let Some(part) = bytes.get(lo..hi) else {
+                // Only the staging block can be short, and the index never
+                // points past what it holds.
+                return Err(ReadError::Io(io::Error::other("the clip index points past the staged data")));
+            };
+            f(part);
+            at = b * block + hi as u64;
+        }
+        Ok(())
+    }
+
     /// The bytes of block `b`, from RAM if it isn't on disk yet.
-    fn block(&mut self, b: u64) -> io::Result<&[u8]> {
+    fn block(&mut self, b: u64) -> Result<&[u8], ReadError> {
         let c = self.clip;
         if b == c.staging_block {
             return Ok(c.staging.as_deref().unwrap_or(&[]));
@@ -724,21 +791,54 @@ impl BlockReader<'_> {
         if let Some((_, buf)) = c.pending.iter().find(|(n, _)| *n == b) {
             return Ok(buf);
         }
-        let disk = self.disk.get_or_insert_with(|| AlignedBuf::zeroed(c.block, c.store.align()));
-        if self.loaded != Some(b) {
-            self.loaded = None;
-            c.store.read_at(b * c.block as u64 % c.capacity, disk)?;
-            self.loaded = Some(b);
-            self.lowest = Some(self.lowest.map_or(b, |l| l.min(b)));
+        let i = match self.cache.iter().position(|(n, _)| *n == b) {
+            Some(i) => i,
+            None => self.load(b).inspect_err(|e| {
+                if let ReadError::Io(err) = e {
+                    c.writer.fail(format!("reading the buffer file failed: {err}"));
+                }
+            })?,
+        };
+        Ok(&self.cache[i].1)
+    }
+
+    /// Reads block `b` from the file into the cache; returns its slot.
+    fn load(&mut self, b: u64) -> Result<usize, ReadError> {
+        let c = self.clip;
+        if self.dropped.contains(&b) && self.cap < MAX_CACHE_BLOCKS {
+            // Read twice: the two read positions are further apart than
+            // the cache holds.
+            self.cap += 1;
         }
-        Ok(disk)
+        let mut buf = if self.cache.len() < self.cap {
+            AlignedBuf::zeroed(c.block, c.store.align())
+        } else {
+            let oldest = (0..self.cache.len()).min_by_key(|&i| self.cache[i].0).expect("a full cache");
+            let (n, buf) = self.cache.swap_remove(oldest);
+            self.dropped.push_back(n);
+            if self.dropped.len() > MAX_CACHE_BLOCKS {
+                self.dropped.pop_front();
+            }
+            buf
+        };
+        c.store.read_at(b * c.block as u64 % c.capacity, &mut buf).map_err(ReadError::Io)?;
+        // Block b was intact if the write that replaces it (block b plus a
+        // file's worth) hadn't started by the time the read finished.
+        let replaced_by_end = b * c.block as u64 + c.capacity + c.block as u64;
+        if c.writer.writing_end.load(Ordering::Acquire) >= replaced_by_end {
+            return Err(ReadError::Overwritten);
+        }
+        self.cache.push((b, buf));
+        self.peak = self.peak.max(self.cache.len());
+        Ok(self.cache.len() - 1)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::media::HNS_PER_SECOND;
+    use crate::media::{AudioParams, HNS_PER_SECOND, VideoCodec, VideoParams};
+    use crate::mux::CodecConfig;
 
     pub const FRAME: i64 = HNS_PER_SECOND / 120;
     pub const AAC: i64 = 1024 * HNS_PER_SECOND / 48_000;
@@ -753,6 +853,12 @@ pub(crate) mod tests {
         pub fail_writes: AtomicBool,
         pub fail_reads: AtomicBool,
         pub writes: AtomicU64,
+        /// Reads, the bytes they asked for, and the most any one asked for.
+        pub reads: AtomicU64,
+        pub read_bytes: AtomicU64,
+        pub max_read: AtomicU64,
+        /// Runs once, at the start of the next read.
+        pub on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl MemStore {
@@ -765,6 +871,10 @@ pub(crate) mod tests {
                 fail_writes: AtomicBool::new(false),
                 fail_reads: AtomicBool::new(false),
                 writes: AtomicU64::new(0),
+                reads: AtomicU64::new(0),
+                read_bytes: AtomicU64::new(0),
+                max_read: AtomicU64::new(0),
+                on_read: Mutex::new(None),
             })
         }
 
@@ -799,6 +909,13 @@ pub(crate) mod tests {
             Ok(())
         }
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let hook = self.on_read.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.read_bytes.fetch_add(buf.len() as u64, Ordering::SeqCst);
+            self.max_read.fetch_max(buf.len() as u64, Ordering::SeqCst);
             if self.fail_reads.load(Ordering::SeqCst) {
                 return Err(io::Error::other("bad sector"));
             }
@@ -837,12 +954,18 @@ pub(crate) mod tests {
     /// `frames` of 120 fps video (sizes varying around `len`, keyframes 4x
     /// bigger) with two audio tracks interleaved, in arrival order.
     pub fn stream(frames: i64, gop: i64, len: usize) -> Vec<Packet> {
+        lagged_stream(frames, gop, len, 0)
+    }
+
+    /// As `stream`, with audio arriving `lag` HNS after the video of the
+    /// same moment, as live capture delivers it.
+    pub fn lagged_stream(frames: i64, gop: i64, len: usize, lag: i64) -> Vec<Packet> {
         let mut out = Vec::new();
         let mut a = 0i64;
         for i in 0..frames {
             let size = if i % gop == 0 { 4 * len } else { len / 2 + (i as usize * 13) % len };
             out.push(video(i, gop, size));
-            while a * AAC <= i * FRAME {
+            while a * AAC + lag <= i * FRAME {
                 out.push(audio(0, a));
                 out.push(audio(2, a));
                 a += 1;
@@ -857,6 +980,38 @@ pub(crate) mod tests {
             assert_eq!((x.stream, x.pts, x.duration, x.keyframe), (y.stream, y.pts, y.duration, y.keyframe));
             assert!(x.data[..] == y.data[..], "payload differs at pts {}", x.pts);
         }
+    }
+
+    /// An AV1 sequence header from SVT-AV1 (320x180), enough for `av1C`:
+    /// the muxer reads nothing else of the video, so the payloads can be
+    /// anything.
+    pub const SEQ_OBU: &[u8] = &[
+        0x0a, 0x0e, 0x02, 0x00, 0x00, 0x0d, 0x21, 0xe7, 0xf6, 0x62, 0x57, 0xc8, 0x80, 0x80, 0x80, 0x82,
+    ];
+
+    pub fn video_params() -> VideoParams {
+        VideoParams {
+            codec: VideoCodec::Av1,
+            width: 320,
+            height: 180,
+            fps: 120,
+            config: CodecConfig::Av1 { seq_obu: SEQ_OBU.to_vec() },
+        }
+    }
+
+    pub fn audio_tracks() -> Vec<(u8, AudioParams)> {
+        [(0, "Mix"), (2, "Mic")]
+            .into_iter()
+            .map(|(i, name)| (i, AudioParams { sample_rate: 48_000, channels: 2, name: name.into() }))
+            .collect()
+    }
+
+    /// The MP4 `write_mp4` makes from packets in RAM.
+    pub fn ram_mp4(packets: &[Packet]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (video, audio) = (video_params(), audio_tracks());
+        crate::mux::write_mp4(&mut out, &crate::mux::Clip { video: &video, audio: &audio, packets }).unwrap();
+        out
     }
 
     const BLK: usize = 4096;
@@ -893,6 +1048,109 @@ pub(crate) mod tests {
         assert_eq!(disk.bytes(), ram.bytes());
         disk.wait_written();
         same(&disk.clip(dur).read().unwrap(), &ram.snapshot(dur));
+        disk.shutdown();
+    }
+
+    #[test]
+    fn streamed_mp4_is_byte_identical_to_ram_and_holds_only_the_cache() {
+        // ~2.5 MB of stream over a 256-block (1 MiB) file: it wraps twice,
+        // and a 2 s clip is ~60 blocks, far more than the cache.
+        let store = MemStore::new(256 * BLK, 512);
+        let dur = 2 * HNS_PER_SECOND;
+        let mut disk = DiskRing::new(store.clone(), dur, opts(), stats()).unwrap();
+        let mut ram: ReplayRing = ReplayRing::new(dur, usize::MAX);
+        let lag = HNS_PER_SECOND * 150 / 1000;
+        let (video, audio) = (video_params(), audio_tracks());
+        let mut checked = 0;
+        for (n, p) in lagged_stream(2400, 120, 1000, lag).into_iter().enumerate() {
+            disk.push(&p).unwrap();
+            ram.push(p);
+            if n % 701 != 700 {
+                continue;
+            }
+            // Straight away (newest blocks staged or queued), then from the file.
+            for wait in [false, true] {
+                if wait {
+                    disk.wait_written();
+                }
+                let want = ram_mp4(&ram.snapshot(dur));
+                let clip = disk.clip(dur);
+                let (reads, read_bytes) = (store.reads.load(Ordering::SeqCst), store.read_bytes.load(Ordering::SeqCst));
+                let mut reader = clip.reader();
+                let mut got = Vec::new();
+                crate::mux::write_mp4_from(&mut got, &video, &audio, clip.entries(), |e, w| reader.copy(e, w)).unwrap();
+                assert!(got == want, "differs at packet {n}");
+                // Memory: only the cache, never the clip.
+                let clip_bytes: u64 = clip.entries().iter().map(|e| e.len as u64).sum();
+                assert!(reader.peak_cached_bytes() <= CACHE_BLOCKS * BLK, "{}", reader.peak_cached_bytes());
+                assert!(clip_bytes > 4 * (CACHE_BLOCKS * BLK) as u64, "clip of {clip_bytes} too small to tell");
+                // Whole blocks, each read once: no more blocks than the clip spans.
+                assert_eq!(store.max_read.load(Ordering::SeqCst), BLK as u64);
+                let spanned = clip_bytes.div_ceil(BLK as u64) + 2;
+                let read = store.reads.load(Ordering::SeqCst) - reads;
+                assert!(read <= spanned, "{read} block reads for a clip spanning {spanned}");
+                assert_eq!(store.read_bytes.load(Ordering::SeqCst) - read_bytes, read * BLK as u64);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4);
+        assert!(store.writes.load(Ordering::SeqCst) > 2 * 256, "the file should have wrapped");
+        disk.shutdown();
+    }
+
+    #[test]
+    fn the_cache_grows_when_audio_lags_further_than_it_holds() {
+        // 1.5 s of lag puts the audio read position ~12 blocks ahead of the
+        // video's: more than 8 blocks, so the cache grows instead of
+        // reading blocks twice, but never past its cap.
+        let store = MemStore::new(256 * BLK, 512);
+        let dur = 4 * HNS_PER_SECOND;
+        let mut disk = DiskRing::new(store.clone(), dur, opts(), stats()).unwrap();
+        let mut ram: ReplayRing = ReplayRing::new(dur, usize::MAX);
+        for p in lagged_stream(1200, 120, 300, 3 * HNS_PER_SECOND / 2) {
+            disk.push(&p).unwrap();
+            ram.push(p);
+        }
+        disk.wait_written();
+        let clip = disk.clip(dur);
+        let reads = store.reads.load(Ordering::SeqCst);
+        let mut reader = clip.reader();
+        let mut got = Vec::new();
+        let (video, audio) = (video_params(), audio_tracks());
+        crate::mux::write_mp4_from(&mut got, &video, &audio, clip.entries(), |e, w| reader.copy(e, w)).unwrap();
+        assert!(got == ram_mp4(&ram.snapshot(dur)));
+        let peak = reader.peak_cached_bytes();
+        assert!(peak > CACHE_BLOCKS * BLK && peak <= MAX_CACHE_BLOCKS * BLK, "{peak}");
+        let clip_bytes: u64 = clip.entries().iter().map(|e| e.len as u64).sum();
+        let spanned = clip_bytes.div_ceil(BLK as u64) + 2;
+        let read = store.reads.load(Ordering::SeqCst) - reads;
+        // A few re-reads while it grows, then none.
+        assert!(read <= spanned + 2 * MAX_CACHE_BLOCKS as u64, "{read} block reads for {spanned}");
+        disk.shutdown();
+    }
+
+    #[test]
+    fn an_overwrite_mid_stream_stops_the_write() {
+        let store = MemStore::new(16 * BLK, 512);
+        let mut disk = DiskRing::new(store.clone(), 100 * HNS_PER_SECOND, opts(), stats()).unwrap();
+        for p in stream(200, 30, 300) {
+            disk.push(&p).unwrap();
+        }
+        disk.wait_written();
+        let clip = disk.clip(100 * HNS_PER_SECOND);
+        // Simulate the writer lapping the file while the save reads.
+        let writer = disk.writer.clone();
+        let capacity = disk.capacity();
+        *store.on_read.lock().unwrap() = Some(Box::new(move || {
+            writer.writing_end.fetch_max(4 * capacity, Ordering::AcqRel);
+        }));
+        let mut out = Vec::new();
+        let e = clip.write_mp4(&mut out, &video_params(), &audio_tracks()).unwrap_err();
+        assert!(matches!(e.downcast_ref::<ReadError>(), Some(ReadError::Overwritten)), "{e:#}");
+        // Stopped at the first block read from the file: only ftyp and moov
+        // (and whatever came before) are out.
+        let clip_bytes: usize = clip.entries().iter().map(|e| e.len as usize).sum();
+        assert!(out.len() < clip_bytes, "{} of {clip_bytes}", out.len());
         disk.shutdown();
     }
 

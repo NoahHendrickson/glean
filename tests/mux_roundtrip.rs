@@ -1,7 +1,8 @@
 //! End-to-end check of the MP4 writer against ffmpeg: encode a real HEVC or
-//! AV1 + AAC source with ffmpeg, feed its packets through the replay ring
-//! and the muxer, then verify ffmpeg decodes our file to the exact same
-//! frames and samples. The streaming recorder is held to the same bar.
+//! AV1 + AAC source with ffmpeg, convert its video packets to samples as
+//! the encoder wrapper does, feed them through the replay ring and the
+//! muxer, then verify ffmpeg decodes our file to the exact same frames and
+//! samples. The streaming recorder is held to the same bar.
 //! Every check runs for both codecs. Skipped (passes with a note) if
 //! ffmpeg/ffprobe aren't installed; the AV1 checks also need ffmpeg built
 //! with libsvtav1 (encode) and an AV1 decoder.
@@ -12,9 +13,9 @@ use std::sync::Arc;
 
 use rewind::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
 use rewind::mux::aac::split_adts;
-use rewind::mux::av1::{is_sync_sample, split_temporal_units, tu_to_sample};
-use rewind::mux::hevc::{annexb_to_sample, split_access_units};
-use rewind::mux::{Clip, Mp4Recorder, write_mp4};
+use rewind::mux::av1::{is_sync_sample, split_temporal_units};
+use rewind::mux::hevc::split_access_units;
+use rewind::mux::{Clip, Mp4Recorder, SampleConverter, write_mp4};
 use rewind::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
 use rewind::ring::ReplayRing;
 
@@ -66,7 +67,13 @@ fn ffmpeg() -> Command {
 struct Fixture {
     dir: PathBuf,
     src: PathBuf,
+    /// Video converted to MP4 samples (as the encoder wrapper does) and
+    /// audio, interleaved by timestamp.
     packets: Vec<Packet>,
+    /// The video's parameters, with the codec config the conversion found.
+    video: VideoParams,
+    /// The video packets as the encoder emits them, before conversion.
+    raw: Vec<Vec<u8>>,
 }
 
 fn tag(codec: VideoCodec) -> &'static str {
@@ -136,17 +143,20 @@ fn fixture(name: &str, codec: VideoCodec) -> Fixture {
         assert!(vinfo.is_sorted_by_key(|&(pts, _)| pts), "AV1 packets are in presentation order");
     }
 
+    let mut samples = SampleConverter::new(codec).unwrap();
     let mut video: Vec<Packet> = aus
-        .into_iter()
+        .iter()
         .zip(vinfo)
         .map(|(au, (pts, key))| Packet {
             stream: StreamId::Video,
             pts: pts + CLOCK_OFFSET,
             duration: HNS_PER_SECOND / 120,
             keyframe: key,
-            data: Arc::from(au),
+            data: Arc::from(samples.convert(au).unwrap()),
         })
         .collect();
+    let video_params =
+        VideoParams { codec, width: 320, height: 180, fps: 120, config: samples.new_config().expect("a codec config") };
 
     let mut audio: Vec<Packet> = Vec::new();
     for (track, sel) in [(0u8, "a:0"), (2u8, "a:1")] {
@@ -180,7 +190,7 @@ fn fixture(name: &str, codec: VideoCodec) -> Fixture {
         packets.push(v);
     }
     packets.extend(audio.drain(a..));
-    Fixture { dir, src, packets }
+    Fixture { dir, src, packets, video: video_params, raw: aus }
 }
 
 /// Reorder fixture packets the way the live app delivers them to the
@@ -210,8 +220,8 @@ fn live_order(packets: &[Packet]) -> Vec<Packet> {
     out
 }
 
-fn record(packets: &[Packet], out: &Path, codec: VideoCodec) -> std::time::Duration {
-    let mut rec = Mp4Recorder::new(std::fs::File::create(out).unwrap(), params(codec), tracks()).unwrap();
+fn record(packets: &[Packet], out: &Path, video: &VideoParams) -> std::time::Duration {
+    let mut rec = Mp4Recorder::new(std::fs::File::create(out).unwrap(), video.clone(), tracks()).unwrap();
     for p in packets {
         rec.push(p).unwrap();
     }
@@ -309,10 +319,6 @@ fn tracks() -> Vec<(u8, AudioParams)> {
     ]
 }
 
-fn params(codec: VideoCodec) -> VideoParams {
-    VideoParams { codec, width: 320, height: 180, fps: 120 }
-}
-
 /// One `#[test]` per codec for each check.
 macro_rules! both_codecs {
     ($check:ident: $hevc:ident, $av1:ident) => {
@@ -361,10 +367,17 @@ fn disk_clip_is_byte_identical(codec: VideoCodec) {
     let mut ram = ReplayRing::new(dur, usize::MAX);
 
     let audio = tracks();
-    let video = params(codec);
+    let video = fx.video.clone();
     let mp4 = |clip: &[Packet]| {
         let mut out = Vec::new();
         write_mp4(&mut out, &Clip { video: &video, audio: &audio, packets: clip }).unwrap();
+        out
+    };
+    // Saving from the SSD streams each payload from the file (or the blocks
+    // still in RAM) straight into the MP4.
+    let streamed = |disk: &DiskRing| {
+        let mut out = Vec::new();
+        disk.clip(HNS_PER_SECOND).write_mp4(&mut out, &video, &audio).unwrap();
         out
     };
     let mut compared = 0;
@@ -380,9 +393,10 @@ fn disk_clip_is_byte_identical(codec: VideoCodec) {
                 continue;
             }
             let from_ram = mp4(&want);
+            assert!(streamed(&disk) == from_ram, "differs at packet {i}");
             assert!(mp4(&disk.clip(HNS_PER_SECOND).read().unwrap()) == from_ram, "differs at packet {i}");
             disk.wait_written();
-            assert!(mp4(&disk.clip(HNS_PER_SECOND).read().unwrap()) == from_ram, "differs at packet {i}");
+            assert!(streamed(&disk) == from_ram, "differs at packet {i}");
             compared += 1;
         }
     }
@@ -390,7 +404,7 @@ fn disk_clip_is_byte_identical(codec: VideoCodec) {
     assert!(stats.session() > capacity, "the buffer file should have wrapped");
     disk.wait_written();
     let out = fx.dir.join("disk.mp4");
-    let bytes = mp4(&disk.clip(HNS_PER_SECOND).read().unwrap());
+    let bytes = streamed(&disk);
     assert!(bytes == mp4(&ram.snapshot(HNS_PER_SECOND)));
     std::fs::write(&out, &bytes).unwrap();
     assert_eq!(decode_errors(&out), "");
@@ -405,7 +419,7 @@ fn full_clip_decodes_identically(codec: VideoCodec) {
     let fx = fixture("full", codec);
     let out = fx.dir.join("out.mp4");
     let audio = tracks();
-    let video = params(codec);
+    let video = fx.video.clone();
     write_mp4(
         std::io::BufWriter::new(std::fs::File::create(&out).unwrap()),
         &Clip { video: &video, audio: &audio, packets: &fx.packets },
@@ -476,7 +490,7 @@ fn ring_snapshot_clip_is_clean(codec: VideoCodec) {
     let n_video = clip_packets.iter().filter(|p| p.stream == StreamId::Video).count();
     let out = fx.dir.join("clip.mp4");
     let audio = tracks();
-    let video = params(codec);
+    let video = fx.video.clone();
     write_mp4(
         std::fs::File::create(&out).unwrap(),
         &Clip { video: &video, audio: &audio, packets: &clip_packets },
@@ -521,7 +535,7 @@ fn recorder_full_source_decodes_identically(codec: VideoCodec) {
     }
     let fx = fixture("recorder", codec);
     let out = fx.dir.join("recording.mp4");
-    let duration = record(&live_order(&fx.packets), &out, codec);
+    let duration = record(&live_order(&fx.packets), &out, &fx.video);
     // 480 frames at 120 fps; the fixture's pts are rounded to microseconds.
     assert!((duration.as_secs_f64() - 4.0).abs() < 0.001, "{duration:?}");
 
@@ -535,7 +549,7 @@ fn recorder_full_source_decodes_identically(codec: VideoCodec) {
     // packets; only the byte layout differs.
     let clip = fx.dir.join("clip.mp4");
     let audio = tracks();
-    let video = params(codec);
+    let video = fx.video.clone();
     write_mp4(
         std::fs::File::create(&clip).unwrap(),
         &Clip { video: &video, audio: &audio, packets: &fx.packets },
@@ -566,7 +580,7 @@ fn recorder_started_mid_stream_is_clean(codec: VideoCodec) {
     let n_video = packets[start..].iter().filter(|p| p.stream == StreamId::Video).skip_while(|p| !p.keyframe).count();
 
     let out = fx.dir.join("recording.mp4");
-    record(&packets[start..], &out, codec);
+    record(&packets[start..], &out, &fx.video);
 
     let errs = decode_errors(&out);
     assert!(errs.is_empty(), "{errs}");
@@ -595,7 +609,7 @@ fn recorder_writes_moov_after_mdat(codec: VideoCodec) {
     }
     let fx = fixture("recorder-layout", codec);
     let out = fx.dir.join("recording.mp4");
-    record(&live_order(&fx.packets), &out, codec);
+    record(&live_order(&fx.packets), &out, &fx.video);
 
     // The overlay's duration reader finds moov after mdat and agrees with
     // ffprobe (which reports the same mvhd value, rounded to microseconds).
@@ -616,13 +630,7 @@ fn recorder_writes_moov_after_mdat(codec: VideoCodec) {
         .packets
         .iter()
         .filter(|p| p.stream != StreamId::Audio(1))
-        .map(|p| match p.stream {
-            StreamId::Video => match codec {
-                VideoCodec::Av1 => tu_to_sample(&p.data, &mut None).unwrap().len() as u64,
-                _ => annexb_to_sample(&p.data, &mut Default::default()).len() as u64,
-            },
-            StreamId::Audio(_) => p.size() as u64,
-        })
+        .map(|p| p.size() as u64)
         .sum();
     assert_eq!(boxes[1].1, 16 + payload, "{boxes:?}");
 
@@ -643,7 +651,7 @@ fn clip_ends_with_its_audio(codec: VideoCodec) {
     let clip_start = fx.packets.iter().filter(|p| p.stream == StreamId::Video).map(|p| p.pts).min().unwrap();
     let src_frames = video_frame_hashes(&fx.src);
     let audio = tracks();
-    let video = params(codec);
+    let video = fx.video.clone();
 
     for (lag, trimmed) in [(AUDIO_LAG, true), (HNS_PER_SECOND * 3 / 2, false)] {
         // The audio a live capture wouldn't have delivered yet.
@@ -699,8 +707,7 @@ fn av1_regrouping_restores_temporal_units() {
     }
     use rewind::mux::av1::{OBU_FRAME, OBU_FRAME_HEADER, TemporalUnits, parse_obus};
     let fx = fixture("regroup", VideoCodec::Av1);
-    let units: Vec<Vec<u8>> =
-        fx.packets.iter().filter(|p| p.stream == StreamId::Video).map(|p| p.data.to_vec()).collect();
+    let units = fx.raw.clone();
 
     // One buffer per coded frame: split each unit before every frame after
     // its first, so a hidden ALTREF arrives alone.
@@ -773,13 +780,13 @@ fn tracks_follow_the_layout(codec: VideoCodec) {
         .map(|l| l.trim().to_string())
         .collect()
     };
-    let video = params(codec);
+    let video = fx.video.clone();
 
     let clip = fx.dir.join("clip.mp4");
     write_mp4(std::fs::File::create(&clip).unwrap(), &Clip { video: &video, audio: &layout, packets: &packets })
         .unwrap();
     let recording = fx.dir.join("recording.mp4");
-    let mut rec = Mp4Recorder::new(std::fs::File::create(&recording).unwrap(), params(codec), layout.clone()).unwrap();
+    let mut rec = Mp4Recorder::new(std::fs::File::create(&recording).unwrap(), fx.video.clone(), layout.clone()).unwrap();
     for p in live_order(&packets) {
         rec.push(&p).unwrap();
     }

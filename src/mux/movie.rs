@@ -7,14 +7,14 @@
 //! over only each sample's size and file offset, so both writers produce the
 //! same tracks, timing and metadata from the same packets.
 
-use anyhow::{Context, Result};
-
-use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 
 use super::aac::audio_specific_config;
-use super::av1::{av1c_record, tu_to_sample};
-use super::hevc::{ParamSets, annexb_to_sample, hvcc_record};
-use crate::media::{AudioParams, HNS_PER_SECOND, Packet, VideoCodec, VideoParams};
+use super::av1::av1c_record;
+use super::hevc::hvcc_record;
+use super::sample::CodecConfig;
+use crate::media::{AudioParams, HNS_PER_SECOND, VideoCodec, VideoParams};
+use crate::ring::RingEntry;
 
 const MOVIE_TIMESCALE: u32 = 1000;
 
@@ -36,42 +36,16 @@ pub(super) struct PacketInfo {
     pub pts: i64,
     pub duration: i64,
     pub sync: bool,
-    /// Sample size in bytes, after any conversion (Annex B to length-prefixed).
+    /// Sample size in bytes: the packet's length, since packets are
+    /// already MP4 samples (see `sample::SampleConverter`).
     pub size: u32,
     /// Absolute file offset. `write_mp4` passes 0 and fills it in after layout.
     pub offset: u64,
 }
 
 impl PacketInfo {
-    pub fn new(packet: &Packet, size: u32, offset: u64) -> Self {
-        Self { pts: packet.pts, duration: packet.duration, sync: packet.keyframe, size, offset }
-    }
-}
-
-/// Turns encoder packets into MP4 video samples and collects what the
-/// sample entry needs from them: HEVC parameter sets for `hvcC`, or the AV1
-/// sequence header for `av1C`.
-pub(super) enum VideoSamples {
-    Hevc(ParamSets),
-    Av1 { seq_obu: Option<Vec<u8>> },
-}
-
-impl VideoSamples {
-    pub fn new(codec: VideoCodec) -> Result<Self> {
-        match codec {
-            VideoCodec::Hevc => Ok(Self::Hevc(ParamSets::default())),
-            VideoCodec::Av1 => Ok(Self::Av1 { seq_obu: None }),
-            VideoCodec::H264 => bail!("H.264 clips are not supported"),
-        }
-    }
-
-    /// One packet's sample bytes: HEVC Annex B becomes length-prefixed NAL
-    /// units; an AV1 temporal unit loses its temporal delimiter.
-    pub fn convert(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::Hevc(ps) => Ok(annexb_to_sample(data, ps)),
-            Self::Av1 { seq_obu } => tu_to_sample(data, seq_obu).context("reading an AV1 temporal unit"),
-        }
+    pub fn new(packet: &impl RingEntry, size: u32, offset: u64) -> Self {
+        Self { pts: packet.pts(), duration: packet.duration(), sync: packet.keyframe(), size, offset }
     }
 }
 
@@ -153,42 +127,56 @@ fn hns_to(v: i64, timescale: u32) -> i64 {
     (if n >= 0 { (n + d / 2) / d } else { (n - d / 2) / d }) as i64
 }
 
-/// The video track (always track 1). `packets` are in decode order and
-/// non-empty; `samples` converted them. `clip_start` is the earliest video
-/// pts, which becomes time zero.
-///
-/// AV1 needs no special timing: its packets are temporal units, each with
-/// one shown frame in presentation order, so pts never goes backwards and
-/// the composition offsets below all come out zero (no `ctts`).
-pub(super) fn video_track(
-    params: &VideoParams,
-    samples: &VideoSamples,
-    packets: &[PacketInfo],
-    clip_start: i64,
-) -> Result<Track> {
-    // A timescale of fps * 1000 represents the nominal frame duration
-    // exactly and keeps rounding error tiny for variable frame timing.
-    let timescale = params.fps.max(1) * 1000;
-    let (width, height, entry, colour) = match samples {
-        VideoSamples::Hevc(param_sets) => {
+/// What the sample entry says about the video, from its codec config.
+pub(super) struct VideoInfo {
+    entry: VideoEntry,
+    /// The coded picture size from the HEVC SPS, if it says (0 if not).
+    sps_size: Option<(u32, u32)>,
+    colour: Colour,
+}
+
+/// The sample entry's codec record (`hvcC` or `av1C`) and colour for
+/// `params`. Fails if the config is for another codec or can't be read.
+pub(super) fn video_info(params: &VideoParams) -> Result<VideoInfo> {
+    ensure!(
+        params.config.codec() == params.codec,
+        "the video is {} but its codec configuration is {}",
+        params.codec.label(),
+        params.config.codec().label()
+    );
+    Ok(match &params.config {
+        CodecConfig::Hevc(param_sets) => {
             let (hvcc, sps) = hvcc_record(param_sets).context("building hvcC")?;
-            let width = if sps.width > 0 { sps.width } else { params.width };
-            let height = if sps.height > 0 { sps.height } else { params.height };
-            (width, height, VideoEntry::Hevc { hvcc }, BT709_LIMITED)
+            VideoInfo { entry: VideoEntry::Hevc { hvcc }, sps_size: Some((sps.width, sps.height)), colour: BT709_LIMITED }
         }
-        VideoSamples::Av1 { seq_obu } => {
-            let Some(seq_obu) = seq_obu else {
-                bail!("no AV1 sequence header; the first video packet must be a key frame with one");
-            };
+        CodecConfig::Av1 { seq_obu } => {
             let (av1c, sh) = av1c_record(seq_obu).context("building av1C")?;
             let colour = match sh.color_description {
                 Some((p, t, m)) => (p as u16, t as u16, m as u16, sh.full_range),
                 None => BT709_LIMITED,
             };
-            // The sequence header only has the maximum coded size, which
-            // can be padded; the encoder's own size is the picture's.
-            (params.width, params.height, VideoEntry::Av1 { av1c }, colour)
+            VideoInfo { entry: VideoEntry::Av1 { av1c }, sps_size: None, colour }
         }
+    })
+}
+
+/// The video track (always track 1). `packets` are in decode order and
+/// non-empty. `clip_start` is the earliest video pts, which becomes time
+/// zero.
+///
+/// AV1 needs no special timing: its packets are temporal units, each with
+/// one shown frame in presentation order, so pts never goes backwards and
+/// the composition offsets below all come out zero (no `ctts`).
+pub(super) fn video_track(params: &VideoParams, packets: &[PacketInfo], clip_start: i64) -> Result<Track> {
+    // A timescale of fps * 1000 represents the nominal frame duration
+    // exactly and keeps rounding error tiny for variable frame timing.
+    let timescale = params.fps.max(1) * 1000;
+    let VideoInfo { entry, sps_size, colour } = video_info(params)?;
+    let (width, height) = match sps_size {
+        Some((w, h)) => (if w > 0 { w } else { params.width }, if h > 0 { h } else { params.height }),
+        // The AV1 sequence header only has the maximum coded size, which
+        // can be padded; the encoder's own size is the picture's.
+        None => (params.width, params.height),
     };
 
     // Decode order is packet order. Decode timestamps are the sorted

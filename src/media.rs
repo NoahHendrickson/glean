@@ -93,10 +93,13 @@ pub struct Packet {
     pub duration: i64,
     /// Video: random access point (IDR / key frame). Audio: always true.
     pub keyframe: bool,
-    /// Video: as produced by NVENC. HEVC: one access unit as an Annex B
-    /// byte stream (start codes). AV1: one temporal unit of low-overhead
-    /// OBUs (one shown frame), temporal delimiter included.
+    /// Video: one MP4 sample, converted from NVENC's output as it was
+    /// encoded (`mux::SampleConverter`). HEVC: one access unit as 4-byte
+    /// length-prefixed NAL units, without parameter sets (they are in
+    /// `VideoParams::config`) or delimiters. AV1: one temporal unit (one
+    /// shown frame) as sized OBUs, without the temporal delimiter.
     /// Audio: one raw AAC frame (no ADTS header).
+    /// Either way a sample's size in the file is `data.len()`.
     /// Shared so that taking a clip snapshot never copies payloads.
     pub data: Arc<[u8]>,
 }
@@ -114,6 +117,8 @@ pub struct VideoParams {
     pub height: u32,
     /// Nominal frame rate, used for metadata only; timing comes from pts.
     pub fps: u32,
+    /// What the sample entry needs, from the stream's first key frame.
+    pub config: crate::mux::CodecConfig,
 }
 
 #[derive(Clone, Debug)]

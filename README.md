@@ -35,7 +35,7 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
 | Part | State |
 |---|---|
 | Replay ring (GOP-aligned eviction, clip snapshot) | Unit-tested |
-| SSD replay buffer (looping file, staging and writer thread, fallback to RAM, retry) | Unit-tested over a temp file and an in-memory store; clips from it are byte-identical to RAM clips (tested against ffmpeg fixtures) |
+| SSD replay buffer (looping file, staging and writer thread, fallback to RAM, retry) | Unit-tested over a temp file and an in-memory store; clips streamed from it are byte-identical to RAM clips (tested against ffmpeg fixtures), and a save holds only its block cache |
 | SSD buffer file on Windows (unbuffered I/O, preallocation, delete-on-close) | Compiles; untested |
 | MP4 writer (HEVC + multiple AAC tracks, B-frames, edit lists) | Tested against ffmpeg: decoded frames and samples match the source exactly |
 | MP4 writer, AV1 (`av01`/`av1C`, OBU parsing, hidden ALTREF frames, `colr`) | Tested against ffmpeg (SVT-AV1 source, dav1d decode): decoded frames and samples match the source exactly |
@@ -87,7 +87,7 @@ Everything is written. The parts that don't need Windows are tested on macOS; th
   - RAM use is the packet index (about 40 bytes per packet, roughly 1.3 MB for 2 minutes at 120 fps) plus a 1 MB staging block and a couple of spare blocks: about 5 MB at the defaults. If the SSD is briefly slow, up to 32 MB more queues while it catches up.
   - Writes are whole 1 MB blocks, unbuffered (they bypass the Windows file cache, so the buffer doesn't come back as cached RAM). The file is deleted when rewind closes it, crash or not; a leftover from a power cut is deleted at the next start.
   - It writes continuously while the buffer runs: at most 15 MB/s, or 54 GB an hour, at 120 Mbps, and less on easy scenes like the desktop. Settings shows "Replay buffer: SSD (2.4 GB file) · X written today, Y this session", and the log has a summary every hour. Pausing the replay stops the writes.
-  - Saving a clip reads it back from the file on the save's own thread, through a second handle, so capture never waits.
+  - Saving a clip reads it back from the file on the save's own thread, through a second handle, so capture never waits. It streams the clip straight into the MP4 through a cache of a few 1 MB blocks (8 MB, up to 32 MB at very high bitrates), so a save adds only that much RAM however long the clip. Saving from Memory writes straight from the buffer, without a second copy.
 - **Memory (`"memory"`).** Everything in RAM, as before 0.2.0: nothing is written to the SSD until you save. `replay.max_ram_mb` caps it (0 = automatic, never more than half the RAM).
 
 The SSD can never stop the buffer. If a write or read fails, the disk fills up, or the SSD falls more than 32 MB behind, rewind moves the buffer to RAM at the RAM limit, logs why, and shows a notice (in the overlay and as a tray notification). The stream carries on; only the history from before the switch is lost. Every minute it tries the SSD again; when the file works, it fills alongside the RAM buffer and takes over once it holds the full replay length, so switching back loses nothing. Applying settings or restarting rewind also starts on the SSD again.

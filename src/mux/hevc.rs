@@ -43,7 +43,7 @@ pub fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Parameter sets seen in the stream, raw NAL bytes (header included).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParamSets {
     pub vps: Vec<Vec<u8>>,
     pub sps: Vec<Vec<u8>>,

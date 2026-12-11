@@ -39,8 +39,12 @@ use crate::replay::ReplayBuffer;
 pub struct Shared {
     /// The replay buffer, in RAM or on the SSD.
     pub ring: Mutex<ReplayBuffer>,
-    /// Parameters of the video currently in the ring (None until the first
-    /// encoder starts).
+    /// Parameters of the video currently in the ring, codec configuration
+    /// included: None from an encoder's start until its first key frame.
+    /// Cleared with the ring locked (lock order: ring, then video), and set
+    /// before the packets that brought the config are pushed, so the
+    /// parameters read while a clip snapshot holds the ring lock match the
+    /// snapshot's packets.
     pub video: Mutex<Option<VideoParams>>,
     pub stop: AtomicBool,
     /// Replay buffer paused (a full recording keeps running regardless).
@@ -250,17 +254,16 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                 };
                 log::info!("starting encoder {}x{} @ {} fps, {} Mbps, {}", settings.width, settings.height, fps, cfg.video.bitrate_mbps, settings.codec.label());
                 let enc = Encoder::new(&device, settings.clone())?;
-                shared.ring.lock().unwrap().clear();
+                {
+                    let mut ring = shared.ring.lock().unwrap();
+                    ring.clear();
+                    // Set again when the first key frame brings the config.
+                    *shared.video.lock().unwrap() = None;
+                }
                 // A recording can't change resolution mid-file: end it.
                 if shared.tap.lock().unwrap().take().is_some() {
                     log::warn!("resolution changed; the recording in progress was ended");
                 }
-                *shared.video.lock().unwrap() = Some(VideoParams {
-                    codec: enc.codec(),
-                    width: settings.width,
-                    height: settings.height,
-                    fps,
-                });
                 encoder = Some(enc);
                 have_image = false;
             }
@@ -299,7 +302,18 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         if let Some(path) = shared.thumbnail.lock().unwrap().take() {
             thumbs.request(&device, &context, enc.next_input(), path);
         }
-        for p in enc.encode(tick)? {
+        let packets = enc.encode(tick)?;
+        // Before the packets that brought it go into the ring, so any clip
+        // holding them finds their codec config.
+        if let Some(config) = enc.new_config() {
+            let mut video = shared.video.lock().unwrap();
+            if video.is_some() {
+                log::warn!("the encoder sent new parameter sets mid-stream; clips include them");
+            }
+            let (width, height) = enc.size();
+            *video = Some(VideoParams { codec: enc.codec(), width, height, fps, config });
+        }
+        for p in packets {
             shared.push(Packet {
                 stream: StreamId::Video,
                 pts: p.pts,

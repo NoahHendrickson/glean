@@ -1,19 +1,25 @@
-//! A small, non-fragmented MP4 writer for finished clips held in memory:
-//! one HEVC or AV1 video track plus any number of AAC tracks. The whole clip is
-//! known up front, so `moov` is written before `mdat` (fast start).
+//! A small, non-fragmented MP4 writer for finished clips: one HEVC or AV1
+//! video track plus any number of AAC tracks. The whole clip is known up
+//! front, so `moov` is written before `mdat` (fast start).
+//!
+//! Packets are already MP4 samples (see `sample`), so every sample's size,
+//! and therefore the whole layout, comes from the packet index alone. The
+//! payloads are then streamed into `mdat` one at a time from wherever they
+//! live (`write_mp4_from`): the clip is never held in memory twice, and a
+//! clip from the SSD buffer is never held in memory at all.
+//!
 //! Tracks, timing and boxes come from `movie`, shared with `Mp4Recorder`;
 //! this file only decides where each sample's bytes go.
 
 use std::io::Write;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
-use super::movie::{
-    MDAT_HEADER_LEN, PacketInfo, Track, VideoSamples, audio_track, ftyp_box, mdat_header, moov_box, video_track,
-};
+use super::movie::{MDAT_HEADER_LEN, PacketInfo, Track, audio_track, ftyp_box, mdat_header, moov_box, video_track};
 use crate::media::{AudioParams, Packet, StreamId, VideoParams};
+use crate::ring::RingEntry;
 
-/// Everything needed to write one clip.
+/// Everything needed to write one clip held in memory.
 pub struct Clip<'a> {
     pub video: &'a VideoParams,
     /// Audio tracks in file order: (track index used in `StreamId::Audio`, params).
@@ -24,37 +30,52 @@ pub struct Clip<'a> {
     pub packets: &'a [Packet],
 }
 
+/// Writes a clip whose payloads are in memory, straight from the packets'
+/// shared buffers (nothing is copied).
 pub fn write_mp4<W: Write>(mut out: W, clip: &Clip) -> Result<()> {
-    let mut samples = VideoSamples::new(clip.video.codec)?;
-    let video: Vec<&Packet> = clip.packets.iter().filter(|p| p.stream == StreamId::Video).collect();
+    write_mp4_from(&mut out, clip.video, clip.audio, clip.packets, |p, w| Ok(w.write_all(&p.data)?))
+}
+
+/// Writes a clip from its packet index: `entries` as returned by
+/// `ReplayRing::snapshot` (video in decode order, audio in arrival order),
+/// each `size()` the exact length of its sample. `payload` writes one
+/// entry's bytes; it is called once per sample, in `mdat` order (samples of
+/// every track interleaved by decode time), after `ftyp` and `moov` are
+/// out. Its errors end the write unchanged, so a caller can tell its own
+/// apart (see `replay::write_clip`).
+pub fn write_mp4_from<W: Write, E: RingEntry>(
+    out: &mut W,
+    video_params: &VideoParams,
+    audio: &[(u8, AudioParams)],
+    entries: &[E],
+    mut payload: impl FnMut(&E, &mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let video: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Video).collect();
     let Some(first) = video.first() else {
         bail!("clip has no video");
     };
-    if !first.keyframe {
+    if !first.keyframe() {
         bail!("clip must start on a video keyframe");
     }
-    let clip_start = video.iter().map(|p| p.pts).min().expect("non-empty");
+    let clip_start = video.iter().map(|p| p.pts()).min().expect("non-empty");
 
-    // Payloads per track, paired by index with each track's samples.
-    let mut payloads: Vec<Vec<&[u8]>> = Vec::new();
-    let video_data: Vec<Vec<u8>> = video.iter().map(|p| samples.convert(&p.data)).collect::<Result<_>>()?;
-    let infos: Vec<PacketInfo> =
-        video.iter().zip(&video_data).map(|(p, d)| PacketInfo::new(p, d.len() as u32, 0)).collect();
-    let mut tracks = vec![video_track(clip.video, &samples, &infos, clip_start)?];
-    payloads.push(video_data.iter().map(Vec::as_slice).collect());
+    // Each track's entries, paired by index with its samples.
+    let mut sources: Vec<Vec<&E>> = Vec::new();
+    let infos: Vec<PacketInfo> = video.iter().map(|p| info(*p)).collect::<Result<_>>()?;
+    let mut tracks = vec![video_track(video_params, &infos, clip_start)?];
+    sources.push(video);
 
-    for (i, (index, params)) in clip.audio.iter().enumerate() {
-        let mut packets: Vec<&Packet> =
-            clip.packets.iter().filter(|p| p.stream == StreamId::Audio(*index)).collect();
-        packets.sort_by_key(|p| p.pts);
-        let infos: Vec<PacketInfo> = packets.iter().map(|p| PacketInfo::new(p, p.size() as u32, 0)).collect();
+    for (i, (index, params)) in audio.iter().enumerate() {
+        let mut packets: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Audio(*index)).collect();
+        packets.sort_by_key(|p| p.pts());
+        let infos: Vec<PacketInfo> = packets.iter().map(|p| info(*p)).collect::<Result<_>>()?;
         if let Some(track) = audio_track(i, params, &infos, clip_start)? {
             tracks.push(track);
-            payloads.push(packets.iter().map(|p| &p.data[..]).collect());
+            sources.push(packets);
         }
     }
 
-    let ftyp = ftyp_box(clip.video.codec);
+    let ftyp = ftyp_box(video_params.codec);
     let order = interleave(&tracks);
     // moov's size doesn't depend on offset values (co64 is fixed width), so
     // measure it with zeros, then fill in the real offsets.
@@ -72,11 +93,47 @@ pub fn write_mp4<W: Write>(mut out: W, clip: &Clip) -> Result<()> {
     out.write_all(&ftyp)?;
     out.write_all(&moov)?;
     out.write_all(&mdat_header(pos - mdat_start))?;
+    let mut counted = Counted { inner: out, written: 0 };
     for &(t, s) in &order {
-        out.write_all(payloads[t][s])?;
+        let entry = sources[t][s];
+        let before = counted.written;
+        payload(entry, &mut counted)?;
+        // The layout above trusted the index's sizes; a payload of any
+        // other length would misplace every later sample.
+        let wrote = counted.written - before;
+        ensure!(wrote == entry.size() as u64, "a sample's payload was {wrote} bytes, not {}", entry.size());
     }
     out.flush()?;
     Ok(())
+}
+
+fn info(e: &impl RingEntry) -> Result<PacketInfo> {
+    let size = u32::try_from(e.size()).context("sample larger than 4 GiB")?;
+    Ok(PacketInfo::new(e, size, 0))
+}
+
+/// Counts the bytes written through it.
+struct Counted<'a, W: Write> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(buf)?;
+        self.written += buf.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// The mdat layout: samples of every track interleaved by decode time, so a

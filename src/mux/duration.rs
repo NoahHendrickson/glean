@@ -111,7 +111,7 @@ mod tests {
 
     use super::*;
     use crate::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
-    use crate::mux::{Clip, Mp4Recorder, write_mp4};
+    use crate::mux::{Clip, Mp4Recorder, SampleConverter, write_mp4};
 
     /// Real HEVC parameter sets (x265, 64x64), so the writers can build
     /// `hvcC`. The slices are placeholders: nothing here decodes them.
@@ -127,12 +127,19 @@ mod tests {
     const PPS: &[u8] = &[0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40];
 
     fn video_params() -> VideoParams {
-        VideoParams { codec: VideoCodec::Hevc, width: 64, height: 64, fps: 30 }
+        let config = crate::mux::CodecConfig::Hevc(crate::mux::hevc::ParamSets {
+            vps: vec![VPS.to_vec()],
+            sps: vec![SPS.to_vec()],
+            pps: vec![PPS.to_vec()],
+        });
+        VideoParams { codec: VideoCodec::Hevc, width: 64, height: 64, fps: 30, config }
     }
 
-    /// `seconds` of 30 fps video, a keyframe (with parameter sets) every second.
+    /// `seconds` of 30 fps video, a keyframe (with parameter sets) every
+    /// second, converted to samples as the encoder does.
     fn packets(seconds: i64) -> Vec<Packet> {
         let frame = HNS_PER_SECOND / 30;
+        let mut samples = SampleConverter::new(VideoCodec::Hevc).unwrap();
         (0..seconds * 30)
             .map(|i| {
                 let key = i % 30 == 0;
@@ -151,7 +158,7 @@ mod tests {
                     pts: 5 * HNS_PER_SECOND + i * frame,
                     duration: frame,
                     keyframe: key,
-                    data: Arc::from(au),
+                    data: Arc::from(samples.convert(&au).unwrap()),
                 }
             })
             .collect()

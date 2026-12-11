@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::aac::audio_specific_config;
 use super::movie::{
-    MDAT_HEADER_LEN, PacketInfo, Track, VideoSamples, audio_track, ftyp_box, mdat_header, moov_box, video_track,
+    MDAT_HEADER_LEN, PacketInfo, Track, audio_track, ftyp_box, mdat_header, moov_box, video_info, video_track,
 };
 use crate::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoParams};
 
@@ -36,7 +36,6 @@ pub struct Mp4Recorder<W: Write + Seek> {
     /// Set while a write is in flight. A failed write leaves `pos` unknown,
     /// so every later sample offset would be wrong; refuse to go on.
     broken: bool,
-    samples: VideoSamples,
     video: Vec<PacketInfo>,
     /// Parallel to `audio_params`.
     audio: Vec<Vec<PacketInfo>>,
@@ -54,10 +53,11 @@ impl<W: Write + Seek> Mp4Recorder<W> {
     /// Writes `ftyp` and a placeholder `mdat` header. `audio` lists tracks in
     /// file order as (index used in `StreamId::Audio`, params); the first is
     /// the default-enabled track, and tracks that never get a packet are
-    /// left out of the file, as with `write_mp4`.
+    /// left out of the file, as with `write_mp4`. Packets are MP4 samples
+    /// already, and `video.config` describes them.
     pub fn new(mut out: W, video: VideoParams, audio: Vec<(u8, AudioParams)>) -> Result<Self> {
-        let samples = VideoSamples::new(video.codec)?;
         // Fail now rather than after an hour of recording.
+        video_info(&video)?;
         for (_, params) in &audio {
             audio_specific_config(params.sample_rate, params.channels)?;
         }
@@ -74,7 +74,6 @@ impl<W: Write + Seek> Mp4Recorder<W> {
             mdat_start,
             pos: mdat_start + MDAT_HEADER_LEN,
             broken: false,
-            samples,
             video: Vec::new(),
             start_pts: None,
             pending_audio: Vec::new(),
@@ -132,8 +131,7 @@ impl<W: Write + Seek> Mp4Recorder<W> {
             }
             self.start_pts = Some(packet.pts);
         }
-        let sample = self.samples.convert(&packet.data)?;
-        let info = self.write_sample(packet, &sample)?;
+        let info = self.write_sample(packet, &packet.data)?;
         self.video.push(info);
         let end = packet.pts + packet.duration;
         self.video_span = Some(match self.video_span {
@@ -192,7 +190,7 @@ impl<W: Write + Seek> Mp4Recorder<W> {
         let Some(clip_start) = self.video.iter().map(|p| p.pts).min() else {
             bail!("recording has no video");
         };
-        let mut tracks = vec![video_track(&self.video_params, &self.samples, &self.video, clip_start)?];
+        let mut tracks = vec![video_track(&self.video_params, &self.video, clip_start)?];
         for (i, ((_, params), packets)) in self.audio_params.iter().zip(&mut self.audio).enumerate() {
             // Audio can arrive slightly out of pts order. Sorting the table
             // entries keeps each one's own file offset, so the bytes on disk
@@ -211,9 +209,21 @@ mod tests {
 
     use super::*;
     use crate::media::VideoCodec;
+    use crate::mux::CodecConfig;
+
+    /// An AV1 sequence header from SVT-AV1 (320x180), enough for `av1C`.
+    const SEQ_OBU: &[u8] = &[
+        0x0a, 0x0e, 0x02, 0x00, 0x00, 0x0d, 0x21, 0xe7, 0xf6, 0x62, 0x57, 0xc8, 0x80, 0x80, 0x80, 0x82,
+    ];
 
     fn video() -> VideoParams {
-        VideoParams { codec: VideoCodec::Hevc, width: 320, height: 180, fps: 120 }
+        VideoParams {
+            codec: VideoCodec::Av1,
+            width: 320,
+            height: 180,
+            fps: 120,
+            config: CodecConfig::Av1 { seq_obu: SEQ_OBU.to_vec() },
+        }
     }
 
     fn audio_packet(pts: i64) -> Packet {
@@ -243,6 +253,14 @@ mod tests {
         }
         let span = PENDING_AUDIO_SPAN / 213_333 + 2;
         assert!(rec.pending_audio.len() as i64 <= span, "{}", rec.pending_audio.len());
+    }
+
+    #[test]
+    fn rejects_a_config_for_another_codec_up_front() {
+        let wrong = VideoParams { codec: VideoCodec::Hevc, ..video() };
+        assert!(Mp4Recorder::new(Cursor::new(Vec::new()), wrong, Vec::new()).is_err());
+        let incomplete = VideoParams { codec: VideoCodec::Hevc, config: CodecConfig::Hevc(Default::default()), ..video() };
+        assert!(Mp4Recorder::new(Cursor::new(Vec::new()), incomplete, Vec::new()).is_err());
     }
 
     #[test]
