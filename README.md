@@ -174,6 +174,12 @@ The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in 
 
 The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for glean.
 
+The tray and overlay use glean's own logo, `Icon::Logo` in `src/icons.rs`. The same path generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/glean.ico` for Windows. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `glean.exe`. Both files use the panel's green accent on a transparent background.
+
+After changing the logo, regenerate both files on any OS and commit them with the change. `cargo test` checks that they're up to date.
+
+    cargo test --test logo_assets -- --ignored
+
 ## First run on the PC: what to check
 
 These are the build plan's milestones M1 to M5. Do them in order, at the desktop first, then in a game's menus, then in real play.
