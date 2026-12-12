@@ -358,7 +358,6 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     fps,
                     bitrate_bps: cfg.video.bitrate_mbps * 1_000_000,
                     gop: fps, // a keyframe every second
-                    b_frames: 2,
                 };
                 log::info!("starting encoder {}x{} @ {} fps, {} Mbps, {}", settings.width, settings.height, fps, cfg.video.bitrate_mbps, settings.codec.label());
                 let enc = Encoder::new(&device, settings.clone())?;
@@ -379,7 +378,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         }
         let Some(enc) = encoder.as_mut() else { continue };
 
-        match &latest {
+        match latest {
             Some(f) => unsafe {
                 if (f.width, f.height) == enc.size() {
                     context.CopyResource(enc.next_input(), &f.texture);

@@ -789,6 +789,21 @@ fn av1_regrouping_restores_temporal_units() {
         assert!(out == units, "regrouped units differ");
         let keys = out.iter().filter(|u| is_sync_sample(u)).count();
         assert_eq!(keys, 8);
+
+        let mut converter = SampleConverter::new(VideoCodec::Av1).unwrap();
+        let mut units = TemporalUnits::default();
+        let mut expected = fx.packets.iter().filter(|packet| packet.stream == StreamId::Video);
+        for buffer in &buffers {
+            for sample in converter.convert_av1_buffer(&mut units, buffer).unwrap() {
+                let packet = expected.next().expect("unexpected extra sample");
+                assert!(sample.as_slice() == packet.data.as_ref(), "sample differs at {}", packet.pts);
+                assert_eq!(is_sync_sample(&sample), packet.keyframe);
+            }
+        }
+        assert!(expected.next().is_none());
+        assert_eq!(units.pending(), 0);
+        assert_eq!(converter.new_config(), Some(fx.video.config.clone()));
+        assert!(converter.new_config().is_none());
     }
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
