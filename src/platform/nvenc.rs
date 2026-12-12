@@ -63,6 +63,7 @@ const CODEC_AV1: GUID = guid(0x0a352289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15
 const AV1_PROFILE_MAIN: GUID = guid(0x5f2a39f5, 0xf14e, 0x4f95, [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97]);
 const CODEC_HEVC: GUID = guid(0x790cdc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]);
 const HEVC_PROFILE_MAIN: GUID = guid(0xb514c39a, 0xb55b, 0x40fa, [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec]);
+const PRESET_P3: GUID = guid(0x36850110, 0x3a07, 0x441f, [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6]);
 const PRESET_P4: GUID = guid(0x90a7b826, 0xdf06, 0x4862, [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]);
 const PRESET_P5: GUID = guid(0x21c6e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]);
 
@@ -85,8 +86,32 @@ pub struct EncoderSettings {
     /// Keyframe interval in frames. Clips start on a keyframe, so this is
     /// the granularity of the clip start.
     pub gop: u32,
-    /// Consecutive B-frames (0 disables).
-    pub b_frames: u32,
+}
+
+impl EncoderSettings {
+    fn pixel_rate(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * u64::from(self.fps)
+    }
+
+    fn high_rate_av1(&self) -> bool {
+        self.codec == VideoCodec::Av1 && self.fps >= 120 && u64::from(self.bitrate_bps) * 3 >= self.pixel_rate()
+    }
+}
+
+fn preset_and_b_frames(
+    pixel_rate: u64,
+    engines: i32,
+    high_rate_av1: bool,
+    max_b: u32,
+    b_ref_middle: bool,
+) -> (GUID, &'static str, u32) {
+    if engines <= 1 && pixel_rate > 3840 * 2160 * 100 {
+        (PRESET_P4, "P4", max_b.min(2))
+    } else if high_rate_av1 && max_b >= 3 && b_ref_middle {
+        (PRESET_P3, "P3", 3)
+    } else {
+        (PRESET_P5, "P5", max_b.min(2))
+    }
 }
 
 pub struct EncodedPacket {
@@ -196,16 +221,22 @@ impl Encoder {
     /// Opens an encoder for `settings.codec`. AV1 falls back to HEVC, with a
     /// warning, if the GPU doesn't list AV1 or the AV1 session won't start.
     pub fn new(device: &ID3D11Device, settings: EncoderSettings) -> Result<Self> {
-        match Self::open(device, settings.clone()) {
+        if settings.high_rate_av1() {
+            match Self::open(device, settings.clone(), true) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => log::warn!("High-rate AV1 failed to start ({e:#}); retrying with the standard preset"),
+            }
+        }
+        match Self::open(device, settings.clone(), false) {
             Err(e) if settings.codec == VideoCodec::Av1 => {
                 log::warn!("AV1 encoder failed to start ({e:#}); using HEVC instead");
-                Self::open(device, EncoderSettings { codec: VideoCodec::Hevc, ..settings })
+                Self::open(device, EncoderSettings { codec: VideoCodec::Hevc, ..settings }, false)
             }
             result => result,
         }
     }
 
-    fn open(device: &ID3D11Device, settings: EncoderSettings) -> Result<Self> {
+    fn open(device: &ID3D11Device, settings: EncoderSettings, high_rate_av1: bool) -> Result<Self> {
         let api = load_api()?;
         let mut enc = Encoder {
             api,
@@ -251,14 +282,18 @@ impl Encoder {
         }
 
         let max_b = enc.cap(NV_ENC_CAPS_NUM_MAX_BFRAMES).unwrap_or(0).max(0) as u32;
-        let b_frames = settings.b_frames.min(max_b);
-        let b_ref_middle = b_frames > 0 && enc.cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE)? & 2 != 0;
+        let b_ref_middle =
+            max_b > 0 && enc.cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE)? & NV_ENC_BFRAME_REF_MODE_MIDDLE != 0;
         let engines = enc.cap(NV_ENC_CAPS_NUM_ENCODER_ENGINES).unwrap_or(1);
-        // P5 is the quality sweet spot; drop to P4 at 4K120+ on a single engine.
-        let pixel_rate = settings.width as u64 * settings.height as u64 * settings.fps as u64;
-        let preset = if engines <= 1 && pixel_rate > 3840 * 2160 * 100 { PRESET_P4 } else { PRESET_P5 };
+        let (preset, name, b_frames) = preset_and_b_frames(
+            settings.pixel_rate(),
+            engines,
+            high_rate_av1 && enc.codec == VideoCodec::Av1,
+            max_b,
+            b_ref_middle,
+        );
         log::info!(
-            "NVENC {}: {engines} engine(s), {b_frames} B-frame(s) (max {max_b}), B-frame ref middle: {b_ref_middle}",
+            "NVENC {}: {engines} engine(s), {b_frames} B-frame(s) (max {max_b}), B-frame ref middle: {b_ref_middle}, {name} HQ",
             enc.codec.label()
         );
 
@@ -660,5 +695,46 @@ fn load_api() -> Result<NV_ENCODE_API_FUNCTION_LIST> {
         list.version = FUNCTION_LIST_VER;
         check(create(&mut list), "create instance")?;
         Ok(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_rate_requires_av1_and_at_least_one_bit_per_three_pixels() {
+        let settings = EncoderSettings {
+            codec: VideoCodec::Av1,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 150_000_000,
+            gop: 120,
+        };
+        assert!(settings.high_rate_av1());
+        assert!(EncoderSettings { bitrate_bps: 147_456_000, ..settings }.high_rate_av1());
+        assert!(!EncoderSettings { bitrate_bps: 147_455_999, ..settings }.high_rate_av1());
+        assert!(!EncoderSettings { fps: 119, ..settings }.high_rate_av1());
+        assert!(!EncoderSettings { fps: 240, ..settings }.high_rate_av1());
+        assert!(!EncoderSettings { codec: VideoCodec::Hevc, ..settings }.high_rate_av1());
+    }
+
+    #[test]
+    fn faster_preset_requires_the_full_reference_pattern() {
+        let rate = 2560 * 1440 * 120;
+        let (preset, _, count) = preset_and_b_frames(rate, 3, true, 31, true);
+        assert!(same_guid(&preset, &PRESET_P3));
+        assert_eq!(count, 3);
+        assert!((count as usize) < POOL);
+
+        for (high_rate, max_b, middle) in [(false, 31, true), (true, 31, false), (true, 2, true), (true, 0, false)] {
+            let (preset, _, count) = preset_and_b_frames(rate, 3, high_rate, max_b, middle);
+            assert!(same_guid(&preset, &PRESET_P5));
+            assert_eq!(count, max_b.min(2));
+        }
+        let (preset, _, count) = preset_and_b_frames(3840 * 2160 * 120, 1, true, 31, true);
+        assert!(same_guid(&preset, &PRESET_P4));
+        assert_eq!(count, 2);
     }
 }

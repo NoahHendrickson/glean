@@ -25,6 +25,8 @@ It is built to fix three problems with NVIDIA Instant Replay:
 
 Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), glean falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
 
+For AV1 at 120 fps or more with at least one bit per three pixels per frame (for example, 1440p120 at 150 Mbps), glean uses NVENC P3 HQ with three B-frames when the GPU supports a middle B-frame as a reference. The extra B-frame helps preserve detail with the faster preset and adds one frame of reordering (8.3 ms at 120 fps). Other recordings keep P5 HQ or, on a single encoder above 4K100 throughput, P4 HQ. The startup log shows the preset and B-frame count.
+
 **Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what glean never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
 - No input simulation, no admin rights, no drivers.
