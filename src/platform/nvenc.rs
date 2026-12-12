@@ -88,29 +88,56 @@ pub struct EncoderSettings {
     pub gop: u32,
 }
 
-impl EncoderSettings {
-    fn pixel_rate(&self) -> u64 {
-        u64::from(self.width) * u64::from(self.height) * u64::from(self.fps)
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preset {
+    P3,
+    P4,
+    P5,
+}
 
-    fn high_rate_av1(&self) -> bool {
-        self.codec == VideoCodec::Av1 && self.fps >= 120 && u64::from(self.bitrate_bps) * 3 >= self.pixel_rate()
+impl Preset {
+    fn guid(self) -> GUID {
+        match self {
+            Self::P3 => PRESET_P3,
+            Self::P4 => PRESET_P4,
+            Self::P5 => PRESET_P5,
+        }
     }
 }
 
-fn preset_and_b_frames(
-    pixel_rate: u64,
+#[derive(Clone, Copy)]
+struct Caps {
     engines: i32,
-    high_rate_av1: bool,
     max_b: u32,
     b_ref_middle: bool,
-) -> (GUID, &'static str, u32) {
-    if engines <= 1 && pixel_rate > 3840 * 2160 * 100 {
-        (PRESET_P4, "P4", max_b.min(2))
-    } else if high_rate_av1 && max_b >= 3 && b_ref_middle {
-        (PRESET_P3, "P3", 3)
-    } else {
-        (PRESET_P5, "P5", max_b.min(2))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tuning {
+    preset: Preset,
+    b_frames: u32,
+}
+
+impl Tuning {
+    fn select(settings: &EncoderSettings, caps: Caps) -> Self {
+        let pixel_rate = u64::from(settings.width) * u64::from(settings.height) * u64::from(settings.fps);
+        let b_frames = caps.max_b.min(2);
+        if caps.engines <= 1 && pixel_rate > 3840 * 2160 * 100 {
+            Self { preset: Preset::P4, b_frames }
+        } else if settings.codec == VideoCodec::Av1
+            && settings.fps >= 120
+            && u64::from(settings.bitrate_bps) * 3 >= pixel_rate
+            && caps.max_b >= 3
+            && caps.b_ref_middle
+        {
+            Self { preset: Preset::P3, b_frames: 3 }
+        } else {
+            Self { preset: Preset::P5, b_frames }
+        }
+    }
+
+    fn fallback(self) -> Option<Self> {
+        (self.preset == Preset::P3).then_some(Self { preset: Preset::P5, b_frames: 2 })
     }
 }
 
@@ -141,14 +168,15 @@ struct Av1Output {
     logged_layout: bool,
 }
 
-/// How long `nvEncLockBitstream` blocks, measured to decide whether async
-/// mode is worth it: a line a minute, and one line the first time a single
-/// wait exceeds `LONG_LOCK_WAIT`. Two `Instant::now` calls per output.
+/// Per-output lock waits and elapsed time to drain a whole batch.
 struct LockWaits {
     since: Instant,
     count: u32,
     total: Duration,
     max: Duration,
+    batches: u32,
+    batch_total: Duration,
+    batch_max: Duration,
     logged_long: bool,
 }
 
@@ -157,7 +185,16 @@ const LONG_LOCK_WAIT: Duration = Duration::from_millis(4);
 
 impl LockWaits {
     fn new() -> Self {
-        Self { since: Instant::now(), count: 0, total: Duration::ZERO, max: Duration::ZERO, logged_long: false }
+        Self {
+            since: Instant::now(),
+            count: 0,
+            total: Duration::ZERO,
+            max: Duration::ZERO,
+            batches: 0,
+            batch_total: Duration::ZERO,
+            batch_max: Duration::ZERO,
+            logged_long: false,
+        }
     }
 
     /// One lock that started at `start` and returned at `end`.
@@ -170,12 +207,22 @@ impl LockWaits {
             self.logged_long = true;
             log::info!("nvenc: a lock wait took {:.2} ms (the first over {} ms)", ms(waited), LONG_LOCK_WAIT.as_millis());
         }
+    }
+
+    fn finish_batch(&mut self, start: Instant, end: Instant) {
+        let elapsed = end.duration_since(start);
+        self.batches += 1;
+        self.batch_total += elapsed;
+        self.batch_max = self.batch_max.max(elapsed);
         if end.duration_since(self.since) >= LOCK_WAIT_REPORT_EVERY {
             log::info!(
-                "nvenc: lock wait avg {:.2} ms, max {:.2} ms over {} outputs",
+                "nvenc: lock wait avg {:.2} ms, max {:.2} ms over {} outputs; drain avg {:.2} ms, max {:.2} ms over {} batches",
                 ms(self.total / self.count.max(1)),
                 ms(self.max),
-                self.count
+                self.count,
+                ms(self.batch_total / self.batches),
+                ms(self.batch_max),
+                self.batches
             );
             *self = Self { since: end, logged_long: self.logged_long, ..Self::new() };
         }
@@ -189,7 +236,6 @@ fn ms(d: Duration) -> f64 {
 pub struct Encoder {
     api: NV_ENCODE_API_FUNCTION_LIST,
     session: *mut c_void,
-    codec: VideoCodec,
     codec_guid: GUID,
     av1: Option<Av1Output>,
     /// Turns output into MP4 samples and collects `hvcC`/`av1C` material.
@@ -218,37 +264,36 @@ macro_rules! call {
 }
 
 impl Encoder {
-    /// Opens an encoder for `settings.codec`. AV1 falls back to HEVC, with a
-    /// warning, if the GPU doesn't list AV1 or the AV1 session won't start.
+    /// Retry rejected P3 initialization with P5 before falling back from AV1 to HEVC.
     pub fn new(device: &ID3D11Device, settings: EncoderSettings) -> Result<Self> {
-        if settings.high_rate_av1() {
-            match Self::open(device, settings.clone(), true) {
-                Ok(enc) => return Ok(enc),
-                Err(e) => log::warn!("High-rate AV1 failed to start ({e:#}); retrying with the standard preset"),
-            }
-        }
-        match Self::open(device, settings.clone(), false) {
-            Err(e) if settings.codec == VideoCodec::Av1 => {
-                log::warn!("AV1 encoder failed to start ({e:#}); using HEVC instead");
-                Self::open(device, EncoderSettings { codec: VideoCodec::Hevc, ..settings }, false)
+        let enc = Self::open(device, settings.clone())?;
+        match enc.start(device) {
+            Err(error) if settings.codec == VideoCodec::Av1 => {
+                log::warn!("AV1 encoder failed to start ({error:#}); using HEVC instead");
+                Self::open(device, EncoderSettings { codec: VideoCodec::Hevc, ..settings })?.start(device)
             }
             result => result,
         }
     }
 
-    fn open(device: &ID3D11Device, settings: EncoderSettings, high_rate_av1: bool) -> Result<Self> {
+    fn open(device: &ID3D11Device, settings: EncoderSettings) -> Result<Self> {
+        let codec = settings.codec;
+        let codec_guid = match codec {
+            VideoCodec::Av1 => CODEC_AV1,
+            VideoCodec::Hevc => CODEC_HEVC,
+            VideoCodec::H264 => bail!("H.264 encoding is not supported"),
+        };
         let api = load_api()?;
         let mut enc = Encoder {
             api,
             session: ptr::null_mut(),
-            codec: VideoCodec::Hevc,
-            codec_guid: CODEC_HEVC,
-            av1: None,
-            samples: SampleConverter::new(VideoCodec::Hevc)?,
+            codec_guid,
+            av1: (codec == VideoCodec::Av1).then(Av1Output::default),
+            samples: SampleConverter::new(codec)?,
             slots: Vec::new(),
             next: 0,
             pending: Vec::new(),
-            settings: settings.clone(),
+            settings,
             force_idr: false,
             lock_waits: LockWaits::new(),
         };
@@ -264,37 +309,41 @@ impl Encoder {
         check(call!(enc.nvEncOpenEncodeSessionEx(&mut open, &mut session)), "open session")?;
         enc.session = session;
 
-        enc.codec = match settings.codec {
-            VideoCodec::Av1 if enc.supports(&CODEC_AV1)? => VideoCodec::Av1,
-            VideoCodec::Av1 => {
-                log::warn!("this GPU or driver can't encode AV1; using HEVC instead");
-                VideoCodec::Hevc
-            }
-            VideoCodec::Hevc => VideoCodec::Hevc,
-            VideoCodec::H264 => bail!("H.264 encoding is not supported"),
-        };
-        enc.samples = SampleConverter::new(enc.codec)?;
-        if enc.codec == VideoCodec::Av1 {
-            enc.codec_guid = CODEC_AV1;
-            enc.av1 = Some(Av1Output::default());
-        } else if !enc.supports(&CODEC_HEVC)? {
-            bail!("this GPU or driver can't encode HEVC");
-        }
+        Ok(enc)
+    }
 
-        let max_b = enc.cap(NV_ENC_CAPS_NUM_MAX_BFRAMES).unwrap_or(0).max(0) as u32;
+    fn start(mut self, device: &ID3D11Device) -> Result<Self> {
+        if !self.supports(&self.codec_guid)? {
+            bail!("this GPU or driver can't encode {}", self.codec().label());
+        }
+        let max_b = self.cap(NV_ENC_CAPS_NUM_MAX_BFRAMES).unwrap_or(0).max(0) as u32;
         let b_ref_middle =
-            max_b > 0 && enc.cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE)? & NV_ENC_BFRAME_REF_MODE_MIDDLE != 0;
-        let engines = enc.cap(NV_ENC_CAPS_NUM_ENCODER_ENGINES).unwrap_or(1);
-        let (preset, name, b_frames) = preset_and_b_frames(
-            settings.pixel_rate(),
-            engines,
-            high_rate_av1 && enc.codec == VideoCodec::Av1,
-            max_b,
-            b_ref_middle,
-        );
+            max_b > 0 && self.cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE)? & NV_ENC_BFRAME_REF_MODE_MIDDLE != 0;
+        let engines = self.cap(NV_ENC_CAPS_NUM_ENCODER_ENGINES).unwrap_or(1);
+        let caps = Caps { engines, max_b, b_ref_middle };
+        let tuning = Tuning::select(&self.settings, caps);
+        if let Err(error) = self.initialize(tuning, caps) {
+            let Some(fallback) = tuning.fallback() else { return Err(error) };
+            log::warn!("AV1 P3 initialization failed ({error:#}); retrying with P5");
+            let settings = self.settings.clone();
+            drop(self);
+            self = Self::open(device, settings)?;
+            self.initialize(fallback, caps)?;
+        }
+        for _ in 0..POOL {
+            let slot = self.make_slot(device)?;
+            self.slots.push(slot);
+        }
+        Ok(self)
+    }
+
+    fn initialize(&self, tuning: Tuning, caps: Caps) -> Result<()> {
+        let settings = &self.settings;
+        let Caps { engines, max_b, b_ref_middle } = caps;
+        let Tuning { preset, b_frames } = tuning;
         log::info!(
-            "NVENC {}: {engines} engine(s), {b_frames} B-frame(s) (max {max_b}), B-frame ref middle: {b_ref_middle}, {name} HQ",
-            enc.codec.label()
+            "NVENC {}: {engines} engine(s), {b_frames} B-frame(s) (max {max_b}), B-frame ref middle: {b_ref_middle}, {preset:?} HQ",
+            self.codec().label()
         );
 
         let mut preset_cfg = NV_ENC_PRESET_CONFIG {
@@ -303,10 +352,10 @@ impl Encoder {
             ..unsafe { std::mem::zeroed() }
         };
         check(
-            call!(enc.nvEncGetEncodePresetConfigEx(
-                enc.session,
-                enc.codec_guid,
-                preset,
+            call!(self.nvEncGetEncodePresetConfigEx(
+                self.session,
+                self.codec_guid,
+                preset.guid(),
                 NV_ENC_TUNING_INFO_HIGH_QUALITY,
                 &mut preset_cfg
             )),
@@ -314,7 +363,7 @@ impl Encoder {
         )?;
         let mut cfg = preset_cfg.presetCfg;
         cfg.version = CONFIG_VER;
-        cfg.profileGUID = match enc.codec {
+        cfg.profileGUID = match self.codec() {
             VideoCodec::Av1 => AV1_PROFILE_MAIN,
             _ => HEVC_PROFILE_MAIN,
         };
@@ -337,16 +386,16 @@ impl Encoder {
         rc.set_enableAQ(1);
         rc.set_enableTemporalAQ(0);
 
-        if enc.codec == VideoCodec::Av1 {
-            unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, &settings, b_ref_middle) };
+        if self.codec() == VideoCodec::Av1 {
+            unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle) };
         } else {
-            unsafe { configure_hevc(&mut cfg.encodeCodecConfig.hevcConfig, &settings, b_ref_middle) };
+            unsafe { configure_hevc(&mut cfg.encodeCodecConfig.hevcConfig, settings, b_ref_middle) };
         }
 
         let mut init = NV_ENC_INITIALIZE_PARAMS {
             version: INITIALIZE_PARAMS_VER,
-            encodeGUID: enc.codec_guid,
-            presetGUID: preset,
+            encodeGUID: self.codec_guid,
+            presetGUID: preset.guid(),
             encodeWidth: settings.width,
             encodeHeight: settings.height,
             darWidth: settings.width,
@@ -362,13 +411,7 @@ impl Encoder {
             bufferFormat: NV_ENC_BUFFER_FORMAT_ARGB,
             ..unsafe { std::mem::zeroed() }
         };
-        check(call!(enc.nvEncInitializeEncoder(enc.session, &mut init)), "initialize")?;
-
-        for _ in 0..POOL {
-            let slot = enc.make_slot(device)?;
-            enc.slots.push(slot);
-        }
-        Ok(enc)
+        check(call!(self.nvEncInitializeEncoder(self.session, &mut init)), "initialize")
     }
 
     /// Whether the GPU can encode `codec`, from the driver's own list.
@@ -393,7 +436,7 @@ impl Encoder {
 
     /// The codec actually in use (AV1 may have fallen back to HEVC).
     pub fn codec(&self) -> VideoCodec {
-        self.codec
+        self.settings.codec
     }
 
     /// The stream's codec configuration, when it is complete and new: after
@@ -501,6 +544,7 @@ impl Encoder {
 
     /// Read back every pending output, in submission (decode) order.
     fn drain(&mut self) -> Result<Vec<EncodedPacket>> {
+        let batch_start = Instant::now();
         let mut out = Vec::with_capacity(self.pending.len());
         for i in std::mem::take(&mut self.pending) {
             let mut lock = NV_ENC_LOCK_BITSTREAM {
@@ -516,7 +560,6 @@ impl Encoder {
             let data = unsafe {
                 std::slice::from_raw_parts(lock.bitstreamBufferPtr as *const u8, lock.bitstreamSizeInBytes as usize)
             };
-            // Converted while locked: the sample is the only copy made.
             let taken = match &mut self.av1 {
                 Some(av1) => av1.take(data, &lock, &mut self.samples, &mut out),
                 None => self.samples.convert(data).map(|sample| {
@@ -540,6 +583,7 @@ impl Encoder {
                 slot.mapped = ptr::null_mut();
             }
         }
+        self.lock_waits.finish_batch(batch_start, Instant::now());
         Ok(out)
     }
 
@@ -580,7 +624,7 @@ impl Av1Output {
         samples: &mut SampleConverter,
         out: &mut Vec<EncodedPacket>,
     ) -> Result<()> {
-        let units = self.units.push(data).context("reading NVENC AV1 output")?;
+        let units = samples.convert_av1_buffer(&mut self.units, data).context("reading NVENC AV1 output")?;
         if !self.logged_layout && (units.len() != 1 || self.pts.front() != Some(&(lock.outputTimeStamp as i64))) {
             // Expected with B-frames if NVENC returns one coded frame per
             // buffer; harmless either way, but worth seeing in the log once.
@@ -596,7 +640,7 @@ impl Av1Output {
         for unit in units {
             let pts = self.pts.pop_front().context("NVENC AV1 produced more shown frames than inputs")?;
             let keyframe = is_sync_sample(&unit);
-            out.push(EncodedPacket { data: samples.convert(&unit)?, pts, keyframe });
+            out.push(EncodedPacket { data: unit, pts, keyframe });
         }
         Ok(())
     }
@@ -702,39 +746,47 @@ fn load_api() -> Result<NV_ENCODE_API_FUNCTION_LIST> {
 mod tests {
     use super::*;
 
+    const SETTINGS: EncoderSettings = EncoderSettings {
+        codec: VideoCodec::Av1,
+        width: 2560,
+        height: 1440,
+        fps: 120,
+        bitrate_bps: 150_000_000,
+        gop: 120,
+    };
+    const CAPS: Caps = Caps { engines: 3, max_b: 31, b_ref_middle: true };
+    const STANDARD: Tuning = Tuning { preset: Preset::P5, b_frames: 2 };
+    const FAST: Tuning = Tuning { preset: Preset::P3, b_frames: 3 };
+
     #[test]
     fn high_rate_requires_av1_and_at_least_one_bit_per_three_pixels() {
-        let settings = EncoderSettings {
-            codec: VideoCodec::Av1,
-            width: 2560,
-            height: 1440,
-            fps: 120,
-            bitrate_bps: 150_000_000,
-            gop: 120,
-        };
-        assert!(settings.high_rate_av1());
-        assert!(EncoderSettings { bitrate_bps: 147_456_000, ..settings }.high_rate_av1());
-        assert!(!EncoderSettings { bitrate_bps: 147_455_999, ..settings }.high_rate_av1());
-        assert!(!EncoderSettings { fps: 119, ..settings }.high_rate_av1());
-        assert!(!EncoderSettings { fps: 240, ..settings }.high_rate_av1());
-        assert!(!EncoderSettings { codec: VideoCodec::Hevc, ..settings }.high_rate_av1());
+        let select = |settings| Tuning::select(&settings, CAPS);
+        assert_eq!(select(SETTINGS), FAST);
+        assert_eq!(select(EncoderSettings { bitrate_bps: 147_456_000, ..SETTINGS }), FAST);
+        assert_eq!(select(EncoderSettings { bitrate_bps: 147_455_999, ..SETTINGS }), STANDARD);
+        assert_eq!(select(EncoderSettings { fps: 119, ..SETTINGS }), STANDARD);
+        assert_eq!(select(EncoderSettings { fps: 240, ..SETTINGS }), STANDARD);
+        assert_eq!(select(EncoderSettings { fps: 240, bitrate_bps: 300_000_000, ..SETTINGS }), FAST);
+        assert_eq!(select(EncoderSettings { codec: VideoCodec::Hevc, ..SETTINGS }), STANDARD);
     }
 
     #[test]
     fn faster_preset_requires_the_full_reference_pattern() {
-        let rate = 2560 * 1440 * 120;
-        let (preset, _, count) = preset_and_b_frames(rate, 3, true, 31, true);
-        assert!(same_guid(&preset, &PRESET_P3));
-        assert_eq!(count, 3);
-        assert!((count as usize) < POOL);
+        let select = |caps| Tuning::select(&SETTINGS, caps);
+        assert_eq!(select(Caps { max_b: 3, ..CAPS }), FAST);
+        assert_eq!(select(Caps { max_b: 2, ..CAPS }), STANDARD);
+        assert_eq!(select(Caps { b_ref_middle: false, ..CAPS }), STANDARD);
+        assert_eq!(select(Caps { max_b: 0, b_ref_middle: false, ..CAPS }).b_frames, 0);
+    }
 
-        for (high_rate, max_b, middle) in [(false, 31, true), (true, 31, false), (true, 2, true), (true, 0, false)] {
-            let (preset, _, count) = preset_and_b_frames(rate, 3, high_rate, max_b, middle);
-            assert!(same_guid(&preset, &PRESET_P5));
-            assert_eq!(count, max_b.min(2));
-        }
-        let (preset, _, count) = preset_and_b_frames(3840 * 2160 * 120, 1, true, 31, true);
-        assert!(same_guid(&preset, &PRESET_P4));
-        assert_eq!(count, 2);
+    #[test]
+    fn only_p3_has_a_distinct_av1_retry() {
+        let single = Caps { engines: 1, ..CAPS };
+        let uhd = EncoderSettings { width: 3840, height: 2160, bitrate_bps: 400_000_000, ..SETTINGS };
+        let tuning = Tuning::select(&uhd, single);
+        assert_eq!(tuning, Tuning { preset: Preset::P4, b_frames: 2 });
+        assert_eq!(tuning.fallback(), None);
+        assert_eq!(STANDARD.fallback(), None);
+        assert_eq!(FAST.fallback(), Some(STANDARD));
     }
 }

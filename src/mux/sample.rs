@@ -10,7 +10,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::av1::tu_to_sample;
+use super::av1::{OBU_SEQUENCE_HEADER, TemporalUnits, parse_obus, tu_to_sample};
 use super::hevc::{ParamSets, annexb_to_sample};
 use crate::media::VideoCodec;
 
@@ -85,6 +85,21 @@ impl SampleConverter {
         }
     }
 
+    pub fn convert_av1_buffer(&mut self, units: &mut TemporalUnits, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let State::Av1(seq_obu) = &mut self.state else { bail!("AV1 buffer sent to HEVC converter") };
+        let samples = units.push_samples(data)?;
+        if seq_obu.is_none() {
+            for sample in &samples {
+                if let Some(seq) = parse_obus(sample)?.into_iter().find(|obu| obu.obu_type == OBU_SEQUENCE_HEADER) {
+                    *seq_obu = Some(sample[seq.offset..seq.offset + seq.len].to_vec());
+                    self.changed = true;
+                    break;
+                }
+            }
+        }
+        Ok(samples)
+    }
+
     /// The configuration collected so far, once it is complete: HEVC needs
     /// a VPS, an SPS and a PPS, AV1 a sequence header.
     pub fn config(&self) -> Option<CodecConfig> {
@@ -147,5 +162,14 @@ mod tests {
         assert_eq!(conv.convert(&sample).unwrap(), sample);
         assert!(conv.new_config().is_none());
         assert!(crate::mux::av1::is_sync_sample(&sample));
+
+        let mut streamed = SampleConverter::new(VideoCodec::Av1).unwrap();
+        let mut units = TemporalUnits::default();
+        let (header, frame) = tu.split_at(2 + seq.len());
+        assert!(streamed.convert_av1_buffer(&mut units, header).unwrap().is_empty());
+        assert!(streamed.new_config().is_none());
+        assert_eq!(streamed.convert_av1_buffer(&mut units, frame).unwrap(), [sample]);
+        assert_eq!(streamed.new_config(), conv.config());
+        assert!(streamed.new_config().is_none());
     }
 }

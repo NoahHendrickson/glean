@@ -25,7 +25,7 @@ It is built to fix three problems with NVIDIA Instant Replay:
 
 Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), glean falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
 
-For AV1 at 120 fps or more with at least one bit per three pixels per frame (for example, 1440p120 at 150 Mbps), glean uses NVENC P3 HQ with three B-frames when the GPU supports a middle B-frame as a reference. The extra B-frame helps preserve detail with the faster preset and adds one frame of reordering (8.3 ms at 120 fps). Other recordings keep P5 HQ or, on a single encoder above 4K100 throughput, P4 HQ. The startup log shows the preset and B-frame count.
+For AV1 at 120 fps or more with at least one bit per three pixels per frame (for example, 1440p120 at 150 Mbps), glean uses NVENC P3 HQ if the GPU supports three B-frames with the middle one as a reference. The extra B-frame helps preserve detail with the faster preset and adds one frame of reordering (8.3 ms at 120 fps). A single encoder above 4K100 throughput always uses P4 HQ instead. Other recordings use P5 HQ, which glean also retries if P3 initialization fails. The startup log shows the preset and B-frame count.
 
 **Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what glean never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
@@ -203,6 +203,6 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
    - your password manager
    - the lock screen
 5. **Game and PC sounds tracks.** Record in a borderless game with Discord or a browser playing: the Game track should contain only the game, and PC sounds everything but the game. Switch to another game during the recording; both should follow it.
-6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then glean. Once a minute the log has `nvenc: lock wait avg X ms, max Y ms over N outputs`: how long the video thread waits for each encoded frame, which decides whether NVENC's async mode is worth adding.
+6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then glean. Once a minute the `nvenc: lock wait` log reports average and maximum waits per output, then the time to drain a whole batch, including sample conversion and input unmapping. A batch can contain several outputs when B-frames are enabled.
 7. **Recording.** Press Alt+F9, play for a few minutes with an alt-tab in the middle, then press Alt+F9 again. The file should play from start to end with its audio, and the replay buffer should keep working throughout.
 8. **Overlay and the mouse.** In a game's menus, open and close Alt+P a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.

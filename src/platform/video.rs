@@ -378,7 +378,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         }
         let Some(enc) = encoder.as_mut() else { continue };
 
-        match &latest {
+        match latest {
             Some(f) => unsafe {
                 if (f.width, f.height) == enc.size() {
                     context.CopyResource(enc.next_input(), &f.texture);

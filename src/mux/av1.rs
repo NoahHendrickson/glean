@@ -334,6 +334,10 @@ pub fn is_sync_sample(tu: &[u8]) -> bool {
     false
 }
 
+fn keep_in_sample(obu_type: u8) -> bool {
+    !matches!(obu_type, OBU_TEMPORAL_DELIMITER | OBU_PADDING | OBU_REDUNDANT_FRAME_HEADER | OBU_TILE_LIST)
+}
+
 /// Converts one temporal unit to an MP4 sample: temporal delimiters,
 /// padding, redundant frame headers and tile lists are dropped (the AV1
 /// ISOBMFF binding forbids or discourages them in samples), and every OBU
@@ -343,16 +347,14 @@ pub fn is_sync_sample(tu: &[u8]) -> bool {
 pub fn tu_to_sample(tu: &[u8], seq_obu: &mut Option<Vec<u8>>) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(tu.len());
     for obu in parse_obus(tu)? {
-        match obu.obu_type {
-            OBU_TEMPORAL_DELIMITER | OBU_PADDING | OBU_REDUNDANT_FRAME_HEADER | OBU_TILE_LIST => continue,
-            OBU_SEQUENCE_HEADER if seq_obu.is_none() => {
-                let mut sized = Vec::new();
-                obu.write_sized(&mut sized);
-                *seq_obu = Some(sized);
-            }
-            _ => {}
+        if !keep_in_sample(obu.obu_type) {
+            continue;
         }
+        let start = out.len();
         obu.write_sized(&mut out);
+        if obu.obu_type == OBU_SEQUENCE_HEADER && seq_obu.is_none() {
+            *seq_obu = Some(out[start..].to_vec());
+        }
     }
     Ok(out)
 }
@@ -385,18 +387,21 @@ pub struct TemporalUnits {
 impl TemporalUnits {
     /// Adds one encoder output buffer; returns the units it completed.
     pub fn push(&mut self, buffer: &[u8]) -> Result<Vec<Vec<u8>>> {
-        for obu in parse_obus(buffer)? {
-            obu.write_sized(&mut self.carry);
-        }
+        self.push_filtered(buffer, |_| true)
+    }
+
+    pub(super) fn push_samples(&mut self, buffer: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.push_filtered(buffer, keep_in_sample)
+    }
+
+    fn push_filtered(&mut self, buffer: &[u8], keep: fn(u8) -> bool) -> Result<Vec<Vec<u8>>> {
         let mut units = Vec::new();
-        let mut start = 0;
         let mut shown = false;
-        for obu in parse_obus(&self.carry)? {
+        for obu in parse_obus(buffer)? {
             let starts_unit = matches!(obu.obu_type, OBU_TEMPORAL_DELIMITER | OBU_SEQUENCE_HEADER)
                 || is_frame_header(obu.obu_type);
             if shown && starts_unit {
-                units.push(self.carry[start..obu.offset].to_vec());
-                start = obu.offset;
+                units.push(std::mem::take(&mut self.carry));
                 shown = false;
             }
             match obu.obu_type {
@@ -410,14 +415,16 @@ impl TemporalUnits {
                 }
                 _ => {}
             }
+            if keep(obu.obu_type) {
+                self.carry.reserve(obu.len);
+                obu.write_sized(&mut self.carry);
+            }
         }
         // A buffer ends a unit once it has shown a frame: the encoder never
         // splits one frame's OBUs across buffers.
         if shown {
-            units.push(self.carry[start..].to_vec());
-            start = self.carry.len();
+            units.push(std::mem::take(&mut self.carry));
         }
-        self.carry.drain(..start);
         Ok(units)
     }
 
