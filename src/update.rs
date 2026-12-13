@@ -316,6 +316,12 @@ impl UpdateState {
         self.downloading = false;
     }
 
+    /// The first line of the last install error: what went wrong, in a few
+    /// words. The lines after it say what to do (`error_details`).
+    pub fn install_error_line(&self) -> Option<&str> {
+        self.install_error.as_deref().map(|e| e.lines().next().unwrap_or_default())
+    }
+
     /// Lines of an install error after its first, which say what to do.
     /// Shown under the status line, which only has room for one.
     pub fn error_details(&self) -> Vec<&str> {
@@ -334,8 +340,7 @@ impl UpdateState {
         if self.checking {
             return Some(("Checking...".into(), Tone::Normal));
         }
-        if let Some(e) = &self.install_error {
-            let first = e.lines().next().unwrap_or_default();
+        if let Some(first) = self.install_error_line() {
             return Some((format!("Not updated: {first}"), Tone::Error));
         }
         if let Some(v) = version {

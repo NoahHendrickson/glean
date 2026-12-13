@@ -28,10 +28,12 @@ use super::render::Renderer;
 use super::theme::{PANEL_HEIGHT, PANEL_WIDTH, Rect};
 use super::thumbnails::Thumbnails;
 use super::view::Kind;
-use super::{AudioDevices, Model, StorageInfo};
+use super::{AudioDevices, Model, StorageInfo, test_model, test_release};
 use crate::config::Config;
 use crate::platform::audio::AudioDevice;
 use crate::update::{CheckOutcome, Release, UpdateState};
+
+const VK_DOWN: u16 = 0x28;
 
 fn model() -> Model {
     let device = |i: usize, name: &str| AudioDevice { id: format!("{{dev-{i}}}"), name: name.into(), is_default: i == 0 };
@@ -44,21 +46,13 @@ fn model() -> Model {
         outputs.push(device(i, &format!("Virtual Output {i} (VB-Audio Voicemeeter VAIO)")));
     }
     Model {
-        replay_on: true,
         buffered: Duration::from_secs(60),
         buffer_max: Duration::from_secs(60),
         buffer_bytes: 1_400_000_000,
-        recording: None,
         capture_label: "2560x1440".into(),
         capture_size: Some((2560, 1440)),
         game: Some("Destiny 2".into()),
-        clips: Vec::new(),
         clips_bytes: 48_200_000_000,
-        settings: Config::default(),
-        settings_pending: false,
-        autostart: false,
-        notice: None,
-        system_ram_mb: 32_768,
         storage: StorageInfo {
             running: true,
             on_disk: true,
@@ -66,19 +60,12 @@ fn model() -> Model {
             ..Default::default()
         },
         audio_devices: AudioDevices { outputs, inputs: vec![device(0, "Microphone (Elgato Wave:3)")] },
-        update: UpdateState::default(),
+        ..test_model(Config::default())
     }
 }
 
 fn release() -> Release {
-    Release {
-        version: "0.4.5".into(),
-        notes: String::new(),
-        pub_date: String::new(),
-        url: String::new(),
-        signature: String::new(),
-        sha256: String::new(),
-    }
+    test_release("0.4.5")
 }
 
 fn rect_of(p: &Panel, id: Id) -> Rect {
@@ -107,7 +94,7 @@ fn press(p: &mut Panel, text: &super::render::Text, id: Id) {
 /// Opens the menu from the keyboard: focus on the gear, then Down.
 fn menu_by_keyboard(p: &mut Panel, text: &super::render::Text) {
     p.focus = Some(Id::Select(Select::Menu));
-    p.key_down(0x28, Default::default());
+    p.key_down(VK_DOWN, Default::default());
     p.relayout(text);
 }
 
@@ -161,7 +148,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         }),
         ("menu-keyboard-down", |p, t| {
             menu_by_keyboard(p, t);
-            p.key_down(0x28, Default::default());
+            p.key_down(VK_DOWN, Default::default());
             p.relayout(t);
         }),
         ("menu-check-hover", |p, t| {
@@ -344,32 +331,20 @@ fn save_zoom(
     }
 }
 
-/// Grey levels (the green channel) down a column of pixels, from `y0` to
-/// `y1`, for the shadow's falloff under a list.
-fn column(bitmap: &IWICBitmap, x: u32, y0: u32, y1: u32) -> Vec<u8> {
+/// Grey levels (the green channel) of the pixels from (`x0`, `y0`) up to,
+/// not including, (`x1`, `y1`), row by row, within the bitmap: a column or
+/// a row, for a shadow's falloff.
+fn greys(bitmap: &IWICBitmap, (x0, y0): (u32, u32), (x1, y1): (u32, u32)) -> Vec<u8> {
     let (mut bw, mut bh) = (0u32, 0u32);
     unsafe { bitmap.GetSize(&mut bw, &mut bh).unwrap() };
-    let (y0, y1) = (y0.min(bh), y1.min(bh));
-    if x >= bw || y1 <= y0 {
+    let (x1, y1) = (x1.min(bw), y1.min(bh));
+    if x1 <= x0 || y1 <= y0 {
         return Vec::new();
     }
-    let rect = WICRect { X: x as i32, Y: y0 as i32, Width: 1, Height: (y1 - y0) as i32 };
-    let mut buf = vec![0u8; 4 * (y1 - y0) as usize];
-    unsafe { bitmap.CopyPixels(&rect, 4, &mut buf).unwrap() };
-    buf.chunks(4).map(|px| px[1]).collect()
-}
-
-/// Same, along a row.
-fn row(bitmap: &IWICBitmap, y: u32, x0: u32, x1: u32) -> Vec<u8> {
-    let (mut bw, mut bh) = (0u32, 0u32);
-    unsafe { bitmap.GetSize(&mut bw, &mut bh).unwrap() };
-    let (x0, x1) = (x0.min(bw), x1.min(bw));
-    if y >= bh || x1 <= x0 {
-        return Vec::new();
-    }
-    let rect = WICRect { X: x0 as i32, Y: y as i32, Width: (x1 - x0) as i32, Height: 1 };
-    let mut buf = vec![0u8; 4 * (x1 - x0) as usize];
-    unsafe { bitmap.CopyPixels(&rect, 4 * (x1 - x0), &mut buf).unwrap() };
+    let (w, h) = (x1 - x0, y1 - y0);
+    let rect = WICRect { X: x0 as i32, Y: y0 as i32, Width: w as i32, Height: h as i32 };
+    let mut buf = vec![0u8; (4 * w * h) as usize];
+    unsafe { bitmap.CopyPixels(&rect, 4 * w, &mut buf).unwrap() };
     buf.chunks(4).map(|px| px[1]).collect()
 }
 
@@ -405,8 +380,9 @@ fn overlay_screenshots() {
                 // left edge, in device pixels from the edge outwards.
                 let s = |v: f32| (v * scale).round() as u32;
                 let mid_x = s(r.x + r.w / 2.0);
-                let below = column(&bitmap, mid_x, s(r.bottom()) - 2, s(r.bottom() + 40.0));
-                let left = row(&bitmap, s(r.y + r.h / 2.0), s(r.x - 40.0), s(r.x) + 2);
+                let mid_y = s(r.y + r.h / 2.0);
+                let below = greys(&bitmap, (mid_x, s(r.bottom()) - 2), (mid_x + 1, s(r.bottom() + 40.0)));
+                let left = greys(&bitmap, (s(r.x - 40.0), mid_y), (s(r.x) + 2, mid_y + 1));
                 println!("{name}@{percent}: below {below:?}");
                 println!("{name}@{percent}: left (outside to edge) {left:?}");
             }

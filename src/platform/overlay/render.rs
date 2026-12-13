@@ -40,6 +40,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, w};
 
+use super::shadow::{self, PixelGrid, Shadow};
 use super::theme::{Align, Color, Font, HALO, HALO_BLUR, PANEL, Rect, Weight};
 use crate::icons::{Icon, Seg};
 
@@ -247,19 +248,9 @@ pub struct Target {
     round: Option<ID2D1StrokeStyle>,
     /// Each `Icon`'s path, in its 24 x 24 box, indexed by the icon.
     icons: Vec<Option<ID2D1PathGeometry>>,
-    /// Shadow images by their caller's key (see `shadow_image`). Made
-    /// from this target, so they go with it on a device loss.
+    /// Shadow images (see `drop_shadow`). Made from this target, so they
+    /// go with it on a device loss.
     shadows: RefCell<HashMap<Vec<u32>, ID2D1Bitmap>>,
-}
-
-/// The device pixels a shadow image covers: `w` x `h`, the first one's
-/// top-left corner at (`x`, `y`) DIPs, each `px` DIPs wide.
-pub struct PixelGrid {
-    pub w: u32,
-    pub h: u32,
-    pub x: f32,
-    pub y: f32,
-    pub px: f32,
 }
 
 /// Shadow images kept at once; more is a sign of many tooltip sizes, and
@@ -651,32 +642,34 @@ impl Target {
         }
     }
 
-    /// Draws a black image over `area`, made once by `make` and then
-    /// cached by `key`: `make` gets the device pixels of `area` (widened to
-    /// whole pixels, so the image is drawn without resampling) and returns
-    /// each one's alpha, row by row. The cache adds the scale and where
-    /// `area` falls within a pixel, so a key that leaves out the position
-    /// reuses the image wherever `area` moves by whole pixels.
-    pub fn shadow_image(&self, key: &[u32], area: Rect, make: impl FnOnce(&PixelGrid) -> Vec<u8>) {
+    /// Draws `shadows` under the rounded rectangle `r`. No blur effect: the
+    /// blurred shape is worked out per device pixel (`shadow::alpha`) into
+    /// an image that is cached, so a list's shadow is computed once when it
+    /// opens and then costs one bitmap draw per frame. The image covers
+    /// whole device pixels, so it is drawn without resampling.
+    pub fn drop_shadow(&self, r: Rect, radius: f32, shadows: &[Shadow]) {
         let (mut dpi, mut dpi_y) = (0.0, 0.0);
         unsafe { self.rt.GetDpi(&mut dpi, &mut dpi_y) };
         let scale = dpi / 96.0;
+        let area = r.outset(shadow::reach(shadows));
         if !scale.is_finite() || scale <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
             return;
         }
         let (x0, y0) = ((area.x * scale).floor(), (area.y * scale).floor());
         let (x1, y1) = ((area.right() * scale).ceil(), (area.bottom() * scale).ceil());
         let grid = PixelGrid { w: (x1 - x0) as u32, h: (y1 - y0) as u32, x: x0 / scale, y: y0 / scale, px: 1.0 / scale };
-        let mut key = key.to_vec();
-        // Within a 64th of a pixel: far below anything visible.
+        // Everything the image depends on but the position: a tooltip's
+        // anchor scrolls with the Settings tab, and the same image is drawn
+        // where it is now. What the position changes is where the area
+        // falls within a pixel, kept to a 64th of one: far below anything
+        // visible.
         let offset = |v: f32| ((v * scale).rem_euclid(1.0) * 64.0).round() as u32;
+        let mut key = vec![r.w.to_bits(), r.h.to_bits(), radius.to_bits()];
+        key.extend(shadows.iter().flat_map(|s| [s.dy.to_bits(), s.blur.to_bits(), s.alpha.to_bits()]));
         key.extend([dpi.to_bits(), offset(area.x), offset(area.y)]);
         let mut cache = self.shadows.borrow_mut();
         if !cache.contains_key(&key) {
-            let alpha = make(&grid);
-            if alpha.len() != (grid.w * grid.h) as usize {
-                return;
-            }
+            let alpha = shadow::alpha(r, radius, shadows, &grid);
             // Premultiplied black: only the alpha byte is set.
             let pixels: Vec<u8> = alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
             let props = D2D1_BITMAP_PROPERTIES {

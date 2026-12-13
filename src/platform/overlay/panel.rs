@@ -244,16 +244,22 @@ pub struct Choice {
     /// False for a menu action that can't be done right now (an update
     /// during a recording): drawn faded, and choosing it does nothing.
     pub enabled: bool,
+    /// A checkbox, on or off, in place of the check mark ("Start with
+    /// Windows" in the settings menu).
+    pub checkbox: Option<bool>,
+    /// A divider follows the row. The divider is not a row: it can't be
+    /// highlighted or chosen, and arrow keys pass it.
+    pub divider_after: bool,
 }
 
 impl Choice {
     fn new(label: impl Into<String>) -> Self {
-        Self { label: label.into(), detail: None, enabled: true }
+        Self { label: label.into(), detail: None, enabled: true, checkbox: None, divider_after: false }
     }
 
     /// A choice from a table; an empty detail means none.
     fn detailed<T>(&(_, label, detail): &(T, &str, &str)) -> Self {
-        Self { label: label.into(), detail: (!detail.is_empty()).then(|| detail.into()), enabled: true }
+        Self { detail: (!detail.is_empty()).then(|| detail.into()), ..Self::new(label) }
     }
 }
 
@@ -272,6 +278,20 @@ pub enum MenuItem {
 
 impl MenuItem {
     pub const ALL: [MenuItem; 3] = [MenuItem::Autostart, MenuItem::ChangeFolder, MenuItem::Updates];
+
+    /// The item's row in the menu.
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&i| i == self).unwrap_or(0)
+    }
+}
+
+/// What the settings menu's updates row offers. Only an install that
+/// hasn't failed is offered again: after a failure, a check fetches fresh
+/// release details first, and a check that finds a release clears the
+/// failure.
+enum UpdatesRow<'a> {
+    Check,
+    Install(&'a crate::update::Release),
 }
 
 /// An open dropdown.
@@ -489,11 +509,10 @@ impl Panel {
         choices
     }
 
-    /// A dropdown's list has a divider after this row: in the settings
-    /// menu, between the checkbox and the actions. The divider is not a
-    /// row: it can't be highlighted or chosen, and arrow keys pass it.
-    pub fn divider_after(&self, select: Select) -> Option<usize> {
-        (select == Select::Menu).then(|| MenuItem::ALL.iter().position(|&i| i == MenuItem::Autostart)).flatten()
+    /// Whether "Start with Windows" is shown on: the value last sent to the
+    /// app until the model agrees (see `AUTOSTART_WAIT`), else the model's.
+    pub fn autostart(&self) -> bool {
+        self.autostart_sent.map_or(self.model.autostart, |(on, _)| on)
     }
 
     /// An update is known and can be installed now: none is being checked
@@ -503,10 +522,18 @@ impl Panel {
         model.update.available.is_some() && !model.update.busy() && model.recording.is_none()
     }
 
-    /// The menu's updates row installs, rather than checks: an update is
-    /// known, can be installed now, and no install of it has failed.
-    fn menu_installs(model: &Model) -> bool {
-        Self::can_install(model) && model.update.install_error.is_none()
+    fn updates_row(model: &Model) -> UpdatesRow<'_> {
+        match &model.update.available {
+            Some(release) if model.update.install_error.is_none() => UpdatesRow::Install(release),
+            _ => UpdatesRow::Check,
+        }
+    }
+
+    /// Whether a click installs now: on the header button, and on the
+    /// menu's updates row.
+    fn installs_now(model: &Model) -> (bool, bool) {
+        let header = Self::can_install(model);
+        (header, header && matches!(Self::updates_row(model), UpdatesRow::Install(_)))
     }
 
     /// Why "Update to X.Y.Z" can't be clicked right now, if it can't: the
@@ -537,38 +564,35 @@ impl Panel {
     }
 
     fn menu_choice(&self, item: MenuItem) -> Choice {
-        let update = &self.model.update;
-        let (label, detail, enabled) = match item {
-            MenuItem::Autostart => ("Start with Windows".to_string(), Some("replay on from sign-in".to_string()), true),
+        match item {
+            MenuItem::Autostart => Choice {
+                detail: Some("replay on from sign-in".into()),
+                checkbox: Some(self.autostart()),
+                divider_after: true,
+                ..Choice::new("Start with Windows")
+            },
             MenuItem::ChangeFolder => {
                 let folder = super::view::short_folder(&crate::platform::paths::expand(&self.settings().output.folder));
-                ("Change clips folder\u{2026}".to_string(), Some(folder), true)
+                Choice { detail: Some(folder), ..Choice::new("Change clips folder\u{2026}") }
             }
-            MenuItem::Updates => match &update.available {
-                // The last install failed: check again first, for fresh
-                // release details. A check that succeeds clears the error.
-                Some(_) if let Some(e) = &update.install_error => {
-                    let detail = match self.install_blocked() {
-                        Some(why) if update.busy() => why,
-                        _ => format!("Not updated: {}", e.lines().next().unwrap_or_default()),
-                    };
-                    ("Check for updates".to_string(), Some(detail), !update.busy())
-                }
-                // "Update to X.Y.Z", in place of "Check for updates".
-                Some(release) => {
-                    let detail = self.install_blocked().unwrap_or_else(|| "restarts glean".to_string());
-                    (format!("Update to {}", release.version), Some(detail), Self::can_install(&self.model))
-                }
-                None => {
-                    let detail = match self.update_status() {
+            MenuItem::Updates => match Self::updates_row(&self.model) {
+                // In place of "Check for updates".
+                UpdatesRow::Install(release) => Choice {
+                    detail: Some(self.install_blocked().unwrap_or_else(|| "restarts glean".into())),
+                    enabled: Self::can_install(&self.model),
+                    ..Choice::new(format!("Update to {}", release.version))
+                },
+                // The status says why after a failed install.
+                UpdatesRow::Check => Choice {
+                    detail: Some(match self.update_status() {
                         Some((s, _)) => s,
                         None => format!("glean {}", crate::update::CURRENT_VERSION),
-                    };
-                    ("Check for updates".to_string(), Some(detail), !update.busy())
-                }
+                    }),
+                    enabled: !self.model.update.busy(),
+                    ..Choice::new("Check for updates")
+                },
             },
-        };
-        Choice { label, detail, enabled }
+        }
     }
 
     /// The rows of a dropdown's list.
@@ -639,7 +663,10 @@ impl Panel {
     }
 
     fn open_dropdown(&mut self, select: Select) {
-        let highlight = self.chosen(select).unwrap_or(0);
+        self.open_dropdown_at(select, self.chosen(select).unwrap_or(0));
+    }
+
+    fn open_dropdown_at(&mut self, select: Select, highlight: usize) {
         self.dropdown = Some(Dropdown { select, highlight, first: 0 });
         self.focus = Some(Id::Select(select));
         self.scroll_dropdown_to_highlight();
@@ -673,10 +700,9 @@ impl Panel {
         if select == Select::Menu {
             match MenuItem::ALL.get(index) {
                 Some(MenuItem::Autostart) => {
-                    // Shown at once, so a quick second click sends the
-                    // opposite value.
-                    let on = !self.model.autostart;
-                    self.model.autostart = on;
+                    // Shown at once (see `autostart`), so a quick second
+                    // click sends the opposite value.
+                    let on = !self.autostart();
                     self.autostart_sent = Some((on, Instant::now()));
                     out.push(Effect::Send(Action::SetAutostart(on)));
                 }
@@ -684,8 +710,10 @@ impl Panel {
                     self.close_dropdown();
                     out.push(Effect::PickFolder);
                 }
-                Some(MenuItem::Updates) if Self::menu_installs(&self.model) => self.install(out),
-                Some(MenuItem::Updates) => out.push(Effect::Send(Action::CheckForUpdates)),
+                Some(MenuItem::Updates) => match Self::updates_row(&self.model) {
+                    UpdatesRow::Install(_) => self.install(out),
+                    UpdatesRow::Check => out.push(Effect::Send(Action::CheckForUpdates)),
+                },
                 None => {}
             }
             return;
@@ -809,21 +837,19 @@ impl Panel {
         self.sent.is_some()
     }
 
-    pub fn set_model(&mut self, mut model: Model) {
+    pub fn set_model(&mut self, model: Model) {
         if self.model.update.checking && !model.update.checking {
             self.check_finished = Some(Instant::now());
         }
-        if let Some((on, at)) = self.autostart_sent {
-            if model.autostart == on || at.elapsed() >= AUTOSTART_WAIT {
-                self.autostart_sent = None;
-            } else {
-                model.autostart = on;
-            }
+        if self.autostart_sent.is_some_and(|(on, at)| model.autostart == on || at.elapsed() >= AUTOSTART_WAIT) {
+            self.autostart_sent = None;
         }
-        // Armed again whenever the header button or the menu row turns into
-        // an install, however briefly the model passed through a check.
-        let turns = |f: fn(&Model) -> bool| !f(&self.model) && f(&model);
-        if turns(Self::can_install) || turns(Self::menu_installs) {
+        // Armed again whenever the header button or the menu row becomes an
+        // install that can happen now, however briefly the model passed
+        // through a check.
+        let (header_was, row_was) = Self::installs_now(&self.model);
+        let (header, row) = Self::installs_now(&model);
+        if (header && !header_was) || (row && !row_was) {
             self.install_armed_at = Some(Instant::now() + INSTALL_ARM_DELAY);
         }
         self.model = model;
@@ -1126,11 +1152,7 @@ impl Panel {
             // restarts glean, so a stray key must not start one.
             VK_RETURN | VK_SPACE if self.focus == Some(Id::UpdateLink) => {
                 self.focus_visible = true;
-                self.open_dropdown(Select::Menu);
-                let updates = MenuItem::ALL.iter().position(|&i| i == MenuItem::Updates).unwrap_or(0);
-                if let Some(d) = &mut self.dropdown {
-                    d.highlight = updates;
-                }
+                self.open_dropdown_at(Select::Menu, MenuItem::Updates.index());
             }
             VK_RETURN | VK_SPACE => {
                 if let Some(id) = self.focus {
@@ -1465,31 +1487,12 @@ fn sentence(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::view::MENU_DIVIDER_H as MENU_DIVIDER_H_FOR_TESTS;
-    use super::super::{AudioDevices, StorageInfo};
+    use super::super::test_release as release;
+    use crate::update::CheckOutcome;
+    use super::super::view::MENU_DIVIDER_H;
 
     fn panel(cfg: Config) -> Panel {
-        let model = Model {
-            replay_on: true,
-            buffered: Duration::ZERO,
-            buffer_max: Duration::from_secs(120),
-            buffer_bytes: 0,
-            recording: None,
-            settings_pending: false,
-            capture_label: String::new(),
-            capture_size: None,
-            game: None,
-            clips: Vec::new(),
-            clips_bytes: 0,
-            autostart: false,
-            settings: cfg,
-            notice: None,
-            system_ram_mb: 32_768,
-            storage: StorageInfo::default(),
-            audio_devices: AudioDevices::default(),
-            update: Default::default(),
-        };
-        let mut p = Panel::new(model, (920.0, 944.0));
+        let mut p = Panel::new(super::super::test_model(cfg), (920.0, 944.0));
         p.tab = Tab::Settings;
         p
     }
@@ -1645,17 +1648,6 @@ mod tests {
         assert!(matches!(p.status, Some(Status::Error(_))));
     }
 
-    fn release(version: &str) -> crate::update::Release {
-        crate::update::Release {
-            version: version.into(),
-            notes: String::new(),
-            pub_date: String::new(),
-            url: String::new(),
-            signature: String::new(),
-            sha256: String::new(),
-        }
-    }
-
     fn sends(effects: &[Effect], f: impl Fn(&Action) -> bool) -> bool {
         effects.iter().any(|e| matches!(e, Effect::Send(a) if f(a)))
     }
@@ -1679,8 +1671,8 @@ mod tests {
         assert_eq!(menu_row(&p, 2), ("Check for updates".into(), format!("glean {}", crate::update::CURRENT_VERSION), true));
         // A checkbox, not a chosen value; the divider follows it.
         assert_eq!(p.chosen(Select::Menu), None);
-        assert_eq!(p.divider_after(Select::Menu), Some(0));
-        assert_eq!(p.divider_after(Select::Quality), None);
+        assert_eq!(p.choices(Select::Menu).iter().map(|c| (c.checkbox, c.divider_after)).collect::<Vec<_>>(), [(Some(false), true), (None, false), (None, false)]);
+        assert!(p.choices(Select::Quality).iter().all(|c| c.checkbox.is_none() && !c.divider_after));
 
         // The checkbox toggles and the menu stays open, both ways.
         p.activate(Id::Select(Select::Menu));
@@ -1773,6 +1765,37 @@ mod tests {
     }
 
     #[test]
+    fn the_updates_row_in_every_update_state() {
+        let outcomes = [None, Some(CheckOutcome::UpToDate), Some(CheckOutcome::Failed("offline".into()))];
+        for bits in 0..32 {
+            for last_check in outcomes.clone() {
+                let on = |bit: u32| bits & (1 << bit) != 0;
+                let mut p = panel(Config::default());
+                let u = &mut p.model.update;
+                (u.checking, u.downloading, u.last_check) = (on(0), on(1), last_check);
+                u.available = on(2).then(|| release("9.9.9"));
+                u.install_error = on(3).then(|| "the folder can't be written to\nmore".into());
+                p.model.recording = on(4).then(|| Duration::from_secs(5));
+                let row = menu_row(&p, 2);
+                // After a failed install the row is just what it is with no
+                // update known: the check.
+                if on(3) {
+                    let mut unknown = p.model.clone();
+                    unknown.update.available = None;
+                    assert_eq!(row, menu_row(&Panel::new(unknown, p.size), 2), "state {bits:05b} {:?}", p.model.update.last_check);
+                }
+                // A click installs exactly when the row is enabled and reads
+                // "Update to"; otherwise an enabled row checks.
+                p.activate(Id::Select(Select::Menu));
+                let out = p.activate(Id::Choice(Select::Menu, 2));
+                let offers = row.2 && row.0.starts_with("Update to");
+                assert_eq!(installs(&out), offers, "state {bits:05b}");
+                assert_eq!(sends(&out, |a| matches!(a, Action::CheckForUpdates)), row.2 && !offers, "state {bits:05b}");
+            }
+        }
+    }
+
+    #[test]
     fn a_double_click_on_check_for_updates_never_installs() {
         let mut p = panel(Config::default());
         p.activate(Id::Select(Select::Menu));
@@ -1819,17 +1842,17 @@ mod tests {
         // The refresh right after the click still has the old value: the
         // box keeps the new one.
         p.set_model(stale.clone());
-        assert!(p.model.autostart);
+        assert!(p.autostart());
         let out = p.activate(Id::Choice(Select::Menu, 0));
         assert!(sends(&out, |a| matches!(a, Action::SetAutostart(false))));
-        assert!(!p.model.autostart);
+        assert!(!p.autostart());
         // A change the app never confirms gives way to the model.
         p.activate(Id::Choice(Select::Menu, 0));
         p.set_model(stale.clone());
-        assert!(p.model.autostart);
+        assert!(p.autostart());
         p.autostart_sent = p.autostart_sent.map(|(on, _)| (on, Instant::now() - AUTOSTART_WAIT));
         p.set_model(stale);
-        assert!(!p.model.autostart);
+        assert!(!p.autostart());
     }
 
     #[test]
@@ -1894,7 +1917,7 @@ mod tests {
         let (first, second, third) = (row(&p, 0), row(&p, 1), row(&p, 2));
         // The divider sits in a gap between the first two rows only; the
         // labels of all three line up.
-        assert_eq!(second.y - first.bottom(), MENU_DIVIDER_H_FOR_TESTS);
+        assert_eq!(second.y - first.bottom(), MENU_DIVIDER_H);
         assert_eq!(third.y, second.bottom());
         assert_eq!((first.x, second.x), (third.x, third.x));
         let line = p
