@@ -125,13 +125,13 @@ mod tests {
             (VideoCodec::Av1, peak, 16),
             (VideoCodec::Av1, quality(15), 4),
             (VideoCodec::Av1, quality(20), 4),
-            (VideoCodec::Av1, quality(VideoCodec::Av1.default_quality()), 4),
+            (VideoCodec::Av1, quality(25), 4),
             (VideoCodec::Av1, quality(30), 4),
             (VideoCodec::Av1, quality(40), 4),
             (VideoCodec::Hevc, RateControl::Flat, 4),
             (VideoCodec::Hevc, peak, 16),
             (VideoCodec::Hevc, quality(15), 4),
-            (VideoCodec::Hevc, quality(VideoCodec::Hevc.default_quality()), 4),
+            (VideoCodec::Hevc, quality(20), 4),
             (VideoCodec::Hevc, quality(30), 4),
         ];
         let mut quality_hard: Vec<(VideoCodec, f64)> = Vec::new();

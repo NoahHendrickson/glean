@@ -6,11 +6,11 @@ use anyhow::{Result, bail};
 use crate::config::VideoConfig;
 use crate::media::VideoCodec;
 
-/// Older versions (0.4.3 and earlier) refuse a settings file with any of
-/// the rate-control keys, so the default mode is never written, whatever its
-/// case.
-pub(crate) fn is_flat(rate_control: &str) -> bool {
-    rate_control.eq_ignore_ascii_case(RateControl::FLAT)
+/// The default mode (quality) is never written, whatever its case: a file
+/// that never left the defaults stays readable by 0.4.3 and earlier, which
+/// refuse a settings file with any of the rate-control keys.
+pub(crate) fn is_default_mode(rate_control: &str) -> bool {
+    rate_control.eq_ignore_ascii_case(RateControl::QUALITY)
 }
 
 /// A resolved `video.rate_control`. In every mode `video.bitrate_mbps` is
@@ -52,7 +52,7 @@ impl RateControl {
             }
             Self::QUALITY => {
                 let range = codec.quality_range();
-                let level = video.quality.unwrap_or(codec.default_quality());
+                let level = video.quality.unwrap_or(QualityOption::DEFAULT.level(codec));
                 if !range.contains(&level) {
                     bail!("video.quality must be {}-{} for {}, got {level}", range.start(), range.end(), codec.label());
                 }
@@ -76,6 +76,43 @@ impl RateControl {
     }
 }
 
+/// The quality options Settings offers. Each is an AV1 level; other codecs
+/// get the same option through `VideoCodec::rescale_quality`.
+///
+/// Measured in Destiny at 1440p120 with a 300 Mbps maximum on an RTX 5090:
+/// High kept fights clean at 180-192 Mbps (finer than NVIDIA Instant Replay
+/// at the same bitrate); Ultra ran at the maximum for most of a fight, for
+/// the finest picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualityOption {
+    High,
+    Ultra,
+}
+
+impl QualityOption {
+    pub const ALL: [Self; 2] = [Self::High, Self::Ultra];
+    /// What an unset `video.quality` means.
+    pub const DEFAULT: Self = Self::High;
+
+    /// The `video.quality` level for `codec`.
+    pub fn level(self, codec: VideoCodec) -> u32 {
+        let av1 = match self {
+            Self::High => 20,
+            Self::Ultra => 15,
+        };
+        VideoCodec::Av1.rescale_quality(av1, codec)
+    }
+
+    /// The option `rate` is for `codec`, or none when it is another mode or
+    /// level (set by hand in glean.toml).
+    pub fn of(rate: RateControl, codec: VideoCodec) -> Option<Self> {
+        match rate {
+            RateControl::Quality { level } => Self::ALL.into_iter().find(|option| option.level(codec) == level),
+            RateControl::Flat | RateControl::Peak { .. } => None,
+        }
+    }
+}
+
 impl std::fmt::Display for RateControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -94,17 +131,18 @@ mod tests {
     #[test]
     fn rate_control_settings() {
         let load = |video: &str| Config::from_toml(&format!("[video]\n{video}"));
-        // Flat by default, and files without the keys never get them written.
+        // Quality (High) by default, also for a file without the keys, and
+        // a default file never gets them written.
         let cfg = Config::default();
-        assert_eq!(cfg.rate_control().unwrap(), RateControl::Flat);
+        assert_eq!(cfg.rate_control().unwrap(), RateControl::Quality { level: 20 });
         let text = cfg.to_toml();
         assert!(!text.contains("rate_control") && !text.contains("quality") && !text.contains("average_mbps"), "{text}");
-        assert_eq!(load("fps = 60\n").unwrap().rate_control().unwrap(), RateControl::Flat);
+        assert_eq!(load("fps = 60\n").unwrap().rate_control().unwrap(), RateControl::Quality { level: 20 });
         assert_eq!(load("rate_control = \"Flat\"\nquality = 99\n").unwrap().rate_control().unwrap(), RateControl::Flat);
 
         // A file that asks for the default, in any case, saves without the
         // new keys, so an older glean (which refuses them) still reads it.
-        for text in ["rate_control = \"flat\"\n", "rate_control = \"Flat\"\n", "rate_control = \"FLAT\"\n", ""] {
+        for text in ["rate_control = \"quality\"\n", "rate_control = \"Quality\"\n", "rate_control = \"QUALITY\"\n", ""] {
             let cfg = load(text).unwrap();
             assert_eq!(cfg, Config::default(), "{text}");
             let saved = cfg.to_toml();
@@ -112,10 +150,12 @@ mod tests {
                 assert!(!saved.contains(key), "{text:?} wrote {key}: {saved}");
             }
         }
-        assert!(!Config::default().to_toml().contains("quality"));
-        let mixed = load("rate_control = \"Quality\"\n").unwrap();
-        assert_eq!(mixed.video.rate_control, "quality");
-        assert_eq!(Config::from_toml(&mixed.to_toml()).unwrap(), mixed);
+        // Flat, set by hand in any case, is saved (lower-cased) and kept.
+        let flat = load("rate_control = \"Flat\"\n").unwrap();
+        assert_eq!(flat.video.rate_control, "flat");
+        assert!(flat.to_toml().contains("rate_control = \"flat\""));
+        assert_eq!(Config::from_toml(&flat.to_toml()).unwrap(), flat);
+        assert_eq!(flat.rate_control().unwrap(), RateControl::Flat);
 
         // Peak: half the ceiling unless set; never above it.
         let peak = load("bitrate_mbps = 300\nrate_control = \"peak\"\n").unwrap();
@@ -139,11 +179,10 @@ mod tests {
         // The average only matters in peak mode.
         assert!(load("bitrate_mbps = 100\naverage_mbps = 200\n").is_ok());
 
-        // Quality: the provisional default unless set; the range follows the codec.
-        let quality = load("rate_control = \"quality\"\n").unwrap();
-        assert_eq!(quality.rate_control().unwrap(), RateControl::Quality { level: 25 });
-        let hevc = load("codec = \"hevc\"\nrate_control = \"quality\"\n").unwrap();
-        assert_eq!(hevc.rate_control().unwrap(), RateControl::Quality { level: 20 });
+        // Quality: High unless set (AV1 20, and HEVC its rescale, 16); the
+        // range follows the codec.
+        let hevc = load("codec = \"hevc\"\n").unwrap();
+        assert_eq!(hevc.rate_control().unwrap(), RateControl::Quality { level: 16 });
         // An AV1 level moved to HEVC's scale for a GPU without AV1.
         for (av1, hevc) in [(1, 1), (25, 20), (30, 24), (63, 51)] {
             assert_eq!(RateControl::Quality { level: av1 }.for_hevc_fallback(), RateControl::Quality { level: hevc });
@@ -175,7 +214,37 @@ mod tests {
         assert!(load("rate_control = 1\n").is_err(), "not a string");
         assert!(load("rate_contrl = \"peak\"\n").is_err(), "typo");
         // A different mode restarts capture.
-        assert!(Config::default().needs_capture_restart(&quality));
+        assert!(Config::default().needs_capture_restart(&flat));
+    }
+
+    #[test]
+    fn quality_options_map_to_levels_for_each_codec() {
+        let level = |option: QualityOption, codec| option.level(codec);
+        assert_eq!(QualityOption::DEFAULT, QualityOption::High);
+        assert_eq!((level(QualityOption::High, VideoCodec::Av1), level(QualityOption::Ultra, VideoCodec::Av1)), (20, 15));
+        assert_eq!((level(QualityOption::High, VideoCodec::Hevc), level(QualityOption::Ultra, VideoCodec::Hevc)), (16, 12));
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            for option in QualityOption::ALL {
+                let rate = RateControl::Quality { level: option.level(codec) };
+                assert_eq!(QualityOption::of(rate, codec), Some(option), "{codec:?} {option:?}");
+                // The option survives a codec change and back.
+                let other = if codec == VideoCodec::Av1 { VideoCodec::Hevc } else { VideoCodec::Av1 };
+                assert_eq!(other.rescale_quality(codec.rescale_quality(option.level(codec), other), codec), option.level(codec));
+                assert_eq!(codec.rescale_quality(option.level(codec), other), option.level(other));
+            }
+            // Anything else is no option ("Custom" in Settings).
+            for rate in [RateControl::Flat, RateControl::Peak { average_mbps: 150 }, RateControl::Quality { level: 25 }] {
+                assert_eq!(QualityOption::of(rate, codec), None, "{codec:?} {rate}");
+            }
+        }
+        // An unset level is High for either codec; a GPU without AV1 moves
+        // AV1's levels onto HEVC's options.
+        let hevc = Config::from_toml("[video]\ncodec = \"hevc\"\n").unwrap().rate_control().unwrap();
+        assert_eq!(QualityOption::of(hevc, VideoCodec::Hevc), Some(QualityOption::High));
+        for option in QualityOption::ALL {
+            let av1 = RateControl::Quality { level: option.level(VideoCodec::Av1) };
+            assert_eq!(QualityOption::of(av1.for_hevc_fallback(), VideoCodec::Hevc), Some(option));
+        }
     }
 
     #[test]
@@ -183,12 +252,13 @@ mod tests {
         let load = |video: &str| Config::from_toml(&format!("[video]\nbitrate_mbps = 300\n{video}")).unwrap();
         let restarts = |from: &str, to: &str| load(from).needs_capture_restart(&load(to));
         // Numbers a mode doesn't use, or that resolve the same, don't.
-        assert!(!restarts("", "quality = 30\naverage_mbps = 100\n"));
+        assert!(!restarts("rate_control = \"flat\"\n", "rate_control = \"flat\"\nquality = 30\naverage_mbps = 100\n"));
+        assert!(!restarts("", "quality = 20\n"));
         assert!(!restarts("rate_control = \"peak\"\nquality = 10\n", "rate_control = \"peak\"\nquality = 40\n"));
         assert!(!restarts("rate_control = \"quality\"\naverage_mbps = 10\n", "rate_control = \"quality\"\n"));
         assert!(!restarts("rate_control = \"peak\"\n", "rate_control = \"peak\"\naverage_mbps = 150\n"));
         assert!(!restarts("rate_control = \"peak\"\naverage_mbps = 400\n", "rate_control = \"peak\"\naverage_mbps = 500\n"));
-        assert!(!restarts("rate_control = \"quality\"\n", "rate_control = \"quality\"\nquality = 25\n"));
+        assert!(!restarts("rate_control = \"quality\"\n", "rate_control = \"quality\"\nquality = 20\n"));
         // What the encoder runs does.
         assert!(restarts("", "rate_control = \"peak\"\n"));
         assert!(restarts("rate_control = \"peak\"\n", "rate_control = \"peak\"\naverage_mbps = 200\n"));
@@ -200,8 +270,8 @@ mod tests {
 
     #[test]
     fn buffer_is_sized_for_the_ceiling_in_every_mode() {
-        let flat = Config::from_toml("[video]\nbitrate_mbps = 300\n").unwrap();
-        for mode in ["rate_control = \"peak\"\n", "rate_control = \"quality\"\nquality = 20\n"] {
+        let flat = Config::from_toml("[video]\nbitrate_mbps = 300\nrate_control = \"flat\"\n").unwrap();
+        for mode in ["rate_control = \"peak\"\n", "rate_control = \"quality\"\nquality = 15\n", ""] {
             let cfg = Config::from_toml(&format!("[video]\nbitrate_mbps = 300\n{mode}")).unwrap();
             assert_eq!(cfg.estimated_buffer_mb(), flat.estimated_buffer_mb());
             assert_eq!(cfg.disk_buffer_mb(), flat.disk_buffer_mb());

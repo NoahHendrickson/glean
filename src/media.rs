@@ -105,18 +105,6 @@ impl VideoCodec {
         }
     }
 
-    /// The quality level used when `video.quality` is unset. Provisional,
-    /// until a benchmark on real games settles it: on an RTX 5090, a
-    /// full-screen moving zone plate at 1440p120 (harder than games; flat
-    /// mode needs all of 300 Mbps for it) came to about 140 Mbps with
-    /// either. The scales differ: HEVC 20 spends about what AV1 25 does.
-    pub fn default_quality(self) -> u32 {
-        match self {
-            VideoCodec::Av1 => 25,
-            VideoCodec::Hevc | VideoCodec::H264 => 20,
-        }
-    }
-
     /// A quality level moved from this codec's scale to `to`'s, rounded:
     /// stretched in proportion, which in the same measurement spends about
     /// the same bits (AV1 25 and HEVC 20). A level outside this codec's

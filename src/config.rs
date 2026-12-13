@@ -7,7 +7,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::media::{AudioStream, VideoCodec};
-use crate::rate_control::{RateControl, is_flat};
+use crate::rate_control::{RateControl, is_default_mode};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -31,17 +31,16 @@ pub struct VideoConfig {
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
-    /// Bitrate ceiling in megabits per second. With the default
-    /// `rate_control` ("flat") busy scenes run at it; every mode is capped
-    /// by it.
+    /// The maximum bitrate in megabits per second: every rate-control mode
+    /// is capped by it.
     pub bitrate_mbps: u32,
-    /// How the bitrate follows the picture: "flat" (the default), "peak" or
-    /// "quality". See `RateControl`.
-    #[serde(skip_serializing_if = "is_flat")]
+    /// How the bitrate follows the picture: "quality" (the default), or
+    /// "flat" or "peak", set by hand. See `RateControl`.
+    #[serde(skip_serializing_if = "is_default_mode")]
     pub rate_control: String,
     /// The quality level for `rate_control = "quality"`: 1-63 for AV1,
-    /// 1-51 for HEVC, lower is finer. Unset means
-    /// `VideoCodec::default_quality`.
+    /// 1-51 for HEVC, lower is finer. Settings offers two
+    /// (`QualityOption`); unset means High.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<u32>,
     /// The average for `rate_control = "peak"`, in Mbps. Unset means half
@@ -300,7 +299,7 @@ impl Default for VideoConfig {
             codec: "av1".into(),
             fps: 120,
             bitrate_mbps: 120,
-            rate_control: RateControl::FLAT.into(),
+            rate_control: RateControl::QUALITY.into(),
             quality: None,
             average_mbps: None,
             retired_ten_bit: IgnoredAny,
@@ -377,7 +376,7 @@ impl Config {
             a.clip_tracks = layout.as_str().into();
         }
         (a.mix_track, a.game_track, a.mic_track, a.system_track) = (None, None, None, None);
-        // Any case reads ("Quality"); saved lower-case, so "Flat" is the
+        // Any case reads ("Flat"); saved lower-case, so "Quality" is the
         // default and isn't written back.
         cfg.video.rate_control.make_ascii_lowercase();
         cfg.validate()?;

@@ -740,20 +740,22 @@ impl Panel {
         let mut y = top;
         heading(b, &mut y, w, "Video");
 
-        // Quality, in one row: frame rate, then bitrate as - [value] +
-        // (the value in a raised box as wide as the largest, so the + doesn't
-        // move), 16 apart.
+        // Quality, in one row: High or Ultra, frame rate, then the maximum
+        // bitrate as - [up to value] + (the value in a raised box as wide as
+        // the largest, so the + doesn't move), 16 apart.
         row_label(b, y, "Quality");
-        let fps = control(y, SHORT_SELECT_W);
+        let quality = control(y, SHORT_SELECT_W);
+        self.select(b, quality, Select::Quality, false);
+        let fps = Rect { x: quality.right() + 2.0 * GRID, ..quality };
         self.select(b, fps, Select::Fps, false);
 
         let (min, max, _) = super::panel::BITRATE_RANGE;
         let v = cfg.video.bitrate_mbps;
         let down = Rect { x: fps.right() + 2.0 * GRID, w: CONTROL_H, ..fps };
         b.push(down, Some(Id::BitrateDown), v > min, Kind::IconButton { icon: Icon::Minus, framed: true });
-        let value_w = (text.measure(&format!("{max} Mbps"), Font::Control) + 2.0 * 9.0).ceil();
+        let value_w = (text.measure(&format!("up to {max} Mbps"), Font::Control) + 2.0 * 9.0).ceil();
         let value = Rect { x: down.right() + GRID, w: value_w, ..down };
-        b.push(value, None, true, Kind::Segment { label: format!("{v} Mbps"), selected: true });
+        b.push(value, None, true, Kind::Segment { label: format!("up to {v} Mbps"), selected: true });
         let up = Rect { x: value.right() + GRID, ..down };
         b.push(up, Some(Id::BitrateUp), v < max, Kind::IconButton { icon: Icon::Plus, framed: true });
 
@@ -976,13 +978,13 @@ impl Panel {
         };
         vec![
             (why, AMBER),
-            // Sized at the ceiling: a variable mode that runs under it
-            // usually holds more (not always: eviction is a whole GOP).
+            // Sized at the maximum bitrate: a variable mode that runs under
+            // it usually holds more (not always: eviction is a whole GOP).
             (
                 format!(
-                    "It will hold about {}{}; lower the bitrate or the length.",
+                    "It will hold about {}{}; lower the maximum bitrate or the length.",
                     format::short_length(fits as u64),
-                    if cfg.rate_control().is_ok_and(|r| r != RateControl::Flat) { " at the ceiling, usually more" } else { "" },
+                    if cfg.rate_control().is_ok_and(|r| r != RateControl::Flat) { " at the maximum bitrate, usually more" } else { "" },
                 ),
                 AMBER,
             ),
