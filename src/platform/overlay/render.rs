@@ -23,7 +23,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
-    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
@@ -232,7 +233,12 @@ pub enum EndResult {
 
 /// The render target and the brushes and shapes everything is drawn with.
 pub struct Target {
-    pub rt: ID2D1HwndRenderTarget,
+    /// Everything draws through the base interface, so the same code can
+    /// draw into an offscreen bitmap (the screenshot test in `shots.rs`).
+    pub rt: ID2D1RenderTarget,
+    /// The window's target, for the calls only it has (`Resize`). None
+    /// offscreen.
+    hwnd_rt: Option<ID2D1HwndRenderTarget>,
     brush: ID2D1SolidColorBrush,
     /// The dark fade at the bottom of a clip thumbnail, positioned per use.
     fade: Option<ID2D1LinearGradientBrush>,
@@ -266,9 +272,9 @@ impl Renderer {
 
     /// The client area changed size (in pixels).
     pub fn resize(&mut self, width: u32, height: u32) {
-        if let Some(t) = &self.target {
+        if let Some(hwnd_rt) = self.target.as_ref().and_then(|t| t.hwnd_rt.as_ref()) {
             let size = D2D_SIZE_U { width, height };
-            if unsafe { t.rt.Resize(&size) }.is_err() {
+            if unsafe { hwnd_rt.Resize(&size) }.is_err() {
                 // Resize failures are rare; recreating at the new size is
                 // always valid.
                 self.target = None;
@@ -294,14 +300,7 @@ impl Renderer {
                 }
             }
         }
-        let t = self.target.as_ref()?;
-        unsafe {
-            t.rt.BeginDraw();
-            // Grayscale rather than ClearType: no colour fringes on the
-            // dark panel, and text over thumbnails and fills looks the same.
-            t.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            t.rt.Clear(Some(&color(PANEL)));
-        }
+        self.target.as_ref()?.begin();
         Some(fresh)
     }
 
@@ -346,28 +345,44 @@ impl Renderer {
             // Never wait for vblank: this runs on the tray's UI thread.
             presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
-        let rt = unsafe { self.factory.CreateHwndRenderTarget(&props, &hwnd_props) }
+        let hwnd_rt = unsafe { self.factory.CreateHwndRenderTarget(&props, &hwnd_props) }
             .context("CreateHwndRenderTarget")?;
-        let brush = unsafe { rt.CreateSolidColorBrush(&color(Color::white(1.0)), None) }
-            .context("CreateSolidColorBrush")?;
-        // The rest is decoration: the panel still works without it.
-        let fade = fade_brush(&rt).map_err(|e| log::debug!("overlay: fade brush: {e}")).ok();
-        let round = round_stroke(&self.factory).map_err(|e| log::debug!("overlay: stroke style: {e}")).ok();
-        let icons = Icon::ALL
-            .iter()
-            .map(|&icon| {
-                path_geometry(&self.factory, &icon.segments(), icon.filled())
-                    .map_err(|e| log::debug!("overlay: {icon:?} icon: {e}"))
-                    .ok()
-            })
-            .collect();
-        Ok(Target { rt, brush, fade, round, icons })
+        Target::new(&self.factory, hwnd_rt.cast()?, Some(hwnd_rt))
+    }
+
+    /// A software target drawing into a new `width` x `height` pixel WIC
+    /// bitmap at this renderer's DPI, for the screenshot test. No window
+    /// and no GPU.
+    #[cfg(test)]
+    pub fn offscreen(
+        &self,
+        wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+        width: u32,
+        height: u32,
+    ) -> Result<(Target, windows::Win32::Graphics::Imaging::IWICBitmap)> {
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
+        use windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad};
+        let bitmap = unsafe { wic.CreateBitmap(width, height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad) }?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let rt = unsafe { self.factory.CreateWicBitmapRenderTarget(&bitmap, &props) }?;
+        Ok((Target::new(&self.factory, rt, None)?, bitmap))
     }
 }
 
 /// Black at 88% at the start point, 60% at 55%, clear at the end point
 /// (Clipster's `.vinfo` gradient). Interpolated in sRGB, like CSS.
-fn fade_brush(rt: &ID2D1HwndRenderTarget) -> windows::core::Result<ID2D1LinearGradientBrush> {
+fn fade_brush(rt: &ID2D1RenderTarget) -> windows::core::Result<ID2D1LinearGradientBrush> {
     let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP { position, color: color(Color::black(a)) };
     let stops = [stop(0.0, 0.88), stop(0.55, 0.6), stop(1.0, 0.0)];
     unsafe {
@@ -454,6 +469,36 @@ fn ellipse(x: f32, y: f32, r: f32) -> D2D1_ELLIPSE {
     e.point.x = x;
     e.point.y = y;
     e
+}
+
+impl Target {
+    fn new(factory: &ID2D1Factory, rt: ID2D1RenderTarget, hwnd_rt: Option<ID2D1HwndRenderTarget>) -> Result<Self> {
+        let brush = unsafe { rt.CreateSolidColorBrush(&color(Color::white(1.0)), None) }
+            .context("CreateSolidColorBrush")?;
+        // The rest is decoration: the panel still works without it.
+        let fade = fade_brush(&rt).map_err(|e| log::debug!("overlay: fade brush: {e}")).ok();
+        let round = round_stroke(factory).map_err(|e| log::debug!("overlay: stroke style: {e}")).ok();
+        let icons = Icon::ALL
+            .iter()
+            .map(|&icon| {
+                path_geometry(factory, &icon.segments(), icon.filled())
+                    .map_err(|e| log::debug!("overlay: {icon:?} icon: {e}"))
+                    .ok()
+            })
+            .collect();
+        Ok(Target { rt, hwnd_rt, brush, fade, round, icons })
+    }
+
+    /// Starts a frame: the panel colour everywhere.
+    pub fn begin(&self) {
+        unsafe {
+            self.rt.BeginDraw();
+            // Grayscale rather than ClearType: no colour fringes on the
+            // dark panel, and text over thumbnails and fills looks the same.
+            self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.rt.Clear(Some(&color(PANEL)));
+        }
+    }
 }
 
 /// Drawing primitives, valid between `Renderer::begin` and `Renderer::end`.

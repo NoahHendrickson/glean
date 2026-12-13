@@ -20,6 +20,8 @@ mod format;
 mod notice;
 mod panel;
 mod render;
+#[cfg(test)]
+mod shots;
 mod theme;
 mod thumbnails;
 mod ui;
