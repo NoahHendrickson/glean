@@ -393,10 +393,6 @@ pub struct Panel {
     /// Until then, a click on "Update to X.Y.Z" does nothing (see
     /// `INSTALL_ARM_DELAY`).
     install_armed_at: Option<Instant>,
-    /// The last install failed and no check has finished since: the
-    /// updates row checks again, for fresh release details, rather than
-    /// retrying the release it has.
-    recheck_install: bool,
     /// A "Start with Windows" value sent to the app and when, shown until
     /// the model agrees (see `AUTOSTART_WAIT`).
     autostart_sent: Option<(bool, Instant)>,
@@ -412,7 +408,6 @@ pub struct Panel {
 impl Panel {
     pub fn new(model: Model, size: (f32, f32)) -> Self {
         Self {
-            recheck_install: model.update.install_error.is_some(),
             autostart_sent: None,
             model,
             tab: Tab::Clips,
@@ -508,6 +503,12 @@ impl Panel {
         model.update.available.is_some() && !model.update.busy() && model.recording.is_none()
     }
 
+    /// The menu's updates row installs, rather than checks: an update is
+    /// known, can be installed now, and no install of it has failed.
+    fn menu_installs(model: &Model) -> bool {
+        Self::can_install(model) && model.update.install_error.is_none()
+    }
+
     /// Why "Update to X.Y.Z" can't be clicked right now, if it can't: the
     /// check or download under way, or a recording.
     pub fn install_blocked(&self) -> Option<String> {
@@ -544,24 +545,18 @@ impl Panel {
                 ("Change clips folder\u{2026}".to_string(), Some(folder), true)
             }
             MenuItem::Updates => match &update.available {
-                // The last install failed: check again first.
-                Some(_) if self.recheck_install => {
-                    let detail = match (self.install_blocked(), &update.install_error) {
-                        (Some(why), _) if update.busy() => why,
-                        (_, Some(e)) => format!("Not updated: {}", e.lines().next().unwrap_or_default()),
-                        (_, None) => format!("glean {}", crate::update::CURRENT_VERSION),
+                // The last install failed: check again first, for fresh
+                // release details. A check that succeeds clears the error.
+                Some(_) if let Some(e) = &update.install_error => {
+                    let detail = match self.install_blocked() {
+                        Some(why) if update.busy() => why,
+                        _ => format!("Not updated: {}", e.lines().next().unwrap_or_default()),
                     };
                     ("Check for updates".to_string(), Some(detail), !update.busy())
                 }
                 // "Update to X.Y.Z", in place of "Check for updates".
                 Some(release) => {
-                    let detail = match (self.install_blocked(), &update.install_error) {
-                        (Some(why), _) => why,
-                        // The last try failed and a check since found the
-                        // same release: say why; a click tries again.
-                        (None, Some(e)) => format!("Not updated: {}", e.lines().next().unwrap_or_default()),
-                        (None, None) => "restarts glean".to_string(),
-                    };
+                    let detail = self.install_blocked().unwrap_or_else(|| "restarts glean".to_string());
                     (format!("Update to {}", release.version), Some(detail), Self::can_install(&self.model))
                 }
                 None => {
@@ -689,7 +684,7 @@ impl Panel {
                     self.close_dropdown();
                     out.push(Effect::PickFolder);
                 }
-                Some(MenuItem::Updates) if self.model.update.available.is_some() && !self.recheck_install => self.install(out),
+                Some(MenuItem::Updates) if Self::menu_installs(&self.model) => self.install(out),
                 Some(MenuItem::Updates) => out.push(Effect::Send(Action::CheckForUpdates)),
                 None => {}
             }
@@ -815,16 +810,8 @@ impl Panel {
     }
 
     pub fn set_model(&mut self, mut model: Model) {
-        let (old, new) = (&self.model.update, &model.update);
-        if old.checking && !new.checking {
+        if self.model.update.checking && !model.update.checking {
             self.check_finished = Some(Instant::now());
-            self.recheck_install = false;
-        }
-        let failed = (old.downloading && !new.downloading) || old.install_error != new.install_error;
-        if new.install_error.is_none() {
-            self.recheck_install = false;
-        } else if failed {
-            self.recheck_install = true;
         }
         if let Some((on, at)) = self.autostart_sent {
             if model.autostart == on || at.elapsed() >= AUTOSTART_WAIT {
@@ -833,7 +820,10 @@ impl Panel {
                 model.autostart = on;
             }
         }
-        if !Self::can_install(&self.model) && Self::can_install(&model) {
+        // Armed again whenever the header button or the menu row turns into
+        // an install, however briefly the model passed through a check.
+        let turns = |f: fn(&Model) -> bool| !f(&self.model) && f(&model);
+        if turns(Self::can_install) || turns(Self::menu_installs) {
             self.install_armed_at = Some(Instant::now() + INSTALL_ARM_DELAY);
         }
         self.model = model;
@@ -1150,6 +1140,16 @@ impl Panel {
             _ => return None,
         }
         Some(out)
+    }
+
+    /// A key held down, repeating. Enter and Space act once per press: a
+    /// held key would otherwise toggle the checkbox over and over, or open
+    /// the menu from the header and then install from it.
+    pub fn key_repeat(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        match vk {
+            VK_RETURN | VK_SPACE => Some(Vec::new()),
+            _ => self.key_down(vk, mods),
+        }
     }
 
     /// Returns effects if the key was used.
@@ -1740,19 +1740,24 @@ mod tests {
         m.update.checking = true;
         p.set_model(m.clone());
         assert_eq!(menu_row(&p, 2), ("Check for updates".into(), "Checking...".into(), false));
-        // The check finds the same release: it can be tried again, after
-        // the usual pause.
+        // A check that fails keeps it there.
+        m.update.finish_check(Err("offline".into()));
+        p.set_model(m.clone());
+        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), failed.clone(), true));
+        // One that finds the same release, too fast for the panel to see it
+        // checking, offers the install again, after the usual pause.
+        p.install_armed_at = None;
         m.update.finish_check(Ok(Some(release("9.9.9"))));
         p.set_model(m.clone());
-        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), failed, true));
+        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "restarts glean".into(), true));
         assert!(!installs(&p.activate(Id::Choice(Select::Menu, 2))));
         p.install_armed_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(installs(&p.activate(Id::Choice(Select::Menu, 2))));
-        // Opened with a failure already known, the panel checks first too.
-        let mut q = panel(Config::default());
-        q.set_model(m.clone());
-        let q = Panel::new(q.model.clone(), q.size);
-        assert_eq!(menu_row(&q, 2).0, "Check for updates");
+        // The same failure again, its download never seen: back to Check.
+        m.update.begin_download();
+        m.update.install_failed("the folder can't be written to".into());
+        p.set_model(m.clone());
+        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), failed, true));
 
         // Up to date, then a failed check: back to the check, with the status.
         let mut p = panel(Config::default());
@@ -1840,7 +1845,10 @@ mod tests {
             let d = p.dropdown.expect("the menu");
             assert_eq!((d.select, d.highlight), (Select::Menu, 2));
         }
-        // A second Enter, on the highlighted row, installs.
+        // Holding the key changes nothing more; a second press, on the
+        // highlighted row, installs.
+        assert!(p.key_repeat(VK_RETURN, Mods::default()).unwrap().is_empty());
+        assert_eq!(p.dropdown.map(|d| d.highlight), Some(2));
         assert!(installs(&p.key_down(VK_RETURN, Mods::default()).unwrap()));
     }
 

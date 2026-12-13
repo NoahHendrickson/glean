@@ -277,10 +277,9 @@ impl UpdateState {
     pub fn finish_check(&mut self, result: Result<Option<Release>, String>) {
         self.checking = false;
         match result {
+            // Fresh release details: an earlier failed install is history.
             Ok(Some(release)) => {
-                if self.available.as_ref() != Some(&release) {
-                    self.install_error = None;
-                }
+                self.install_error = None;
                 self.available = Some(release);
                 self.last_check = None;
             }
@@ -587,8 +586,15 @@ mod tests {
         assert_eq!(s.status_line().unwrap().0, "Not updated: the folder isn't writable");
         assert_eq!(s.error_details(), vec!["Move glean.exe."]);
 
+        // A check that finds the same release clears it too.
+        assert!(s.begin_check());
+        s.finish_check(Ok(Some(r.clone())));
+        assert_eq!(s.install_error, None);
+
         // Retrying clears the error.
+        s.install_failed("the folder isn't writable".into());
         assert_eq!(s.begin_download(), Some(r.clone()));
+        assert_eq!(s.install_error, None);
         s.download_finished();
         assert!(!s.busy());
 
