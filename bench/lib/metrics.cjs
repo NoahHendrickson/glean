@@ -78,22 +78,25 @@ const METRICS = {
     'replay.audioMinusVideoMs': { unit: 'ms', better: 'same', floor: 15, gate: { min: -100, max: 100 }, label: 'Audio end minus video end' },
 
     // A recording started and stopped at known moments.
-    'record.playable': { unit: '', better: null, gate: { min: 1 }, label: 'Decodes without errors (1 = yes)' },
-    'record.startLatencyMs': { unit: 'ms', better: 'lower', floor: 12, gate: { max: 250 }, label: 'Start: first frame after the command' },
+    'recording.playable': { unit: '', better: null, gate: { min: 1 }, label: 'Decodes without errors (1 = yes)' },
+    'recording.startLatencyMs': { unit: 'ms', better: 'lower', floor: 12, gate: { max: 250 }, label: 'Start: first frame after the command' },
     // glean ends a recording where its sound ends, about 190 ms before
     // the stop command on this PC; the limit leaves room above that.
-    'record.endGapMs': { unit: 'ms', better: 'lower', floor: 12, gate: { max: 400 }, label: 'End: footage missing before the stop' },
-    'record.durationErrorMs': { unit: 'ms', better: 'same', floor: 20, label: 'Length minus the time recorded' },
-    'record.audioMinusVideoMs': { unit: 'ms', better: 'same', floor: 15, gate: { min: -100, max: 100 }, label: 'Audio end minus video end' },
-    'record.lagMeanMs': { unit: 'ms', better: 'same', floor: 5, gate: { min: -80, max: 80 }, label: 'Audio lag, mean' },
-    'record.lagLastMs': { unit: 'ms', better: 'same', floor: 6, label: 'Audio lag at the last click' },
-    'record.uniqueFps': { unit: 'fps', better: 'higher', floor: 0.5, label: 'Unique frames a second' },
-    'record.repeatPct': { unit: '%', better: 'lower', floor: 0.3, label: 'Repeated frames' },
+    'recording.endGapMs': { unit: 'ms', better: 'lower', floor: 12, gate: { max: 400 }, label: 'End: footage missing before the stop' },
+    'recording.durationErrorMs': { unit: 'ms', better: 'same', floor: 20, label: 'Length minus the time recorded' },
+    'recording.audioMinusVideoMs': { unit: 'ms', better: 'same', floor: 15, gate: { min: -100, max: 100 }, label: 'Audio end minus video end' },
+    'recording.lagMeanMs': { unit: 'ms', better: 'same', floor: 5, gate: { min: -80, max: 80 }, label: 'Audio lag, mean' },
+    'recording.lagLastMs': { unit: 'ms', better: 'same', floor: 6, label: 'Audio lag at the last click' },
+    'recording.uniqueFps': { unit: 'fps', better: 'higher', floor: 0.5, label: 'Unique frames a second' },
+    'recording.repeatPct': { unit: '%', better: 'lower', floor: 0.3, label: 'Repeated frames' },
 
     // What recording costs, measured while only the replay buffer runs.
     'cost.gpuPct': { unit: '%', better: 'lower', floor: 1.5, label: 'GPU use (whole card)' },
     'cost.gpuPctOverOff': { unit: 'pp', better: 'lower', floor: 1.5, label: 'GPU use over recording off' },
     'cost.encoderPct': { unit: '%', better: 'lower', floor: 1.5, label: 'NVENC use' },
+    // More or fewer than one is the recorder's doing: another program's
+    // session stops the run before it gets here.
+    'cost.encoderSessions': { unit: '', better: null, gate: { min: 0.98, max: 1.02 }, label: 'Video encoder sessions open' },
     'cost.gpuPowerW': { unit: 'W', better: null, label: 'GPU power' },
     'cost.gpuPowerWOverOff': { unit: 'W', better: 'lower', floor: 6, label: 'GPU power over recording off' },
     'cost.gpuClockMHz': { unit: 'MHz', better: null, label: 'GPU clock' },
@@ -109,6 +112,7 @@ const METRICS = {
     'cost.sourceLow1Fps': { unit: 'fps', better: 'higher', floor: 2.0, label: 'Workload 1% low' },
     'cost.sourceP99Ms': { unit: 'ms', better: 'lower', floor: 0.3, label: 'Workload frame time, 99th percentile' },
     'cost.sourceLateFrames': { unit: 'frames', better: 'lower', floor: 3, label: 'Workload frames over 1.5x the usual time' },
+    'cost.sourceMissedSeconds': { unit: 's', better: 'lower', floor: 1, gate: { max: 3 }, label: 'Seconds the workload ran 2% or more off its rate' },
     'cost.fpsLossPct': { unit: '%', better: 'lower', floor: 1.0, label: 'Workload FPS lost to recording' },
     'cost.low1LossPct': { unit: '%', better: 'lower', floor: 2.5, label: 'Workload 1% low lost to recording' },
 

@@ -26,21 +26,33 @@ function run(program, args, { input, cwd, allowFailure = false, env } = {}) {
         child.stdout.on('data', chunk => out.push(chunk));
         child.stderr.on('data', chunk => err.push(chunk));
         child.on('error', reject);
+        // A child that exits early breaks the pipe under the writer. That
+        // failure is kept, not thrown: the child's own exit code and words
+        // say why, and they are only known once it has closed.
         let feeding = Promise.resolve();
+        let feedError = null;
         if (input) {
             child.stdin.on('error', () => { /* the child's exit code says why */ });
-            if (typeof input === 'function') feeding = input(child.stdin).then(() => child.stdin.end());
-            else child.stdin.end(input);
+            if (typeof input === 'function') {
+                feeding = Promise.resolve().then(() => input(child.stdin)).then(() => child.stdin.end(), error => {
+                    feedError = error;
+                    child.stdin.destroy();
+                });
+            } else {
+                child.stdin.end(input);
+            }
         }
         child.on('close', code => {
             const stderr = Buffer.concat(err).toString();
             feeding.then(() => {
                 if (code !== 0 && !allowFailure) {
                     reject(new Error(`${program} exited with ${code}: ${stderr.trim().slice(-2000)}`));
+                } else if (feedError && !allowFailure) {
+                    reject(feedError);
                 } else {
                     resolve({ stdout: Buffer.concat(out), stderr, code });
                 }
-            }, reject);
+            });
         });
     });
 }
@@ -49,6 +61,28 @@ function run(program, args, { input, cwd, allowFailure = false, env } = {}) {
 // reader holds the writer back.
 function write(stream, chunk) {
     return new Promise((resolve, reject) => stream.write(chunk, error => (error ? reject(error) : resolve())));
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Waits until `test` holds, or throws after `seconds`.
+async function waitFor(test, seconds, what) {
+    const deadline = Date.now() + seconds * 1000;
+    for (;;) {
+        if (await test()) return;
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+        await sleep(250);
+    }
+}
+
+// Is the process still there?
+function alive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return error.code === 'EPERM';
+    }
 }
 
 function toolVersion(program) {
@@ -93,4 +127,4 @@ function slope(xs, ys) {
 
 const round = (value, digits = 3) => (value === null || value === undefined || Number.isNaN(value) ? null : Number(value.toFixed(digits)));
 
-module.exports = { run, write, threads, toolVersion, sum, mean, sd, median, percentile, slope, round };
+module.exports = { run, write, sleep, waitFor, alive, threads, toolVersion, sum, mean, sd, median, percentile, slope, round };

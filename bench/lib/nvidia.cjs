@@ -79,11 +79,18 @@ function sample(file, gpu = 0, onRow = null) {
         out.write(`${Date.now()},${cells.join(',')}\n`);
         if (onRow) onRow({ gpuPct: Number(cells[0]), sessions: Number(cells[2]), powerW: Number(cells[5]), tempC: Number(cells[6]) });
     });
+    // Settled from the start, so stopping a sampler that has already died
+    // (a driver reset, say) returns at once.
+    const closed = new Promise(resolve => {
+        child.once('close', resolve);
+        child.once('error', resolve);
+    });
     return {
-        stop: () => new Promise(resolve => {
-            child.once('close', () => out.end(resolve));
+        stop: async () => {
             child.kill();
-        }),
+            await closed;
+            await new Promise(resolve => out.end(resolve));
+        },
     };
 }
 
@@ -126,4 +133,4 @@ async function instantReplayEnabled() {
 const setInstantReplay = enable => agent('nvapp_overlay_capture', { action: 'toggle_instant_replay', enable });
 const saveInstantReplay = () => agent('nvapp_overlay_capture', { action: 'save_instant_replay' });
 
-module.exports = { card, encoderSessions, encoderProcesses, describeProcesses, utilization, sample, instantReplayEnabled, setInstantReplay, saveInstantReplay, AGENT };
+module.exports = { HEADER, card, encoderSessions, encoderProcesses, describeProcesses, utilization, sample, instantReplayEnabled, setInstantReplay, saveInstantReplay, AGENT };

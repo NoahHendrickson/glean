@@ -4,10 +4,10 @@
 //! capture: every frame present and in order, sound in step with picture,
 //! no footage missing at either end, and the picture untouched.
 //!
-//! `node bench/bench.cjs selftest --glean` runs this test, giving it the
-//! source clip in GLEAN_BENCH_SOURCE and a folder for the results in
-//! GLEAN_BENCH_OUT. Run on its own (`cargo test`) it has nothing to work
-//! on and passes without doing anything.
+//! `node bench/bench.cjs selftest --pipeline` runs this test, giving it
+//! the source clip in GLEAN_BENCH_SOURCE and a folder for the results in
+//! GLEAN_BENCH_OUT. It is ignored in a plain `cargo test`, which has no
+//! clip to give it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,13 +73,10 @@ fn size(file: &Path) -> (u32, u32, u32) {
 }
 
 #[test]
+#[ignore = "run by `node bench/bench.cjs selftest --pipeline`, which supplies the clip"]
 fn bench_stream_through_ring_and_writers() {
-    let (Ok(source), Ok(out)) = (std::env::var("GLEAN_BENCH_SOURCE"), std::env::var("GLEAN_BENCH_OUT")) else {
-        eprintln!("GLEAN_BENCH_SOURCE and GLEAN_BENCH_OUT are not set; nothing to do (see bench/README.md)");
-        return;
-    };
-    let source = PathBuf::from(source);
-    let out = PathBuf::from(out);
+    let source = PathBuf::from(std::env::var("GLEAN_BENCH_SOURCE").expect("GLEAN_BENCH_SOURCE: the clip to push through"));
+    let out = PathBuf::from(std::env::var("GLEAN_BENCH_OUT").expect("GLEAN_BENCH_OUT: a folder for the results"));
     std::fs::create_dir_all(&out).unwrap();
 
     // The video as the encoder emits it: a raw OBU stream, one temporal
@@ -161,12 +158,11 @@ fn bench_stream_through_ring_and_writers() {
 
     let _ = std::fs::remove_file(&obu);
     let _ = std::fs::remove_file(&adts);
-    std::fs::write(
-        out.join("pipeline.json"),
-        format!(
-            "{{\"recordFirstFrame\": {first_key}, \"recordLastFrame\": {RECORD_LAST}, \"replaySeconds\": {REPLAY_SECONDS}, \"audioLagMs\": {}}}\n",
-            AUDIO_LAG * 1000 / HNS_PER_SECOND
-        ),
-    )
-    .unwrap();
+    let facts = serde_json::json!({
+        "recordFirstFrame": first_key,
+        "recordLastFrame": RECORD_LAST,
+        "replaySeconds": REPLAY_SECONDS,
+        "audioLagMs": AUDIO_LAG * 1000 / HNS_PER_SECOND,
+    });
+    std::fs::write(out.join("pipeline.json"), facts.to_string()).unwrap();
 }

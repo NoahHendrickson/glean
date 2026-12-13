@@ -133,7 +133,7 @@ function bitrate(frames, fps) {
 const CLICK_RATE = 48000;
 const CLICK_SAMPLES = 240;
 
-// The click the player plays once a second (see ClickTrack in BenchSource.cs).
+// The click the player plays once a second (source/ClickTrack.cs).
 function clickTemplate() {
     const template = new Float64Array(CLICK_SAMPLES);
     for (let i = 0; i < CLICK_SAMPLES; i++) {
@@ -223,6 +223,12 @@ function sync(frames, samples) {
     };
 }
 
+// How far a clip's sound runs past its picture, in ms (negative: it ends first).
+function audioMinusVideoMs(info) {
+    const audio = info.audio[0];
+    return audio ? round((audio.startS + audio.durationS - info.video.startS - info.video.durationS) * 1000, 2) : null;
+}
+
 function sourceTimeOf(frame, player) {
     return frame && frame.marker && frame.marker.counter < player.count ? player.time[frame.marker.counter] : null;
 }
@@ -244,12 +250,11 @@ function recordingBounds(frames, player, info, startName, stopName) {
     const firstTime = sourceTimeOf(first, player);
     const lastTime = sourceTimeOf(last, player);
     if (!start || !stop || firstTime === null || lastTime === null) return {};
-    const audio = info.audio[0];
     return {
         startLatencyMs: round((firstTime - start.time) * 1000, 2),
         endGapMs: round((stop.time - lastTime) * 1000, 2),
         durationErrorMs: round((info.video.durationS - (stop.time - start.time)) * 1000, 2),
-        audioMinusVideoMs: audio ? round((audio.startS + audio.durationS - info.video.startS - info.video.durationS) * 1000, 2) : null,
+        audioMinusVideoMs: audioMinusVideoMs(info),
     };
 }
 
@@ -260,13 +265,17 @@ function replayBounds(frames, player, info, saveName) {
     const [, last] = firstAndLast(frames);
     const save = player.events[saveName];
     const lastTime = sourceTimeOf(last, player);
-    const audio = info.audio[0];
     return {
         durationS: round(info.video.durationS, 3),
         tailGapMs: save && lastTime !== null ? round((save.time - lastTime) * 1000, 2) : null,
-        audioMinusVideoMs: audio ? round((audio.startS + audio.durationS - info.video.startS - info.video.durationS) * 1000, 2) : null,
+        audioMinusVideoMs: audioMinusVideoMs(info),
     };
 }
+
+// samples.csv, as `BenchSource sample` writes it: the system's columns,
+// then these for each watched process, prefixed with its name.
+const PROCESS_COLUMNS = ['CpuSec', 'WorkingMiB', 'PrivateMiB', 'Gpu3dPct', 'GpuEncodePct', 'GpuCopyPct'];
+const sampleHeader = (...names) => ['utcMs', 'systemCpuPct', 'availableMiB', ...names.flatMap(name => PROCESS_COLUMNS.map(column => name + column))].join(',');
 
 function readCsv(file) {
     if (!fs.existsSync(file)) return [];
@@ -325,6 +334,7 @@ function cost(runDir, player, recorderName) {
         samples: gpu.length,
     };
     const cpu = column(system, `${recorderName}CpuSec`);
+    // The recorder's columns: see PROCESS_COLUMNS.
     if (recorderName && cpu.length > 1) {
         const seconds = (system[system.length - 1].utcMs - system[0].utcMs) / 1000;
         result.recorderCpuCores = round((cpu[cpu.length - 1] - cpu[0]) / seconds, 4);
@@ -337,7 +347,10 @@ function cost(runDir, player, recorderName) {
     return result;
 }
 
-// Was the source in front, uncovered and at its rate for the whole run?
+// Was the source in front and uncovered for the whole run, and for how
+// many seconds was it 2% or more off its rate? The first is about the PC.
+// The second is too when nothing is recording, and about the recorder
+// when something is, so the caller decides what it means.
 function sourceHealth(player, expectedFps) {
     const seconds = player.info.seconds.filter(second => second.t > 3);
     const problems = [];
@@ -347,15 +360,12 @@ function sourceHealth(player, expectedFps) {
     if (hidden) problems.push(`another window covered the source for ${hidden} s`);
     if (background) problems.push(`the source was not the foreground window for ${background} s`);
     if (player.info.occludedPresents) problems.push(`${player.info.occludedPresents} presents were occluded`);
-    if (expectedFps) {
-        const slow = seconds.filter(second => Math.abs(second.fps - expectedFps) > expectedFps * 0.02).length;
-        if (slow) problems.push(`the source missed ${expectedFps} fps in ${slow} of ${seconds.length} s`);
-    }
     for (const event of player.info.events) {
         if (!event.fired) problems.push(`the ${event.name} event never fired`);
         else if (event.command && !event.posted) problems.push(`the ${event.name} command was not delivered`);
     }
-    return problems;
+    const missedSeconds = expectedFps ? seconds.filter(second => Math.abs(second.fps - expectedFps) > expectedFps * 0.02).length : 0;
+    return { problems, missedSeconds, seconds: seconds.length };
 }
 
-module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, CLICK_RATE, CLICK_SAMPLES };
+module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, sampleHeader, CLICK_RATE, CLICK_SAMPLES };

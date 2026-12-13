@@ -7,9 +7,10 @@
 // and one skipped frame are counted, 80 ms of audio delay is measured as
 // 80 ms, a missing tail is seen, a blurrier encode scores lower and is
 // flagged as a regression, the scene's hard stretch takes more bits than its
-// easy one and each is scored on its own. With `--glean`, glean's own replay ring and MP4
-// writers then handle the clean stream (tests/bench_pipeline.rs) and their
-// output is held to the same checks.
+// easy one and each is scored on its own, a clip that was never saved fails
+// the pass. With `--pipeline`, glean's own replay ring and MP4 writers then
+// handle the clean stream (tests/bench_pipeline.rs) and their output is
+// held to the same checks.
 //
 // This is the part of the benchmark that runs in CI.
 
@@ -19,8 +20,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const scene = require('./scene.cjs');
 const analyze = require('./analyze.cjs');
+const clip = require('./clip.cjs');
 const compare = require('./compare.cjs');
 const measure = require('./measure.cjs');
+const nvidia = require('./nvidia.cjs');
 const source = require('./source.cjs');
 const { run, write, threads } = require('./tools.cjs');
 
@@ -65,22 +68,18 @@ async function encode(file, sceneData, counters, { crf, delayMs = 0 }) {
 }
 
 // A run folder as the live runner leaves it, for a source that presented
-// perfectly at 240 Hz for `seconds`.
-function fakeRun(dir, { seconds, events, clips, mode = 'glean' }) {
+// perfectly at 240 Hz for `seconds`. `expect` says which clips the
+// scenario asked for; by default, the ones it got.
+function fakeRun(dir, { seconds, events, clips, mode = 'glean', expect = clips }) {
     fs.mkdirSync(dir, { recursive: true });
     const frequency = 10000000;
     const startQpc = 5000000000;
     const startUtcMs = 1800000000000;
     const presents = seconds * SOURCE_HZ;
-    const frames = Buffer.alloc(presents * 20);
     const qpc = n => BigInt(startQpc + Math.round((n * frequency) / SOURCE_HZ));
-    for (let n = 0; n < presents; n++) {
-        frames.writeUInt32LE(n, n * 20);
-        frames.writeUInt32LE(n % scene.LOOP, n * 20 + 4);
-        frames.writeBigInt64LE(qpc(n), n * 20 + 8);
-        frames.writeInt32LE(Math.floor((n * 1000) / SOURCE_HZ), n * 20 + 16);
-    }
-    fs.writeFileSync(path.join(dir, 'frames.bin'), frames);
+    fs.writeFileSync(path.join(dir, 'frames.bin'), clip.packFrames(Array.from({ length: presents }, (_, n) => ({
+        counter: n, sceneIndex: n % scene.LOOP, qpc: qpc(n), audioMs: Math.floor((n * 1000) / SOURCE_HZ),
+    }))));
     fs.writeFileSync(path.join(dir, 'player.json'), JSON.stringify({
         qpcFrequency: frequency, startQpc, startUtcMs, presents, occludedPresents: 0, exit: 0,
         display: { width: scene.WIDTH, height: scene.HEIGHT, hz: SOURCE_HZ },
@@ -91,8 +90,8 @@ function fakeRun(dir, { seconds, events, clips, mode = 'glean' }) {
         })),
         seconds: Array.from({ length: seconds - 1 }, (_, i) => ({ t: i + 1, presents: (i + 1) * SOURCE_HZ, fps: SOURCE_HZ, foreground: true, uncovered: true })),
     }));
-    const gpu = ['utcMs,gpuPct,encoderPct,sessions,encoderFps,memoryMiB,powerW,tempC,clockMHz'];
-    const system = ['utcMs,systemCpuPct,availableMiB,gleanCpuSec,gleanWorkingMiB,gleanPrivateMiB,gleanGpu3dPct,gleanGpuEncodePct,gleanGpuCopyPct'];
+    const gpu = [nvidia.HEADER];
+    const system = [measure.sampleHeader('glean')];
     for (let ms = 0; ms <= seconds * 1000; ms += 250) {
         gpu.push([startUtcMs + ms, 40, mode === 'off' ? 0 : 20, mode === 'off' ? 0 : 1, 120, 3000, 150, 50, 2700].join(','));
         system.push([startUtcMs + ms, 5, 20000, (ms / 1000) * 0.1, 200, 150, 4, 20, 0].join(','));
@@ -106,7 +105,7 @@ function fakeRun(dir, { seconds, events, clips, mode = 'glean' }) {
     ].join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({
         mode, recorder: mode === 'off' ? null : { name: 'glean' }, clips,
-        scenario: { name: 'selftest', expectFps: SOURCE_HZ, expectedStep: 2, save: Boolean(clips.replay), record: Boolean(clips.recording) },
+        scenario: { name: 'selftest', expectFps: SOURCE_HZ, expectedStep: 2, save: Boolean(expect.replay), record: Boolean(expect.recording) },
     }));
     return dir;
 }
@@ -114,7 +113,7 @@ function fakeRun(dir, { seconds, events, clips, mode = 'glean' }) {
 const near = (value, target, tolerance, what) =>
     assert.ok(Math.abs(value - target) <= tolerance, `${what}: expected ${target} +/- ${tolerance}, got ${value}`);
 
-async function selftest({ workDir, cacheDir, withGlean, keep }) {
+async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     const log = message => console.log(`selftest: ${message}`);
     fs.rmSync(workDir, { recursive: true, force: true });
     fs.mkdirSync(workDir, { recursive: true });
@@ -129,12 +128,19 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
     assert.equal(scene.decodeMarkers(levels), null, 'a flipped marker bit must fail the checksum');
     log(`scene ${sha256.slice(0, 16)}... and marker round trip`);
 
-    // 2. The source builds with the compiler Windows ships.
+    // 2. The source builds with the compiler Windows ships, and draws the
+    // same marker bits the analysis expects (the two are written twice,
+    // once in C# and once here).
     if (process.platform === 'win32') {
         const exe = source.build(cacheDir);
         const info = JSON.parse(execFileSync(exe, ['info'], { encoding: 'utf8', windowsHide: true }));
         assert.ok(info.display.width > 0);
-        log(`source player built (${path.basename(exe)}), display ${info.display.width}x${info.display.height} at ${info.display.hz} Hz`);
+        for (const sample of [fields, { counter: 1, sceneIndex: 0, audioMs: 0, audioValid: false }, { counter: 16777215, sceneIndex: 2049, audioMs: 123456, audioValid: true }]) {
+            const drawn = execFileSync(exe, ['markers', '--counter', String(sample.counter), '--scene', String(sample.sceneIndex),
+                '--audio-ms', String(sample.audioValid ? sample.audioMs : -1)], { encoding: 'utf8', windowsHide: true }).trim();
+            assert.equal(drawn, Array.from(scene.encodeMarkers(sample)).join(''), 'the source and the analysis must agree on the marker bits');
+        }
+        log(`source player built (${path.basename(exe)}), display ${info.display.width}x${info.display.height} at ${info.display.hz} Hz, markers agree`);
     }
 
     // 3. Clips with known contents. Frame k of a faithful 120 fps recording
@@ -184,8 +190,8 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
     assert.ok(c['sync.clicks'] >= 2, 'clicks found');
     near(c['replay.tailGapMs'], 100, 1, 'replay tail gap');
     near(c['replay.durationS'], count / FPS, 0.02, 'replay length');
-    near(c['record.startLatencyMs'], 0, 1, 'recording start latency');
-    near(c['record.endGapMs'], 200, 1, 'recording end gap');
+    near(c['recording.startLatencyMs'], 0, 1, 'recording start latency');
+    near(c['recording.endGapMs'], 200, 1, 'recording end gap');
     assert.ok(c['quality.vmaf'] > 80 && c['quality.psnrY'] > 30, `clean quality: VMAF ${c['quality.vmaf']}, PSNR ${c['quality.psnrY']}`);
     near(c['cost.sourceFps'], SOURCE_HZ, 0.01, 'source fps');
     near(c['cost.recorderCpuCores'], 0.1, 0.001, 'recorder CPU');
@@ -235,11 +241,22 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
     assert.ok(better.rows.some(row => row.key === 'selftest.quality.vmaf' && row.verdict === 'improvement'), 'VMAF improvement flagged');
     log(`blurry clip: VMAF ${b['quality.vmaf']}, flagged as a regression`);
 
-    // 7. glean's replay ring and MP4 writers, fed the clean stream.
-    if (withGlean) {
+    // 7. What the recorder failed to do fails the pass; it does not make
+    // the pass "unusable". A clip that was asked for and never saved:
+    const unsaved = await analyze.analyzeRun(fakeRun(path.join(workDir, 'unsaved'), { seconds, events, clips: {}, expect: { replay: true, recording: true } }), sceneData);
+    assert.deepEqual(unsaved.problems, []);
+    assert.equal(unsaved.metrics['replay.playable'], 0);
+    assert.equal(unsaved.metrics['recording.playable'], 0);
+    const failed = compare.judge(analyze.combine('selftest', off, unsaved), baseline);
+    assert.equal(failed.verdict, 'fail');
+    assert.ok(failed.rows.some(row => row.key === 'selftest.replay.playable' && row.verdict === 'gate'), 'a missing replay breaks a hard limit');
+    log('a clip that was never saved fails the pass');
+
+    // 8. glean's replay ring and MP4 writers, fed the clean stream.
+    if (withPipeline) {
         const out = path.join(workDir, 'glean');
         fs.mkdirSync(out);
-        const cargo = spawnSync('cargo', ['test', '--locked', '--test', 'bench_pipeline', '--', '--nocapture'], {
+        const cargo = spawnSync('cargo', ['test', '--locked', '--test', 'bench_pipeline', '--', '--ignored', '--nocapture'], {
             cwd: path.resolve(__dirname, '../..'), stdio: 'inherit',
             env: { ...process.env, GLEAN_BENCH_SOURCE: files.clean, GLEAN_BENCH_OUT: out },
         });
@@ -260,23 +277,23 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
         assert.deepEqual(piped.problems, []);
         const p = piped.metrics;
         assert.equal(p['replay.playable'], 1);
-        assert.equal(p['record.playable'], 1);
+        assert.equal(p['recording.playable'], 1);
         assert.equal(p['smooth.repeatPct'], 0);
         assert.equal(p['smooth.onCadencePct'], 100);
         assert.equal(p['smooth.ptsIrregular'], 0);
         near(p['smooth.tsErrorP99Ms'], 0, 0.05, 'glean replay timestamp error');
         near(p['sync.lagMeanMs'], c['sync.lagMeanMs'], 2, 'glean replay audio lag against its source');
-        near(p['record.lagMeanMs'], c['sync.lagMeanMs'], 2, 'glean recording audio lag against its source');
+        near(p['recording.lagMeanMs'], c['sync.lagMeanMs'], 2, 'glean recording audio lag against its source');
         near(p['replay.tailGapMs'], 0, 200, 'glean replay keeps the newest footage');
         assert.ok(p['replay.durationS'] >= made.replaySeconds && p['replay.durationS'] <= made.replaySeconds + 1.05,
             `replay length ${p['replay.durationS']} s for a ${made.replaySeconds} s request`);
-        near(p['record.startLatencyMs'], 0, 1, 'glean recording starts on the first frame it was given');
+        near(p['recording.startLatencyMs'], 0, 1, 'glean recording starts on the first frame it was given');
         // The recording was stopped with its sound still `audioLagMs` behind
         // its picture, as a live stop is. glean ends a file where its sound
         // ends, so that much video, and no more, is cut.
-        assert.ok(p['record.endGapMs'] >= made.audioLagMs - 30 && p['record.endGapMs'] <= made.audioLagMs + 10,
-            `glean recording ends ${p['record.endGapMs']} ms before its last frame; its sound was ${made.audioLagMs} ms behind`);
-        near(p['record.audioMinusVideoMs'], 0, 25, 'glean recording: sound and picture end together');
+        assert.ok(p['recording.endGapMs'] >= made.audioLagMs - 30 && p['recording.endGapMs'] <= made.audioLagMs + 10,
+            `glean recording ends ${p['recording.endGapMs']} ms before its last frame; its sound was ${made.audioLagMs} ms behind`);
+        near(p['recording.audioMinusVideoMs'], 0, 25, 'glean recording: sound and picture end together');
         // The muxer must not touch the picture: the same frames score the
         // same. The replay is the clip's end, so the frames both have in
         // full are the hard stretch's.

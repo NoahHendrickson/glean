@@ -98,6 +98,75 @@ function bitrateOf(result, scenario) {
     return recorded && recorded.replay && recorded.replay.bitrate && recorded.replay.bitrate.perSecond.length ? recorded.replay.bitrate : null;
 }
 
+// Why a result and a baseline can't be compared, if they can't.
+function incomparable(result, baseline) {
+    const reasons = [];
+    const differs = (what, a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) reasons.push(`${what}: baseline ${JSON.stringify(b)}, this run ${JSON.stringify(a)}`); };
+    differs('machine', result.env.machine, baseline.env.machine);
+    differs('GPU', result.env.gpu, baseline.env.gpu);
+    differs('display', result.env.display, baseline.env.display);
+    differs('recorder settings', result.profile, baseline.profile);
+    differs('scene', result.tool.sceneSha256, baseline.tool.sceneSha256);
+    differs('GPU loads', result.tool.loads, baseline.tool.loads);
+    differs('run timing', result.tool.timing, baseline.tool.timing);
+    differs('recorder', result.target.kind, baseline.target.kind);
+    differs('replay-only pass', Boolean(result.replayOnly), Boolean(baseline.replayOnly));
+    return reasons;
+}
+
+// PASS, FAIL, NOT COMPARED, or NOT USABLE for a pass that can't be trusted.
+const headline = (valid, verdict) => (!valid ? 'NOT USABLE' : verdict.verdict === 'pass' ? 'PASS' : verdict.verdict === 'fail' ? 'FAIL' : 'NOT COMPARED');
+
+// Judges a result against a baseline, or against none (`baseline` null).
+// Returns the verdict, the notes to show with it, the baseline as it was
+// used (null when the two can't be compared) and whether they could be.
+function assess(result, baseline, baselineName) {
+    const notes = [...result.notes];
+    let reasons = [];
+    if (baseline) {
+        reasons = incomparable(result, baseline);
+        if (reasons.length) {
+            notes.push(`not compared with ${baselineName}: ${reasons.join('; ')}`);
+            baseline = null;
+        } else {
+            if (result.env.driver !== baseline.env.driver) notes.push(`the baseline was taken on driver ${baseline.env.driver}, this run on ${result.env.driver}`);
+            // A pass is judged on the scenarios it ran.
+            const ran = new Set(Object.keys(result.metrics).map(key => key.split('.')[0]));
+            baseline = { ...baseline, metrics: Object.fromEntries(Object.entries(baseline.metrics).filter(([key]) => ran.has(key.split('.')[0]))) };
+        }
+    }
+    const verdict = judge(result.metrics, baseline);
+    return { verdict, notes, baseline, comparable: reasons.length === 0, headline: headline(result.valid, verdict) };
+}
+
+// A baseline from passes of one build, and the report of how far they
+// disagreed. Passes that can't be trusted are left out and returned in `left`.
+function baselineOf(results) {
+    const usable = results.filter(result => result.valid);
+    const left = results.filter(result => !result.valid);
+    if (!usable.length) throw new Error('A baseline needs at least one usable pass');
+    const first = usable[0];
+    for (const result of usable.slice(1)) {
+        const reasons = incomparable(result, first);
+        if (reasons.length) throw new Error(`These passes don't belong in one baseline: ${reasons.join('; ')}`);
+    }
+    const baseline = {
+        schema: 1, createdAt: new Date().toISOString(), runs: usable.length, suite: first.suite, replayOnly: Boolean(first.replayOnly),
+        target: first.target, env: first.env, profile: first.profile, tool: first.tool,
+        metrics: statistics(usable.map(result => result.metrics)),
+    };
+    const noise = [
+        `# Noise: ${usable.length} passes of ${baseline.target.kind} ${baseline.target.version || ''} on ${baseline.env.machine}`, '',
+        `${baseline.createdAt}. ${baseline.env.gpu}, driver ${baseline.env.driver}, ${baseline.env.display.width}x${baseline.env.display.height} at ${baseline.env.display.hz} Hz. ${describeProfile(baseline.profile)}.`, '',
+        usable.length < 3
+            ? `**Only ${usable.length} pass${usable.length === 1 ? '' : 'es'}: the noise is not measured yet.** Tolerances below are mostly the metrics' floors. Add passes with "baseline --from".`
+            : 'Each metric over passes of one unchanged build.',
+        `Tolerance is how far a later run may move before it is flagged: the largest of the metric's floor, ${SIGMAS} standard deviations, and the whole range seen here.`, '',
+        noiseMarkdown(baseline), '',
+    ].join('\n');
+    return { baseline, noise, left };
+}
+
 const format = value => {
     if (value === null || value === undefined) return '';
     const size = Math.abs(value);
@@ -122,8 +191,7 @@ function markdown(result, verdict, baseline) {
     }
     lines.push('');
     const s = verdict.summary;
-    const headline = verdict.verdict === 'pass' ? 'PASS' : verdict.verdict === 'fail' ? 'FAIL' : 'NOT COMPARED';
-    lines.push(`## Verdict: ${headline}`, '');
+    lines.push(`## Verdict: ${headline(result.valid, verdict)}`, '');
     lines.push(`${s.regression} worse, ${s.changed} changed, ${s.gate} over a hard limit, ${s.improvement} better, ${s.ok} within noise, ${s.new} without a baseline value.`, '');
     for (const note of result.notes || []) lines.push(`- Note: ${note}`);
     if (result.notes && result.notes.length) lines.push('');
@@ -184,4 +252,4 @@ function noiseMarkdown(baseline) {
     return lines.join('\n');
 }
 
-module.exports = { statistics, tolerance, judge, markdown, noiseMarkdown, table, describeProfile, format, SIGMAS };
+module.exports = { statistics, tolerance, judge, assess, baselineOf, markdown, table, describeProfile, format, SIGMAS };

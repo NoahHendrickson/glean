@@ -20,8 +20,11 @@ node bench/bench.cjs run --glean target\release\glean.exe --label my-change
 ```
 
 The exit code is 0 when nothing got worse, 1 for a regression or a broken
-hard limit, 2 when the run can't be trusted or compared, 3 when the
-benchmark declined to start.
+hard limit, 2 when the run can't be trusted or was not compared (there is
+no baseline yet, or it doesn't match), 3 when the benchmark declined to
+start.
+
+No command holds the screen for longer than one pass, about 90 seconds.
 
 ## What you need
 
@@ -29,9 +32,9 @@ benchmark declined to start.
   240 Hz as the main display.
 - Node 20 or newer, and `ffmpeg` and `ffprobe` on PATH, built with libvmaf
   (and libsvtav1 for the self-test). The full builds from gyan.dev have both.
-- Nothing else. The program that draws the scene is one C# file,
-  `source/BenchSource.cs`, compiled on first use with the compiler that is
-  part of Windows.
+- Nothing else. The program that draws the scene is a few C# files in
+  `source/`, compiled on first use with the compiler that is part of
+  Windows.
 
 ## What a run does to the PC
 
@@ -80,13 +83,13 @@ GPU headroom". It answers what recording costs a game that has some.
 
 ## What it measures
 
-A pass runs each scenario twice: once with nothing recording, for the cost
+A pass runs one scenario twice: once with nothing recording, for the cost
 baseline, then with the recorder.
 
 | Scenario | The source | What it shows |
 |---|---|---|
 | `pace240` | 240 new frames a second, locked to the display | The usual case: a game at the display's refresh rate, recorded at 120 fps. Saves a replay, then starts and stops a 12 s recording. |
-| `pace120` | 120 new frames a second on the 240 Hz display | A source at exactly the recording's rate, where any pacing error shows as a repeated or skipped frame. Only with `--suite full`. |
+| `pace120` | 120 new frames a second on the 240 Hz display | A source at exactly the recording's rate, where any pacing error shows as a repeated or skipped frame. A pass of its own: `--suite pace120`. No start/stop recording. |
 
 Every metric is named `<scenario>.<group>.<name>`, for example
 `pace240.quality.vmaf`. The groups:
@@ -98,8 +101,8 @@ Every metric is named `<scenario>.<group>.<name>`, for example
 | `smooth` | The frame number drawn into every frame | Unique frames a second, repeated frames, share of frames on the expected step, longest held frame, cadence error, timestamp error against the moment each frame was shown, timestamp drift, frames out of order. |
 | `sync` | The clicks in the saved sound against the frames they were played with | Sound-to-picture delay (mean, spread, at the last click, drift). Positive means the sound is late. |
 | `replay` | The saved replay as a file | Decodes without errors, length, how much of the newest footage is missing at the end, sound end against picture end. |
-| `record` | A recording started and stopped at known frames | Decodes, first frame after the start command, footage missing before the stop command, length error, delay, unique frames. |
-| `cost` | 20 s with only the replay buffer running | GPU use and power over recording off, NVENC use, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, and the source's own frame rate, 1% low and late frames against recording off. |
+| `recording` | A recording started and stopped at known frames | Decodes, first frame after the start command, footage missing before the stop command, length error, delay, unique frames. |
+| `cost` | 20 s with only the replay buffer running | GPU use and power over recording off, NVENC use, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, the source's own frame rate, 1% low and late frames against recording off, the seconds in which the source missed its rate, and how many encoder sessions were open. |
 | `health` | glean's own log | Pipeline restarts, tick skips, late ticks, lost audio captures, errors and warnings. |
 | `off` | The run with nothing recording | For reference; never judged. |
 
@@ -130,7 +133,7 @@ settings apart.
 
   Hard means hard to encode. For the GPU every frame is the same dozen
   copies in either stretch, so the load on the card does not change.
-- **The source** (`source/BenchSource.cs`) draws it full screen with exact
+- **The source** (`source/Play.cs`) draws it full screen with exact
   GPU copies (no scaling, no blending), so what is on screen is bit for bit
   what the analysis rebuilds as the reference. It writes down the moment
   every frame was shown and sends glean its tray commands (save, start and
@@ -139,6 +142,11 @@ settings apart.
   shows and the sound clock, as black and white blocks with a checksum. The
   analysis reads them back from the recording, which is how it knows, for
   every recorded frame, which source frame it is and when it was shown.
+- **The recorder** under test sits behind one small interface
+  (`lib/recorders.cjs`): glean, NVIDIA Instant Replay, or nothing. The run
+  itself (`lib/run.cjs`) is the same path for all three. glean's log is the
+  only way to know what glean did; every pattern read from it is in
+  `lib/gleanlog.cjs`.
 - **Scoring** (`lib/analyze.cjs`, `measure.cjs`, `quality.cjs`) needs only
   the run folder, not the GPU. It runs after the PC has been handed back.
 
@@ -153,25 +161,32 @@ and how far the passes disagreed. A later run is judged against it:
 - a metric that moved the wrong way by more than its tolerance is a
   **regression**; the right way, an **improvement**; a metric with no
   better direction (sound delay, say) that moved either way is **changed**;
-- **hard limits** hold whatever the baseline says: the files must decode,
-  sound must stay within 80 ms of picture, a replay may miss at most 500 ms
-  at its end, a recording 250 ms at its start and 400 ms at its end, no
-  frame out of order, no pipeline restart, no error in glean's log.
+- **hard limits** hold whatever the baseline says: every clip that was
+  asked for must exist and decode, sound must stay within 80 ms of picture,
+  a replay may miss at most 500 ms at its end, a recording 250 ms at its
+  start and 400 ms at its end, no frame out of order, no pipeline restart,
+  no error in glean's log, exactly one encoder session open, and the source
+  off its frame rate in at most 3 of the 20 measured seconds.
+
+What the recorder did wrong fails the pass (**FAIL**, exit code 1): a clip
+it never saved, a file that won't decode, a source it slowed down. What the
+PC did wrong makes the pass **NOT USABLE** (exit code 2), and nothing is
+judged: the scene lost the foreground, or it missed its frame rate with
+nothing recording. The clips of a pass that failed a hard limit or can't
+be trusted are kept, as the evidence.
 
 After a release, or a change that is meant to move the numbers, take a new
-baseline and commit it. Either run passes back to back:
+baseline and commit it. A baseline is built from passes already run, so
+run three, one command each, whenever the PC is free:
 
 ```
-node bench/bench.cjs baseline --runs 3
+node bench/bench.cjs run --no-compare --label baseline-1
+node bench/bench.cjs run --no-compare --label baseline-2
+node bench/bench.cjs run --no-compare --label baseline-3
+node bench/bench.cjs baseline --from bench\results\<pass 1> bench\results\<pass 2> bench\results\<pass 3>
 ```
 
-or build it from passes you ran one at a time (`run --no-compare`):
-
-```
-node bench/bench.cjs baseline --from bench\results\<pass 1> bench\results\<pass 2> ...
-```
-
-Both write `bench/baselines/<pc name>.json` and, beside it, a noise table
+That writes `bench/baselines/<pc name>.json` and, beside it, a noise table
 (`<pc name>.noise.md`). With fewer than three passes the noise is not
 measured yet and tolerances are mostly the floors, which the table says. A
 baseline is tied to the PC, the display, the recorder settings, the scene
@@ -204,7 +219,7 @@ Any setting in glean.toml can be set for the glean under test:
 node bench/bench.cjs run --glean <glean.exe> --replay-only --label flat-150
 node bench/bench.cjs run --glean <glean.exe> --replay-only --label flat-300 --bitrate 300
 node bench/bench.cjs run --glean <glean.exe> --replay-only --label quality-25 --bitrate 300 --set video.rate_control=quality --set video.quality=25
-node bench/bench.cjs table benchesults<flat-150> benchesults<flat-300> benchesults<quality-25>
+node bench/bench.cjs table bench\results\<flat-150> bench\results\<flat-300> bench\results\<quality-25>
 ```
 
 - `--bitrate` and `--set <table>.<key>=<value>` go into the settings file
@@ -241,7 +256,7 @@ is the difference the comparison needs to show.
 
 | | Where | What it covers |
 |---|---|---|
-| `node bench/bench.cjs selftest --glean` | CI (`.github/workflows/checks.yml`) and any PC; no GPU | The measuring itself, and glean's replay ring and MP4 writers. |
+| `node bench/bench.cjs selftest --pipeline` | CI (`.github/workflows/checks.yml`) and any PC; no GPU | The measuring itself, and glean's replay ring and MP4 writers. |
 | `node bench/bench.cjs run` | The PC with the NVIDIA GPU and the 240 Hz display | Everything real: capture, pacing, NVENC quality, sound sync, cost. |
 
 The self-test encodes the scene in software (libsvtav1 and AAC) into clips
@@ -249,7 +264,8 @@ with known contents and requires the analysis to report them exactly: a
 clean clip measures clean, one repeated and one skipped frame are counted
 as one and one, 80 ms of sound delay is measured as 80 ms, a blurrier
 encode scores lower in every quality metric and is flagged as a
-regression. With `--glean` the clean stream then goes through glean's own
+regression, and a clip that was never saved fails the pass. With
+`--pipeline` the clean stream then goes through glean's own
 replay ring and both MP4 writers (`tests/bench_pipeline.rs`), and the files
 they write are held to the same checks: every frame present and in order,
 timestamps exact, sound in step, nothing missing at the start, the picture
@@ -276,7 +292,7 @@ This mode has not been run yet.
 ## Other commands
 
 ```
-node bench/bench.cjs run --suite full        # both scenarios, about 2.5 minutes on screen
+node bench/bench.cjs run --suite pace120     # the 120 fps source, about 60 seconds on screen
 node bench/bench.cjs compare <result folder> # judge a saved result again
 node bench/bench.cjs analyze <pass folder>   # score a pass again (needs --keep-clips)
 node bench/bench.cjs table <result folders>  # results side by side

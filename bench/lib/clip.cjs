@@ -80,21 +80,38 @@ async function readAudio(file, track = 0) {
     return new Int16Array(stdout.buffer, stdout.byteOffset, stdout.length >> 1);
 }
 
+// frames.bin, as the source writes it: one record per present, holding its
+// number (u32), the scene frame it showed (u32), when it returned (i64,
+// performance-counter ticks) and the audio clock in ms (i32).
+const FRAME_BYTES = 20;
+
+// The same records from [{ counter, sceneIndex, qpc, audioMs }], `qpc` a BigInt.
+function packFrames(records) {
+    const raw = Buffer.alloc(records.length * FRAME_BYTES);
+    records.forEach((record, i) => {
+        raw.writeUInt32LE(record.counter, i * FRAME_BYTES);
+        raw.writeUInt32LE(record.sceneIndex, i * FRAME_BYTES + 4);
+        raw.writeBigInt64LE(record.qpc, i * FRAME_BYTES + 8);
+        raw.writeInt32LE(record.audioMs, i * FRAME_BYTES + 16);
+    });
+    return raw;
+}
+
 // The player's log: when each present returned (seconds since it started),
 // which scene frame it showed, and the events it fired.
 function readPlayer(dir) {
     const info = JSON.parse(fs.readFileSync(path.join(dir, 'player.json'), 'utf8'));
     const raw = fs.readFileSync(path.join(dir, 'frames.bin'));
-    const count = raw.length / 20;
+    const count = raw.length / FRAME_BYTES;
     const start = BigInt(info.startQpc);
     const frequency = info.qpcFrequency;
     const time = new Float64Array(count);
     const sceneIndex = new Uint16Array(count);
     const audioMs = new Int32Array(count);
     for (let i = 0; i < count; i++) {
-        sceneIndex[i] = raw.readUInt32LE(i * 20 + 4);
-        time[i] = Number(raw.readBigInt64LE(i * 20 + 8) - start) / frequency;
-        audioMs[i] = raw.readInt32LE(i * 20 + 16);
+        sceneIndex[i] = raw.readUInt32LE(i * FRAME_BYTES + 4);
+        time[i] = Number(raw.readBigInt64LE(i * FRAME_BYTES + 8) - start) / frequency;
+        audioMs[i] = raw.readInt32LE(i * FRAME_BYTES + 16);
     }
     const events = {};
     for (const event of info.events) {
@@ -103,4 +120,4 @@ function readPlayer(dir) {
     return { info, count, time, sceneIndex, audioMs, events, utcMs: seconds => info.startUtcMs + seconds * 1000 };
 }
 
-module.exports = { probe, videoTiming, readFrames, readAudio, readPlayer };
+module.exports = { probe, videoTiming, readFrames, readAudio, readPlayer, packFrames };
