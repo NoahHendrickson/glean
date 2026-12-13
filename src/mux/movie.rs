@@ -388,7 +388,7 @@ pub(super) fn moov_box(tracks: &[Track], times: MovieTimes) -> Vec<u8> {
     let presented = presented_durations(tracks);
     let created = mp4_seconds(times.created);
     let modified = mp4_seconds(times.modified);
-    let duration = tracks.iter().zip(&presented).map(|(t, p)| t.lead_in + p).max().unwrap_or(0);
+    let duration = movie_duration_of(tracks, &presented);
     let mut b = Boxes::new();
     b.begin(b"moov");
 
@@ -420,6 +420,16 @@ pub(super) fn moov_box(tracks: &[Track], times: MovieTimes) -> Vec<u8> {
 
     b.end();
     b.finish()
+}
+
+/// The movie's duration in ms, as `mvhd` says it: the latest end of any
+/// track's edit list, so what players show as the file's length.
+pub(super) fn movie_duration(tracks: &[Track]) -> u64 {
+    movie_duration_of(tracks, &presented_durations(tracks))
+}
+
+fn movie_duration_of(tracks: &[Track], presented: &[u64]) -> u64 {
+    tracks.iter().zip(presented).map(|(t, p)| t.lead_in + p).max().unwrap_or(0)
 }
 
 /// Each track's presented duration in movie units, as its edit list says.

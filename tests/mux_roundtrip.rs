@@ -988,8 +988,13 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     }
     assert!(frames.len() + 30 > checkpointed_video, "{} of {checkpointed_video}", frames.len());
     assert_eq!(frames[..], src_frames[..frames.len()]);
-    let expected = checkpointed_video as f64 / 120.0;
-    assert!((r.duration.as_secs_f64() - expected).abs() < 0.05, "{:?} vs {expected}", r.duration);
+    // The length reported kept is what the file plays (its mvhd), not the
+    // video journaled: it ends with the audio, inside the last shown frame.
+    assert_eq!(Some(r.duration), glean::mux::mp4_duration(&part));
+    let kept = r.duration.as_secs_f64();
+    let shown = frames.len() as f64 / 120.0;
+    assert!(kept > shown - 1.0 / 120.0 && kept <= shown + 0.001, "{kept} s for {} frames", frames.len());
+    assert!(kept < checkpointed_video as f64 / 120.0, "{kept} s for {checkpointed_video} frames journaled");
     let rows = stream_times(&part);
     assert!(rows.len() >= 2, "{rows:?}");
     for (_, dur) in &rows {

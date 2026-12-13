@@ -18,9 +18,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::movie::{MDAT_HEADER_LEN, MovieTimes, PacketInfo};
+use super::movie::{MDAT_HEADER_LEN, MovieTimes, PacketInfo, movie_duration};
 use super::stream::{build_tracks, write_tail};
-use crate::media::{AudioParams, HNS_PER_SECOND, VideoParams};
+use crate::media::{AudioParams, VideoParams};
 
 const MAGIC: &[u8; 4] = b"RWJ1";
 /// track (u8), sync (u8), pts (i64), duration (i64), size (u32), offset (u64).
@@ -122,18 +122,18 @@ pub fn recover_recording<F: Read + Write + Seek>(
     if video.is_empty() {
         return Ok(None);
     }
-    let start = video.iter().map(|p| p.pts).min().unwrap_or(0);
-    let end = video.iter().map(|p| p.pts + p.duration).max().unwrap_or(start);
     let tracks = build_tracks(&header.video, &video, &header.audio, &mut audio)?;
     let len = write_tail(file, header.mdat_start, data_end, &tracks, times)?;
-    let duration = Duration::from_nanos((end - start).max(0) as u64 * (1_000_000_000 / HNS_PER_SECOND as u64));
+    // What the rebuilt file plays, as its `mvhd` says: the video is cut to
+    // the audio's end, so this can be shorter than the video journaled.
+    let duration = Duration::from_millis(movie_duration(&tracks));
     Ok(Some(Recovered { duration, len }))
 }
 
 /// What `recover_recording` kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recovered {
-    /// The length of video kept.
+    /// The rebuilt file's length, as players show it (its `mvhd` duration).
     pub duration: Duration,
     /// Where the rebuilt file ends.
     pub len: u64,
