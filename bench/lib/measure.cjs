@@ -1,0 +1,329 @@
+'use strict';
+// The measurements that need no reference picture: how smooth a clip is,
+// how far its sound sits from its picture, whether it starts and ends
+// where it should, and what recording cost the PC.
+
+const fs = require('node:fs');
+const { mean, sd, median, percentile, slope, round } = require('./tools.cjs');
+
+// Unique frames, repeats, cadence and timestamp error.
+//
+// Each frame's marker says which present of the source it shows, and the
+// player's log says when that present happened, so every recorded frame
+// maps to a moment of source time. `expectedStep` is how many presents one
+// recorded frame should advance (2 for a 240 Hz source recorded at 120 fps),
+// or null when the source isn't locked to the display.
+function smoothness(frames, player, fps, expectedStep) {
+    const period = 1 / fps;
+    let previous = null;
+    let transitions = 0;
+    let repeats = 0;
+    let onCadence = 0;
+    let shortSteps = 0;
+    let jumps = 0;
+    let backwards = 0;
+    let hold = 1;
+    let longestHold = 1;
+    let irregular = 0;
+    const cadence = [];
+    const fresh = [];
+    const known = counter => player && counter < player.count;
+    for (let i = 0; i < frames.length; i++) {
+        const frame = frames[i];
+        if (i > 0 && Math.abs(frame.pts - frames[i - 1].pts - period) > 0.0005) irregular++;
+        if (!frame.marker) {
+            previous = null;
+            hold = 1;
+            continue;
+        }
+        if (previous) {
+            const step = frame.marker.counter - previous.marker.counter;
+            transitions++;
+            if (step === 0) {
+                repeats++;
+                hold++;
+                longestHold = Math.max(longestHold, hold);
+            } else {
+                hold = 1;
+                if (step < 0) backwards++;
+                else if (expectedStep && step === expectedStep) onCadence++;
+                else if (expectedStep && step < expectedStep) shortSteps++;
+                else if (expectedStep) jumps++;
+            }
+            if (known(frame.marker.counter) && known(previous.marker.counter)) {
+                const source = player.time[frame.marker.counter] - player.time[previous.marker.counter];
+                cadence.push(Math.abs(source - (frame.pts - previous.pts)) * 1000);
+            }
+        }
+        if (!previous || frame.marker.counter !== previous.marker.counter) fresh.push(frame);
+        previous = frame;
+    }
+    const valid = frames.filter(frame => frame.marker);
+    if (valid.length < 2) throw new Error('Too few readable frame markers to score smoothness');
+    const span = valid[valid.length - 1].pts - valid[0].pts;
+
+    // Timestamp error: a frame's place on the clip's timeline against the
+    // moment the source showed it, over the frames with new content.
+    const timed = fresh.filter(frame => known(frame.marker.counter));
+    let tsP99 = null;
+    let tsMax = null;
+    let tsDrift = null;
+    if (timed.length > 10) {
+        const origin = timed[0];
+        const errors = timed.map(frame =>
+            ((frame.pts - origin.pts) - (player.time[frame.marker.counter] - player.time[origin.marker.counter])) * 1000);
+        const centre = median(errors);
+        const centred = errors.map(error => Math.abs(error - centre));
+        tsP99 = percentile(centred, 99);
+        tsMax = Math.max(...centred);
+        tsDrift = slope(timed.map(frame => frame.pts / 60), errors);
+    }
+    return {
+        frames: frames.length,
+        invalidMarkers: frames.length - valid.length,
+        uniqueFps: round((fresh.length - 1) / span),
+        repeats,
+        repeatPct: round((100 * repeats) / transitions),
+        onCadencePct: expectedStep ? round((100 * onCadence) / transitions) : null,
+        shortSteps: expectedStep ? shortSteps : null,
+        jumps: expectedStep ? jumps : null,
+        backwards,
+        longestHoldMs: round(longestHold * period * 1000, 2),
+        cadenceMeanAbsMs: cadence.length ? round(mean(cadence)) : null,
+        cadenceP99AbsMs: cadence.length ? round(percentile(cadence, 99)) : null,
+        tsErrorP99Ms: round(tsP99),
+        tsErrorMaxMs: round(tsMax),
+        tsDriftMsPerMin: round(tsDrift),
+        ptsIrregular: irregular,
+    };
+}
+
+const CLICK_RATE = 48000;
+const CLICK_SAMPLES = 240;
+
+// The click the player plays once a second (see ClickTrack in BenchSource.cs).
+function clickTemplate() {
+    const template = new Float64Array(CLICK_SAMPLES);
+    for (let i = 0; i < CLICK_SAMPLES; i++) {
+        const window = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (CLICK_SAMPLES - 1)));
+        template[i] = window * Math.sin((2 * Math.PI * 2000 * i) / CLICK_RATE);
+    }
+    return template;
+}
+
+// Where the clicks sit in a track, in seconds, to a fraction of a sample.
+function findClicks(samples) {
+    const template = clickTemplate();
+    const energy = Math.sqrt(template.reduce((total, value) => total + value * value, 0));
+    const count = samples.length - CLICK_SAMPLES;
+    if (count <= 0) return [];
+    const score = new Float32Array(count);
+    const raw = new Float32Array(count);
+    let window = 0;
+    for (let j = 0; j < CLICK_SAMPLES; j++) window += samples[j] * samples[j];
+    for (let i = 0; i < count; i++) {
+        // Skip the correlation where there is next to no signal.
+        if (window > CLICK_SAMPLES * 100) {
+            let dot = 0;
+            for (let j = 0; j < CLICK_SAMPLES; j++) dot += samples[i + j] * template[j];
+            raw[i] = dot;
+            score[i] = dot / (energy * Math.sqrt(window));
+        }
+        window += samples[i + CLICK_SAMPLES] * samples[i + CLICK_SAMPLES] - samples[i] * samples[i];
+        if (window < 0) window = 0;
+    }
+    const clicks = [];
+    const guard = CLICK_RATE / 4;
+    for (let i = 0; i < count; i++) {
+        if (score[i] < 0.6) continue;
+        let best = i;
+        const end = Math.min(count, i + guard);
+        for (let j = i; j < end; j++) if (raw[j] > raw[best]) best = j;
+        let offset = 0;
+        if (best > 0 && best < count - 1) {
+            const curve = raw[best - 1] - 2 * raw[best] + raw[best + 1];
+            if (curve < 0) offset = (0.5 * (raw[best - 1] - raw[best + 1])) / curve;
+        }
+        clicks.push((best + offset) / CLICK_RATE);
+        i = best + guard;
+    }
+    return clicks;
+}
+
+// Audio lag: the picture carries the player's audio clock, and the sound
+// carries a click at every whole second of it. For a moment of source
+// time, lag = when the clip plays its sound - when the clip shows its
+// picture. Positive: the sound is late.
+//
+// The absolute figure includes the source's own offsets (the playback
+// device's latency, a refresh of display latency), so it is compared with
+// a baseline taken on the same PC and output device, not with zero.
+function sync(frames, samples) {
+    const clicks = findClicks(samples);
+    const fresh = frames.filter((frame, i) => frame.marker && frame.marker.audioValid &&
+        (i === 0 || !frames[i - 1].marker || frames[i - 1].marker.counter !== frame.marker.counter));
+    const lags = [];
+    let cursor = 0;
+    for (const click of clicks) {
+        while (cursor < fresh.length && fresh[cursor].pts < click - 0.25) cursor++;
+        const near = [];
+        for (let i = cursor; i < fresh.length && fresh[i].pts <= click + 0.25; i++) near.push(fresh[i]);
+        if (near.length < 8) continue;
+        const closest = near.reduce((a, b) => (Math.abs(b.pts - click) < Math.abs(a.pts - click) ? b : a));
+        const second = Math.round((closest.marker.audioMs + 0.5 + (click - closest.pts) * 1000) / 1000);
+        const each = near.map(frame => click * 1000 + (frame.marker.audioMs + 0.5 - second * 1000) - frame.pts * 1000);
+        lags.push({ time: click, lag: mean(each) });
+    }
+    if (!lags.length) return { clicks: 0, clicksFound: clicks.length };
+    const centre = median(lags.map(entry => entry.lag));
+    const kept = lags.filter(entry => Math.abs(entry.lag - centre) < 40);
+    const values = kept.map(entry => entry.lag);
+    return {
+        clicks: kept.length,
+        clicksFound: clicks.length,
+        lagMeanMs: round(mean(values), 2),
+        lagSdMs: round(sd(values), 2),
+        lagMinMs: round(Math.min(...values), 2),
+        lagMaxMs: round(Math.max(...values), 2),
+        lagFirstMs: round(values[0], 2),
+        lagLastMs: round(values[values.length - 1], 2),
+        lagDriftMsPerMin: round(slope(kept.map(entry => entry.time / 60), values), 2),
+    };
+}
+
+function sourceTimeOf(frame, player) {
+    return frame && frame.marker && frame.marker.counter < player.count ? player.time[frame.marker.counter] : null;
+}
+
+function firstAndLast(frames) {
+    const valid = frames.filter(frame => frame.marker);
+    return [valid[0], valid[valid.length - 1]];
+}
+
+// A recording against the moments its start and stop were asked for.
+//   startLatencyMs  first frame's source time - the start command. About
+//                   zero when the recording opens on what was on screen.
+//   endGapMs        the stop command - last frame's source time. Large
+//                   and positive: the end is missing.
+function recordingBounds(frames, player, info, startName, stopName) {
+    const [first, last] = firstAndLast(frames);
+    const start = player.events[startName];
+    const stop = player.events[stopName];
+    const firstTime = sourceTimeOf(first, player);
+    const lastTime = sourceTimeOf(last, player);
+    if (!start || !stop || firstTime === null || lastTime === null) return {};
+    const audio = info.audio[0];
+    return {
+        startLatencyMs: round((firstTime - start.time) * 1000, 2),
+        endGapMs: round((stop.time - lastTime) * 1000, 2),
+        durationErrorMs: round((info.video.durationS - (stop.time - start.time)) * 1000, 2),
+        audioMinusVideoMs: audio ? round((audio.startS + audio.durationS - info.video.startS - info.video.durationS) * 1000, 2) : null,
+    };
+}
+
+// A saved replay against the moment the save was asked for.
+//   tailGapMs  the save command - last frame's source time: how much of
+//              the newest footage the clip lacks.
+function replayBounds(frames, player, info, saveName) {
+    const [, last] = firstAndLast(frames);
+    const save = player.events[saveName];
+    const lastTime = sourceTimeOf(last, player);
+    const audio = info.audio[0];
+    return {
+        durationS: round(info.video.durationS, 3),
+        tailGapMs: save && lastTime !== null ? round((save.time - lastTime) * 1000, 2) : null,
+        audioMinusVideoMs: audio ? round((audio.startS + audio.durationS - info.video.startS - info.video.durationS) * 1000, 2) : null,
+    };
+}
+
+function readCsv(file) {
+    if (!fs.existsSync(file)) return [];
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+    const header = lines.shift().split(',');
+    return lines.map(line => {
+        const cells = line.split(',');
+        const row = {};
+        header.forEach((name, i) => { row[name] = cells[i] === '' || cells[i] === undefined ? null : Number(cells[i]); });
+        return row;
+    });
+}
+
+const column = (rows, name) => rows.map(row => row[name]).filter(value => value !== null && value !== undefined && !Number.isNaN(value));
+const average = (rows, name, digits = 2) => {
+    const values = column(rows, name);
+    return values.length ? round(mean(values), digits) : null;
+};
+
+// The source's own frame rate between two moments of its log.
+function sourceRate(player, from, to) {
+    const intervals = [];
+    for (let i = 1; i < player.count; i++) {
+        if (player.time[i - 1] >= from && player.time[i] <= to) intervals.push((player.time[i] - player.time[i - 1]) * 1000);
+    }
+    if (intervals.length < 100) return {};
+    const sorted = [...intervals].sort((a, b) => b - a);
+    const slowest = sorted.slice(0, Math.ceil(sorted.length / 100));
+    const typical = median(intervals);
+    return {
+        sourceFps: round(1000 / mean(intervals), 2),
+        sourceLow1Fps: round(1000 / mean(slowest), 2),
+        sourceP99Ms: round(percentile(intervals, 99), 3),
+        sourceMaxMs: round(sorted[0], 3),
+        sourceLateFrames: intervals.filter(interval => interval > typical * 1.5).length,
+    };
+}
+
+// What the PC spent between the run's `cost-begin` and `cost-end` events.
+function cost(runDir, player, recorderName) {
+    const begin = player.events['cost-begin'];
+    const end = player.events['cost-end'];
+    if (!begin || !end) return {};
+    const inWindow = row => row.utcMs >= player.utcMs(begin.time) && row.utcMs <= player.utcMs(end.time);
+    const gpu = readCsv(`${runDir}/nvidia.csv`).filter(inWindow);
+    const system = readCsv(`${runDir}/samples.csv`).filter(inWindow);
+    const result = {
+        ...sourceRate(player, begin.time, end.time),
+        gpuPct: average(gpu, 'gpuPct'),
+        encoderPct: average(gpu, 'encoderPct'),
+        encoderSessions: average(gpu, 'sessions'),
+        gpuPowerW: average(gpu, 'powerW', 1),
+        gpuClockMHz: average(gpu, 'clockMHz', 0),
+        gpuMemoryMiB: average(gpu, 'memoryMiB', 0),
+        systemCpuPct: average(system, 'systemCpuPct'),
+        samples: gpu.length,
+    };
+    const cpu = column(system, `${recorderName}CpuSec`);
+    if (recorderName && cpu.length > 1) {
+        const seconds = (system[system.length - 1].utcMs - system[0].utcMs) / 1000;
+        result.recorderCpuCores = round((cpu[cpu.length - 1] - cpu[0]) / seconds, 4);
+        result.recorderWorkingMiB = average(system, `${recorderName}WorkingMiB`, 1);
+        result.recorderPrivateMiB = average(system, `${recorderName}PrivateMiB`, 1);
+        result.recorderGpu3dPct = average(system, `${recorderName}Gpu3dPct`);
+        result.recorderGpuEncodePct = average(system, `${recorderName}GpuEncodePct`);
+        result.recorderGpuCopyPct = average(system, `${recorderName}GpuCopyPct`);
+    }
+    return result;
+}
+
+// Was the source in front, uncovered and at its rate for the whole run?
+function sourceHealth(player, expectedFps) {
+    const seconds = player.info.seconds.filter(second => second.t > 3);
+    const problems = [];
+    if (player.info.exit !== 0) problems.push(`the source exited with code ${player.info.exit}`);
+    const hidden = seconds.filter(second => !second.uncovered).length;
+    const background = seconds.filter(second => !second.foreground).length;
+    if (hidden) problems.push(`another window covered the source for ${hidden} s`);
+    if (background) problems.push(`the source was not the foreground window for ${background} s`);
+    if (player.info.occludedPresents) problems.push(`${player.info.occludedPresents} presents were occluded`);
+    if (expectedFps) {
+        const slow = seconds.filter(second => Math.abs(second.fps - expectedFps) > expectedFps * 0.02).length;
+        if (slow) problems.push(`the source missed ${expectedFps} fps in ${slow} of ${seconds.length} s`);
+    }
+    for (const event of player.info.events) {
+        if (!event.fired) problems.push(`the ${event.name} event never fired`);
+        else if (event.command && !event.posted) problems.push(`the ${event.name} command was not delivered`);
+    }
+    return problems;
+}
+
+module.exports = { smoothness, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, CLICK_RATE, CLICK_SAMPLES };
