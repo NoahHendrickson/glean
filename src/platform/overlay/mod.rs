@@ -80,6 +80,8 @@ pub struct Model {
     /// when it isn't the one chosen (a GPU without AV1 encodes HEVC); or
     /// what capture is doing instead ("Starting capture").
     pub capture_label: String,
+    /// The resolution being captured, when capture is running.
+    pub capture_size: Option<(u32, u32)>,
     /// The game glean detected, if any.
     pub game: Option<String>,
     /// Up to 20 most recent clips and recordings.

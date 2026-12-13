@@ -62,7 +62,15 @@ const HEADER: &str = "\
 #
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
-# video.bitrate_mbps   target bitrate; the buffer holds about bitrate x replay.seconds / 8
+# video.bitrate_mbps   maximum bitrate (\"up to\" in Settings); the buffer holds about bitrate x replay.seconds / 8
+# video.rate_control   how the bitrate moves under the maximum: \"quality\" (default; holds video.quality),
+#                      or by hand \"flat\" (busy scenes run at the maximum) or \"peak\" (averages
+#                      video.average_mbps, half the maximum unless set, the maximum if set above it,
+#                      and climbs in hard scenes)
+# video.quality        AV1 1-63 / HEVC 1-51, lower is finer. Settings' High = AV1 20 / HEVC 16 (the
+#                      default when unset), Ultra = AV1 15 / HEVC 12; other levels show as Custom.
+#                      glean 0.4.3 and earlier refuse a file with rate_control, quality or average_mbps
+#                      and start from defaults (keeping the old file as glean.toml.bad).
 # video.monitor        0 = primary, 1.. = other monitors
 # replay.seconds       how much history the buffer keeps
 # replay.storage       \"disk\" (default): a fixed-size file on the SSD, few MB of RAM; \"memory\": all in RAM
