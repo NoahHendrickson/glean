@@ -132,15 +132,18 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     // 1b. glean's log is read in every wording a glean has written. A run
     // waits for the encoder line, so a wording it doesn't know stalls it.
     const stamp = '2026-01-01 00:00:01 INFO  ';
-    for (const [line, mbps, rateControl] of [
+    for (const [line, mbps, rateControl, asked = null] of [
         ['starting encoder 2560x1440 @ 120 fps, 150 Mbps, AV1', 150, null], // 0.4.3
         ['starting encoder 2560x1440 @ 120 fps, 300 Mbps ceiling, quality 28 rate control, AV1', 300, 'quality 28'],
         ['started encoder 2560x1440 @ 120 fps, 150 Mbps ceiling, flat rate control, AV1', 150, 'flat'],
         ['started encoder 2560x1440 @ 120 fps, 300 Mbps ceiling, peak, average 150 Mbps rate control, AV1', 300, 'peak, average 150 Mbps'],
+        ['started encoder 2560x1440 @ 120 fps, 150 Mbps ceiling, quality 20 rate control, AV1', 150, 'quality 20'], // the default after 0.4.3
+        ['started encoder 2560x1440 @ 120 fps, 150 Mbps ceiling, flat rate control (asked for quality 20), AV1', 150, 'flat', 'quality 20'],
+        ['started encoder 2560x1440 @ 120 fps, 300 Mbps ceiling, flat rate control (asked for peak, average 150 Mbps), AV1', 300, 'flat', 'peak, average 150 Mbps'],
     ]) {
         const read = gleanlog.parse(`${stamp}glean 9.9.9 starting\n${stamp}${line}\n`);
         assert.ok(read.started, `glean's encoder line was not recognised: ${line}`);
-        assert.deepEqual(read.encoder, { width: 2560, height: 1440, fps: 120, mbps, rateControl, codec: 'AV1' });
+        assert.deepEqual(read.encoder, { width: 2560, height: 1440, fps: 120, mbps, rateControl, asked, codec: 'AV1' });
         assert.equal(read.health, null, 'a log with no health line has no counters');
     }
     const refused = "2026-01-01 00:00:01 ERROR settings: C:\\x\\glean.toml doesn't load (unknown field `quality`); moving it to C:\\x\\glean.toml.bad and using the defaults";

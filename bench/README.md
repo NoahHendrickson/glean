@@ -342,6 +342,15 @@ trusted. Kept clips have the microphone on their second sound track.
   are written and checked only offline: `--suite pace120`, `--recorder
   nvidia`, and `--set` against a build that has rate-control settings.
   Expect the first run of each to need a look.
+- **The baseline is of glean 0.4.3, which holds a flat bit rate.** glean
+  after 0.4.3 picks its bit rate by quality unless its settings say
+  otherwise, and the benchmark's settings don't say, so that the default
+  is what gets measured. The first pass of such a build is still compared
+  with the 0.4.3 baseline, and will differ from it in the easy stretch by
+  design (fewer bits, and a lower score for them). Read that pass for
+  what changed, then take a new baseline from the new build. Each run's
+  log names the mode that ran, on its `recorder:` line; a build whose
+  encoder refuses the mode in its settings stops the run.
 - **Windows can refuse the scene the foreground**, and such a pass is
   "not usable": the scene is on top and uncovered, but it is not the
   foreground window, and a window that isn't may reach the screen by

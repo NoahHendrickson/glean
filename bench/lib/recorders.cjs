@@ -254,6 +254,9 @@ function glean(ctx) {
                     if (e.fps !== profile.fps || e.mbps !== profile.bitrateMbps || e.codec.toLowerCase() !== profile.codec) {
                         throw new Error(`The recorder started ${e.codec} ${e.fps} fps ${e.mbps} Mbps, not the ${describeProfile(profile)} it was asked for`);
                     }
+                    // glean goes on in another mode when the encoder refuses
+                    // the one in its settings; that is not the run asked for.
+                    if (e.asked) throw new Error(`The recorder runs ${e.rateControl} rate control, not the ${e.asked} its settings ask for`);
                     this.version = started.version;
                     say(`recorder: glean ${started.version}${e.rateControl ? `, ${e.rateControl} rate control` : ''}, ${started.tuning || e.codec}`);
                     return;

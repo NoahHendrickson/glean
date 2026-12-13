@@ -8,8 +8,10 @@ const HEALTH = /health: video (\d+) ticks \((\d+) new frames, (\d+) repeats, (\d
 // "starting encoder ..., 150 Mbps, AV1" up to 0.4.3. Builds with
 // rate-control modes write it once the encoder is up:
 // "started encoder ..., 300 Mbps ceiling, quality 28 rate control, AV1".
+// When the encoder refused the mode in the settings and runs another,
+// the line says so: "flat rate control (asked for quality 20), AV1".
 // The self-test holds this pattern to every wording glean has used.
-const ENCODER = /start(?:ing|ed) encoder (\d+)x(\d+) @ (\d+) fps, (\d+) Mbps(?: ceiling)?(?:, (.+) rate control)?, ([^,]+)$/;
+const ENCODER = /start(?:ing|ed) encoder (\d+)x(\d+) @ (\d+) fps, (\d+) Mbps(?: ceiling)?(?:, (.+?) rate control(?: \(asked for ([^)]*)\))?)?, ([^,]+)$/;
 const STARTING = /glean (\S+) starting/;
 const REPLAY_SAVED = /INFO\s+saved (.+\.mp4)\s*$/;
 const RECORDING_SAVED = /recording saved (.+\.mp4)\s*$|recording stopped: .*; saved (.+\.mp4)\s*$/;
@@ -64,7 +66,7 @@ function parse(text) {
         started: Boolean(encoder),
         encoder: encoder ? {
             width: Number(encoder[1]), height: Number(encoder[2]), fps: Number(encoder[3]), mbps: Number(encoder[4]),
-            rateControl: encoder[5] || null, codec: encoder[6].trim(),
+            rateControl: encoder[5] || null, asked: encoder[6] || null, codec: encoder[7].trim(),
         } : null,
         tuning: tuning ? tuning[1] : null,
         // glean could not read its settings file (and went on with its
