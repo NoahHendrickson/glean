@@ -12,13 +12,13 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::disk;
 use crate::media::{AudioParams, Packet, VideoParams};
-use crate::mux::{Mp4Recorder, recover_recording};
+use crate::mux::{MovieTimes, Mp4Recorder, recover_recording};
 
 const GB: u64 = 1_000_000_000;
 /// A recording doesn't start with less free space than this on its drive.
@@ -94,6 +94,8 @@ pub fn start_writer(
 ) -> Result<JoinHandle<Result<Saved>>> {
     let part = part_path(&path);
     let journal = journal_path(&path);
+    // The MP4's creation time; its modification time is when it finishes.
+    let started = SystemTime::now();
     let file = File::create_new(&part).with_context(|| format!("creating {}", part.display()))?;
     let journal_file = File::create(&journal).with_context(|| format!("creating {}", journal.display()))?;
     let mut recorder = Mp4Recorder::with_journal(
@@ -126,7 +128,7 @@ pub fn start_writer(
                 }
             }
             drop(rx);
-            let out = recorder.finish()?;
+            let out = recorder.finish(MovieTimes { created: started, modified: SystemTime::now() })?;
             drop(out.into_inner().map_err(|e| anyhow!("closing the recording: {}", e.error()))?);
             std::fs::rename(&part, &path)?;
             let _ = std::fs::remove_file(&journal);
@@ -205,9 +207,10 @@ fn recover(journal: &Path) -> Result<Option<(PathBuf, Duration)>> {
         return Ok(None);
     }
     let bytes = std::fs::read(journal).with_context(|| format!("reading {}", journal.display()))?;
+    let times = part_times(&part);
     let kept = {
         let mut file = OpenOptions::new().read(true).write(true).open(&part)?;
-        let Some(r) = recover_recording(&mut file, &bytes)? else {
+        let Some(r) = recover_recording(&mut file, &bytes, times)? else {
             drop(file);
             std::fs::remove_file(&part)?;
             std::fs::remove_file(journal)?;
@@ -225,6 +228,22 @@ fn recover(journal: &Path) -> Result<Option<(PathBuf, Duration)>> {
     std::fs::rename(&part, &target)?;
     std::fs::remove_file(journal)?;
     Ok(Some((target, kept)))
+}
+
+/// The creation and modification times for a recovered recording: when
+/// its `.part` file was created (the recording started) and last written
+/// (the last of it reached the disk), read before recovery writes `moov`.
+/// The journal keeps sample times on the capture clock only, so the file's
+/// own times are the only record of either. If Windows can't say when the
+/// file was created, both are the last write; if it can't say either, both
+/// are now.
+fn part_times(part: &Path) -> MovieTimes {
+    let meta = std::fs::metadata(part).ok();
+    let Some(modified) = meta.as_ref().and_then(|m| m.modified().ok()) else {
+        return MovieTimes::at(SystemTime::now());
+    };
+    let created = meta.and_then(|m| m.created().ok()).filter(|c| *c <= modified).unwrap_or(modified);
+    MovieTimes { created, modified }
 }
 
 fn stem(path: &Path) -> String {
