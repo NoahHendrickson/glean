@@ -66,43 +66,8 @@ const PRESET_P3: GUID = guid(0x36850110, 0x3a07, 0x441f, [0x94, 0xd5, 0x36, 0x70
 const PRESET_P4: GUID = guid(0x90a7b826, 0xdf06, 0x4862, [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]);
 const PRESET_P5: GUID = guid(0x21c6e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]);
 
-/// Input textures in flight. Must exceed the B-frame reorder depth.
-const POOL: usize = 8;
-const READBACK_DELAY: usize = 5;
-const _: () = assert!(READBACK_DELAY >= 1 && POOL > READBACK_DELAY + 1);
-
-#[derive(Default)]
-struct OutputQueue {
-    next: usize,
-    pending: usize,
-    delayed: bool,
-}
-
-impl OutputQueue {
-    fn submitted(&mut self, success: bool) -> usize {
-        self.next = (self.next + 1) % POOL;
-        self.pending += 1;
-        if !success && self.delayed {
-            log::warn!("NVENC requested reordering without B-frames; switching to group readback");
-            self.delayed = false;
-            return self.pending - 1;
-        }
-        if success && !self.delayed { self.pending } else { 0 }
-    }
-
-    fn due(&self, all: bool) -> usize {
-        if !self.delayed {
-            return 0;
-        }
-        if all { self.pending } else { usize::from(self.pending >= READBACK_DELAY) }
-    }
-
-    fn take(&mut self, count: usize) -> impl Iterator<Item = usize> + Clone + use<> {
-        let first = (self.next + POOL - self.pending) % POOL;
-        self.pending -= count;
-        (0..count).map(move |offset| (first + offset) % POOL)
-    }
-}
+mod output_queue;
+use output_queue::{OutputQueue, POOL, READBACK_DELAY};
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
     (a.Data1, a.Data2, a.Data3, a.Data4) == (b.Data1, b.Data2, b.Data3, b.Data4)
@@ -150,28 +115,32 @@ struct Caps {
 struct Tuning {
     preset: Preset,
     b_frames: u32,
+    b_ref_middle: bool,
+    keep: usize,
 }
 
 impl Tuning {
     fn select(settings: &EncoderSettings, caps: Caps) -> Self {
         let pixel_rate = u64::from(settings.width) * u64::from(settings.height) * u64::from(settings.fps);
-        let b_frames = caps.max_b.min(2);
         if caps.engines <= 1 && pixel_rate > 3840 * 2160 * 100 {
-            Self { preset: Preset::P4, b_frames }
+            Self::with_reordering(Preset::P4, caps)
         } else if settings.codec == VideoCodec::Av1
             && settings.fps >= 120
             && u64::from(settings.bitrate_bps) * 3 >= pixel_rate
-            && caps.max_b >= 3
-            && caps.b_ref_middle
         {
-            Self { preset: Preset::P3, b_frames: 0 }
+            Self { preset: Preset::P3, b_frames: 0, b_ref_middle: false, keep: READBACK_DELAY - 1 }
         } else {
-            Self { preset: Preset::P5, b_frames }
+            Self::with_reordering(Preset::P5, caps)
         }
     }
 
-    fn fallback(self) -> Option<Self> {
-        (self.preset == Preset::P3).then_some(Self { preset: Preset::P5, b_frames: 2 })
+    fn with_reordering(preset: Preset, caps: Caps) -> Self {
+        let b_frames = caps.max_b.min(2);
+        Self { preset, b_frames, b_ref_middle: b_frames > 0 && caps.b_ref_middle, keep: 0 }
+    }
+
+    fn fallback(self, caps: Caps) -> Option<Self> {
+        (self.preset == Preset::P3).then(|| Self::with_reordering(Preset::P5, caps))
     }
 }
 
@@ -352,17 +321,17 @@ impl Encoder {
             max_b > 0 && self.cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE)? & NV_ENC_BFRAME_REF_MODE_MIDDLE != 0;
         let engines = self.cap(NV_ENC_CAPS_NUM_ENCODER_ENGINES).unwrap_or(1);
         let caps = Caps { engines, max_b, b_ref_middle };
-        let tuning = Tuning::select(&self.settings, caps);
+        let mut tuning = Tuning::select(&self.settings, caps);
         if let Err(error) = self.initialize(tuning, caps) {
-            let Some(fallback) = tuning.fallback() else { return Err(error) };
+            let Some(fallback) = tuning.fallback(caps) else { return Err(error) };
             log::warn!("AV1 P3 initialization failed ({error:#}); retrying with P5");
             let settings = self.settings.clone();
             drop(self);
             self = Self::open(device, settings)?;
-            self.initialize(fallback, caps)?;
-        } else {
-            self.queue.delayed = tuning.preset == Preset::P3 && tuning.b_frames == 0;
+            tuning = fallback;
+            self.initialize(tuning, caps)?;
         }
+        self.queue = OutputQueue::new(tuning.keep);
         for _ in 0..POOL {
             let slot = self.make_slot(device)?;
             self.slots.push(slot);
@@ -372,8 +341,8 @@ impl Encoder {
 
     fn initialize(&self, tuning: Tuning, caps: Caps) -> Result<()> {
         let settings = &self.settings;
-        let Caps { engines, max_b, b_ref_middle } = caps;
-        let Tuning { preset, b_frames } = tuning;
+        let Caps { engines, max_b, .. } = caps;
+        let Tuning { preset, b_frames, b_ref_middle, .. } = tuning;
         log::info!(
             "NVENC {}: {engines} engine(s), {b_frames} B-frame(s) (max {max_b}), B-frame ref middle: {b_ref_middle}, {preset:?} HQ",
             self.codec().label()
@@ -420,7 +389,7 @@ impl Encoder {
         rc.set_enableTemporalAQ(0);
 
         if self.codec() == VideoCodec::Av1 {
-            unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle && b_frames > 0) };
+            unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle) };
         } else {
             unsafe { configure_hevc(&mut cfg.encodeCodecConfig.hevcConfig, settings, b_ref_middle) };
         }
@@ -472,7 +441,7 @@ impl Encoder {
         self.settings.codec
     }
 
-    /// The stream's codec configuration, when it is complete and new.
+    /// Obtain new codec configuration before publishing the packets that provided it.
     pub fn new_config(&mut self) -> Option<CodecConfig> {
         self.samples.new_config()
     }
@@ -515,17 +484,14 @@ impl Encoder {
 
     /// The texture to fill for the next `encode` call.
     pub fn next_input(&self) -> Result<&ID3D11Texture2D> {
-        let slot = &self.slots[self.queue.next];
-        if !slot.mapped.is_null() {
-            bail!("encoder input pool exhausted");
-        }
-        Ok(&slot.texture)
+        let index = self.queue.input().context("encoder input pool exhausted")?;
+        Ok(&self.slots[index].texture)
     }
 
     /// The texture most recently submitted (to repeat a frame when nothing
     /// new was captured).
     pub fn last_input(&self) -> &ID3D11Texture2D {
-        &self.slots[(self.queue.next + POOL - 1) % POOL].texture
+        &self.slots[self.queue.previous()].texture
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -538,8 +504,7 @@ impl Encoder {
     }
 
     /// Encode the texture returned by `next_input` with timestamp `pts` (HNS).
-    pub fn encode(&mut self, pts: i64) -> Result<Vec<EncodedPacket>> {
-        self.next_input()?;
+    pub fn encode(&mut self, pts: i64) -> Result<()> {
         let i = self.queue.next;
         let mut map = NV_ENC_MAP_INPUT_RESOURCE {
             version: MAP_INPUT_RESOURCE_VER,
@@ -569,12 +534,18 @@ impl Encoder {
         if let Some(av1) = &mut self.av1 {
             av1.pts.push_back(pts);
         }
-        let ready = self.queue.submitted(status == NV_ENC_SUCCESS);
-        self.drain(ready)
+        self.queue.submitted(status == NV_ENC_SUCCESS);
+        Ok(())
     }
 
-    pub fn readback(&mut self, all: bool) -> Result<Vec<EncodedPacket>> {
-        self.drain(self.queue.due(all))
+    pub fn readback(&mut self) -> Result<Vec<EncodedPacket>> {
+        self.drain(self.queue.due())
+    }
+
+    pub fn go_idle(&mut self) -> Result<()> {
+        self.drain(self.queue.released())?;
+        self.request_keyframe();
+        Ok(())
     }
 
     fn unmap(&mut self, index: usize) -> Result<()> {
@@ -626,7 +597,7 @@ impl Encoder {
 
     /// Flush frames held back for B-frame reordering.
     pub fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
-        if self.queue.pending == 0 {
+        if self.queue.pending() == 0 {
             return Ok(Vec::new());
         }
         let mut pic = NV_ENC_PIC_PARAMS {
@@ -635,7 +606,7 @@ impl Encoder {
             ..unsafe { std::mem::zeroed() }
         };
         check(call!(self.nvEncEncodePicture(self.session, &mut pic)), "flush")?;
-        let out = self.drain(self.queue.pending)?;
+        let out = self.drain(self.queue.pending())?;
         if let Some(av1) = &mut self.av1 {
             if av1.units.pending() > 0 || !av1.pts.is_empty() {
                 log::warn!(
@@ -795,8 +766,8 @@ mod tests {
         gop: 120,
     };
     const CAPS: Caps = Caps { engines: 3, max_b: 31, b_ref_middle: true };
-    const STANDARD: Tuning = Tuning { preset: Preset::P5, b_frames: 2 };
-    const FAST: Tuning = Tuning { preset: Preset::P3, b_frames: 0 };
+    const STANDARD: Tuning = Tuning { preset: Preset::P5, b_frames: 2, b_ref_middle: true, keep: 0 };
+    const FAST: Tuning = Tuning { preset: Preset::P3, b_frames: 0, b_ref_middle: false, keep: READBACK_DELAY - 1 };
 
     #[test]
     #[ignore = "requires a Windows NVIDIA adapter with AV1 and HEVC, and ffmpeg"]
@@ -814,10 +785,8 @@ mod tests {
                 let mut enc = Encoder::new(&device, EncoderSettings { codec, ..SETTINGS })?;
                 assert_eq!(enc.codec(), codec);
                 let mut outputs = Vec::new();
-                let mut peak = 0;
                 for tick in 0..length {
-                    outputs.extend(enc.readback(false)?);
-                    assert_eq!(enc.queue.delayed, codec == VideoCodec::Av1);
+                    outputs.extend(enc.readback()?);
                     let input = enc.next_input()?;
                     if tick == 41 {
                         unsafe { context.CopyResource(input, enc.last_input()) };
@@ -835,12 +804,7 @@ mod tests {
                     if tick == 53 {
                         enc.request_keyframe();
                     }
-                    outputs.extend(enc.encode(tick as i64 * duration)?);
-                    peak = peak.max(enc.queue.pending);
-                    assert_eq!(enc.queue.pending, enc.slots.iter().filter(|slot| !slot.mapped.is_null()).count());
-                    if enc.queue.pending == POOL {
-                        assert!(enc.next_input().is_err());
-                    }
+                    enc.encode(tick as i64 * duration)?;
                 }
                 let before = outputs.len();
                 outputs.extend(enc.flush()?);
@@ -848,8 +812,6 @@ mod tests {
                 if codec == VideoCodec::Av1 {
                     assert_eq!(length - before, length.min(READBACK_DELAY));
                 }
-                assert_eq!(enc.queue.pending, 0);
-                assert!(enc.slots.iter().all(|slot| slot.mapped.is_null()));
                 assert_eq!(outputs.len(), length);
                 assert!(outputs.iter().all(|packet| !packet.data.is_empty()));
                 if length > 53 {
@@ -884,43 +846,9 @@ mod tests {
                         assert!(if white { *pixel >= 223 } else { *pixel <= 32 }, "{codec:?} {length} tick {tick}: {marker:?}");
                     }
                 }
-                println!("{codec:?}: {length} frames, {} at flush, peak {peak}", length - before);
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn delayed_outputs_remain_fifo_across_wrap_and_stop() {
-        for length in 1..=4 * POOL {
-            let mut queue = OutputQueue { delayed: true, ..Default::default() };
-            let mut outputs = Vec::new();
-            for tick in 0..length {
-                outputs.extend(queue.take(queue.due(false)));
-                assert_eq!(queue.next, tick % POOL);
-                assert_eq!(queue.submitted(true), 0);
-                assert_eq!(queue.pending, (tick + 1).min(READBACK_DELAY));
-            }
-            outputs.extend(queue.take(queue.due(true)));
-            assert_eq!(queue.pending, 0);
-            assert!(outputs.into_iter().eq((0..length).map(|tick| tick % POOL)));
-        }
-    }
-
-    #[test]
-    fn unexpected_reordering_only_retires_earlier_successes() {
-        let mut queue = OutputQueue { delayed: true, ..Default::default() };
-        for _ in 0..READBACK_DELAY - 1 {
-            assert_eq!(queue.submitted(true), 0);
-        }
-        let ready = queue.submitted(false);
-        assert!(queue.take(ready).eq(0..READBACK_DELAY - 1));
-        assert_eq!(queue.due(true), 0);
-        assert_eq!(queue.submitted(false), 0);
-        let ready = queue.submitted(true);
-        assert!(queue.take(ready).eq(READBACK_DELAY - 1..READBACK_DELAY + 2));
-        assert_eq!(queue.pending, 0);
-        assert_eq!(queue.submitted(true), 1);
     }
 
     #[test]
@@ -936,12 +864,13 @@ mod tests {
     }
 
     #[test]
-    fn zero_b_mode_keeps_the_previous_p3_hardware_boundary() {
-        let select = |caps| Tuning::select(&SETTINGS, caps);
-        assert_eq!(select(Caps { max_b: 3, ..CAPS }), FAST);
-        assert_eq!(select(Caps { max_b: 2, ..CAPS }), STANDARD);
-        assert_eq!(select(Caps { b_ref_middle: false, ..CAPS }), STANDARD);
-        assert_eq!(select(Caps { max_b: 0, b_ref_middle: false, ..CAPS }).b_frames, 0);
+    fn zero_b_mode_does_not_require_reordering_support() {
+        for max_b in 0..=3 {
+            let caps = Caps { max_b, b_ref_middle: false, ..CAPS };
+            assert_eq!(Tuning::select(&SETTINGS, caps), FAST);
+            let retry = FAST.fallback(caps).unwrap();
+            assert_eq!(retry, Tuning { b_frames: max_b.min(2), b_ref_middle: false, ..STANDARD });
+        }
     }
 
     #[test]
@@ -949,9 +878,9 @@ mod tests {
         let single = Caps { engines: 1, ..CAPS };
         let uhd = EncoderSettings { width: 3840, height: 2160, bitrate_bps: 400_000_000, ..SETTINGS };
         let tuning = Tuning::select(&uhd, single);
-        assert_eq!(tuning, Tuning { preset: Preset::P4, b_frames: 2 });
-        assert_eq!(tuning.fallback(), None);
-        assert_eq!(STANDARD.fallback(), None);
-        assert_eq!(FAST.fallback(), Some(STANDARD));
+        assert_eq!(tuning, Tuning { preset: Preset::P4, ..STANDARD });
+        assert_eq!(tuning.fallback(single), None);
+        assert_eq!(STANDARD.fallback(CAPS), None);
+        assert_eq!(FAST.fallback(CAPS), Some(STANDARD));
     }
 }

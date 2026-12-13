@@ -7,7 +7,7 @@
 //! so clips play smoothly in every editor.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,7 +44,7 @@ pub const TAP_QUEUE: usize = 16_384;
 struct RecordingTap {
     sender: SyncSender<Packet>,
     first_frame: Option<i64>,
-    drain: Option<SyncSender<()>>,
+    end: Option<i64>,
 }
 
 pub struct Shared {
@@ -58,7 +58,6 @@ pub struct Shared {
     /// snapshot's packets.
     pub video: Mutex<Option<VideoParams>>,
     pub stop: AtomicBool,
-    replay_from: AtomicI64,
     /// While a full recording runs, every packet is also sent here. The
     /// queue is bounded (`TAP_QUEUE`): a writer that falls that far behind
     /// ends the recording rather than filling RAM.
@@ -77,7 +76,6 @@ impl Shared {
             ring: Mutex::new(ring),
             video: Mutex::new(None),
             stop: AtomicBool::new(false),
-            replay_from: AtomicI64::new(i64::MIN),
             tap: Mutex::new(None),
             tap_ended: Mutex::new(None),
             thumbnail: Mutex::new(None),
@@ -98,7 +96,7 @@ impl Shared {
 
     pub fn set_tap(&self, tx: SyncSender<Packet>) {
         *self.tap_ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.tap() = Some(RecordingTap { sender: tx, first_frame: None, drain: None });
+        *self.tap() = Some(RecordingTap { sender: tx, first_frame: None, end: None });
     }
 
     fn begin_recording_frame(&self, tick: i64) -> bool {
@@ -111,17 +109,14 @@ impl Shared {
         true
     }
 
-    pub fn finish_tap(&self) {
-        let (sender, drained) = std::sync::mpsc::sync_channel(1);
-        {
-            let mut guard = self.tap();
-            let Some(tap) = guard.as_mut() else { return };
-            tap.drain = Some(sender);
+    pub fn finish_tap(&self, end: i64) {
+        let mut guard = self.tap();
+        let Some(tap) = guard.as_mut() else { return };
+        if tap.first_frame.is_none() {
+            *guard = None;
+        } else {
+            tap.end = Some(end);
         }
-        if drained.recv_timeout(Duration::from_millis(500)).is_err() && self.recording() {
-            log::warn!("recording stopped before the encoder confirmed its final frames");
-        }
-        self.take_tap();
     }
 
     /// Ends the recording, if one runs: dropping the sender ends its
@@ -146,16 +141,15 @@ impl Shared {
     }
 
     pub fn paused(&self) -> bool {
-        self.replay_from.load(Ordering::Relaxed) == i64::MAX
+        self.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paused()
     }
 
     pub fn set_paused(&self, paused: bool) {
         let mut ring = self.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if paused {
-            self.replay_from.store(i64::MAX, Ordering::Relaxed);
-            ring.clear();
-        } else if self.paused() {
-            self.replay_from.store(now_hns(), Ordering::Relaxed);
+            ring.pause();
+        } else {
+            ring.resume(now_hns());
         }
     }
 
@@ -176,8 +170,13 @@ impl Shared {
     pub fn push_to(&self, packet: Packet, to_ring: bool, to_tap: bool) {
         if to_tap {
             let mut tap = self.tap();
+            let end = tap.as_ref().and_then(|target| target.end);
+            if packet.stream == StreamId::Video && end.is_some_and(|end| packet.pts >= end) {
+                *tap = None;
+            }
             let destination = tap.as_ref().filter(|target| {
-                packet.stream != StreamId::Video || target.first_frame.is_some_and(|start| packet.pts >= start)
+                target.first_frame.is_some_and(|start| packet.pts >= start)
+                    && end.is_none_or(|end| packet.pts < end)
             });
             match destination.map(|target| target.sender.try_send(packet.clone())) {
                 // The writer stopped (a write error, or the drive is nearly
@@ -192,11 +191,8 @@ impl Shared {
                 _ => {}
             }
         }
-        if to_ring && !self.paused() {
-            let mut ring = self.ring.lock().unwrap();
-            if packet.pts >= self.replay_from.load(Ordering::Relaxed) {
-                ring.push(packet);
-            }
+        if to_ring {
+            self.ring.lock().unwrap().push(packet);
         }
     }
 }
@@ -320,7 +316,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
 
     let mut encoder: Option<Encoder> = None;
     let mut thumbs = Thumbnailer::default();
-    let mut have_image = false;
+    let mut sink = VideoSink { shared, fps, have_image: false };
     let mut next_tick = now_hns();
     // Two seconds of ticks per judgement; see `crate::pacing::RateGuard`.
     let mut rate_guard = RateGuard::new(2 * fps);
@@ -387,11 +383,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         }
         thumbs.poll(&context);
         if !shared.active() {
-            if let Some(enc) = encoder.as_mut() && have_image {
-                enc.readback(true)?;
-                enc.request_keyframe();
-                have_image = false;
-            }
+            sink.go_idle(encoder.as_mut())?;
             continue;
         }
 
@@ -400,10 +392,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             if needs_new {
                 // New or changed resolution: start a fresh encoder and clear
                 // the buffer (one clip can't mix resolutions).
-                if let Some(mut old) = encoder.take() {
-                    let packets = old.flush()?;
-                    publish(shared, &mut old, fps, frame, packets);
-                }
+                sink.retire_encoder(encoder.take())?;
                 let settings = EncoderSettings {
                     codec: cfg.codec()?,
                     width: f.width & !1,
@@ -415,22 +404,11 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                 log::info!("starting encoder {}x{} @ {} fps, {} Mbps, {}", settings.width, settings.height, fps, cfg.video.bitrate_mbps, settings.codec.label());
                 let enc = Encoder::new(&device, settings.clone())?;
                 health.bump(Counter::EncoderStarts);
-                {
-                    let mut ring = shared.ring.lock().unwrap();
-                    ring.clear();
-                    // Set again when the first key frame brings the config.
-                    *shared.video.lock().unwrap() = None;
-                }
-                // A recording can't change resolution mid-file: end it.
-                if shared.end_tap("The screen resolution changed") {
-                    log::warn!("resolution changed; the recording in progress was ended");
-                }
                 encoder = Some(enc);
-                have_image = false;
             }
         }
         let Some(enc) = encoder.as_mut() else { continue };
-        readback(shared, enc, fps, frame)?;
+        sink.readback(enc)?;
         let input = enc.next_input()?;
         match latest {
             Some(f) => unsafe {
@@ -449,10 +427,10 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     };
                     context.CopySubresourceRegion(input, 0, 0, 0, 0, &f.texture, 0, Some(&region));
                 }
-                have_image = true;
+                sink.have_image = true;
                 health.bump(Counter::NewFrames);
             },
-            None if have_image => unsafe {
+            None if sink.have_image => unsafe {
                 // Nothing new on screen: repeat the previous image.
                 context.CopyResource(input, enc.last_input());
                 health.bump(Counter::Repeats);
@@ -466,46 +444,86 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         if shared.begin_recording_frame(tick) {
             enc.request_keyframe();
         }
-        let packets = enc.encode(tick)?;
-        publish(shared, enc, fps, frame, packets);
+        enc.encode(tick)?;
     }
     if let Some(mut enc) = encoder {
         let packets = enc.flush()?;
-        publish(shared, &mut enc, fps, frame, packets);
+        sink.publish(&mut enc, packets);
     }
     Ok(())
 }
 
-fn readback(shared: &Shared, enc: &mut Encoder, fps: u32, frame: i64) -> Result<()> {
-    let drain = shared.tap().as_mut().and_then(|tap| tap.drain.take());
-    let packets = enc.readback(drain.is_some())?;
-    publish(shared, enc, fps, frame, packets);
-    if let Some(done) = drain {
-        let _ = done.send(());
-    }
-    Ok(())
+struct VideoSink<'shared> {
+    shared: &'shared Shared,
+    fps: u32,
+    have_image: bool,
 }
 
-fn publish(shared: &Shared, enc: &mut Encoder, fps: u32, frame: i64, packets: Vec<EncodedPacket>) {
-    if packets.is_empty() {
-        return;
+impl VideoSink<'_> {
+    fn readback(&self, enc: &mut Encoder) -> Result<()> {
+        let packets = enc.readback()?;
+        self.publish(enc, packets);
+        Ok(())
     }
-    if let Some(config) = enc.new_config() {
-        let mut video = shared.video.lock().unwrap();
-        if video.is_some() {
-            log::warn!("the encoder sent new parameter sets mid-stream; clips include them");
+
+    fn go_idle(&mut self, encoder: Option<&mut Encoder>) -> Result<()> {
+        if let Some(enc) = encoder && std::mem::take(&mut self.have_image) {
+            enc.go_idle()?;
         }
-        let (width, height) = enc.size();
-        *video = Some(VideoParams { codec: enc.codec(), width, height, fps, config });
+        Ok(())
     }
-    for packet in packets {
-        shared.push(Packet {
+
+    fn retire_encoder(&mut self, encoder: Option<Encoder>) -> Result<()> {
+        self.have_image = false;
+        {
+            let mut ring = self.shared.ring.lock().unwrap();
+            ring.clear();
+            *self.shared.video.lock().unwrap() = None;
+        }
+        if let Some(mut enc) = encoder && self.shared.recording() {
+            for packet in enc.flush()? {
+                self.shared.push_to(self.packet(packet), false, true);
+            }
+        }
+        if self.shared.end_tap("The screen resolution changed") {
+            log::warn!("resolution changed; the recording in progress was ended");
+        }
+        Ok(())
+    }
+
+    fn packet(&self, packet: EncodedPacket) -> Packet {
+        Packet {
             stream: StreamId::Video,
             pts: packet.pts,
-            duration: frame,
+            duration: HNS_PER_SECOND / i64::from(self.fps),
             keyframe: packet.keyframe,
             data: Arc::from(packet.data),
-        });
+        }
+    }
+
+    fn publish(&self, enc: &mut Encoder, packets: Vec<EncodedPacket>) {
+        if packets.is_empty() {
+            return;
+        }
+        if let Some(config) = enc.new_config() {
+            let mut video = self.shared.video.lock().unwrap();
+            if video.is_some() {
+                log::warn!("the encoder sent new parameter sets mid-stream; clips include them");
+            }
+            let (width, height) = enc.size();
+            *video = Some(VideoParams { codec: enc.codec(), width, height, fps: self.fps, config });
+        }
+        for packet in packets {
+            self.shared.push(self.packet(packet));
+        }
+    }
+}
+
+impl Drop for VideoSink<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.shared.end_tap("Video capture crashed");
+        }
     }
 }
 
@@ -554,6 +572,67 @@ mod tests {
     }
 
     #[test]
+    fn stop_uses_exclusive_video_boundary_even_when_audio_arrives_first() {
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let (sender, receiver) = sync_channel(10);
+        shared.set_tap(sender);
+        shared.set_paused(true);
+        assert!(shared.begin_recording_frame(5));
+        shared.finish_tap(10);
+        let push = |stream, pts| shared.push(Packet {
+            stream, pts, duration: 1, keyframe: true, data: Arc::from([1]),
+        });
+        push(StreamId::Audio(0), 4);
+        push(StreamId::Audio(0), 5);
+        push(StreamId::Audio(0), 10);
+        assert!(shared.active());
+        push(StreamId::Video, 9);
+        push(StreamId::Video, 10);
+        assert!(!shared.active());
+        assert!(receiver.try_iter().map(|packet| packet.pts).eq([5, 9]));
+        assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn stop_before_first_submission_does_not_wait_for_video() {
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let (sender, receiver) = sync_channel(1);
+        shared.set_tap(sender);
+        shared.finish_tap(0);
+        assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows NVIDIA adapter supporting high-rate AV1"]
+    fn hardware_retirement_delivers_only_to_recording() -> Result<()> {
+        let (device, context) = create_device()?;
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 32 << 20));
+        let (sender, receiver) = sync_channel(32);
+        let fps = 120;
+        let frame = HNS_PER_SECOND / i64::from(fps);
+        let mut enc = Encoder::new(&device, EncoderSettings {
+            codec: VideoCodec::Av1, width: 2560, height: 1440, fps, bitrate_bps: 150_000_000, gop: fps,
+        })?;
+        let mut sink = VideoSink { shared: &shared, fps, have_image: true };
+        let pixels = vec![0xff303030u32; 2560 * 1440];
+        shared.set_tap(sender);
+        assert!(shared.begin_recording_frame(0));
+        for tick in 0..9 {
+            sink.readback(&mut enc)?;
+            unsafe { context.UpdateSubresource(enc.next_input()?, 0, None, pixels.as_ptr().cast(), 2560 * 4, 0) };
+            enc.encode(tick * frame)?;
+        }
+        assert!(shared.video.lock().unwrap().is_some());
+        assert!(shared.ring.lock().unwrap().bytes() > 0);
+        sink.retire_encoder(Some(enc))?;
+        assert!(shared.video.lock().unwrap().is_none());
+        assert_eq!(shared.ring.lock().unwrap().bytes(), 0);
+        assert!(!shared.recording());
+        assert!(receiver.try_iter().map(|packet| packet.pts).eq((0..9).map(|tick| tick * frame)));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a Windows NVIDIA adapter supporting high-rate AV1"]
     fn hardware_recording_stop_delivers_tail_and_replay_continues() -> Result<()> {
         let (device, context) = create_device()?;
@@ -565,15 +644,14 @@ mod tests {
             codec: VideoCodec::Av1, width: 2560, height: 1440, fps, bitrate_bps: 150_000_000, gop: fps,
         })?;
         let pixels = vec![0xff303030u32; 2560 * 1440];
+        let sink = VideoSink { shared: &shared, fps, have_image: true };
         let submit = |enc: &mut Encoder, tick| -> Result<()> {
-            readback(&shared, enc, fps, frame)?;
+            sink.readback(enc)?;
             unsafe { context.UpdateSubresource(enc.next_input()?, 0, None, pixels.as_ptr().cast(), 2560 * 4, 0) };
             if shared.begin_recording_frame(tick * frame) {
                 enc.request_keyframe();
             }
-            let packets = enc.encode(tick * frame)?;
-            assert!(packets.is_empty());
-            Ok(())
+            enc.encode(tick * frame)
         };
         for tick in 0..10 {
             submit(&mut enc, tick)?;
@@ -582,25 +660,18 @@ mod tests {
         for tick in 10..20 {
             submit(&mut enc, tick)?;
         }
-        std::thread::scope(|scope| -> Result<()> {
-            scope.spawn(|| shared.finish_tap());
-            let deadline = std::time::Instant::now() + Duration::from_secs(1);
-            while shared.recording() {
-                assert!(std::time::Instant::now() < deadline);
-                readback(&shared, &mut enc, fps, frame)?;
-                std::thread::yield_now();
-            }
-            Ok(())
-        })?;
-        let recorded: Vec<_> = receiver.try_iter().collect();
-        assert!(recorded.iter().map(|packet| packet.pts).eq((10..20).map(|tick| tick * frame)));
-        assert!(recorded[0].keyframe);
+        shared.finish_tap(20 * frame);
+        assert!(shared.recording());
         for tick in 20..32 {
             submit(&mut enc, tick)?;
         }
+        assert!(!shared.recording());
+        let recorded: Vec<_> = receiver.try_iter().collect();
+        assert!(recorded.iter().map(|packet| packet.pts).eq((10..20).map(|tick| tick * frame)));
+        assert!(recorded[0].keyframe);
         let packets = enc.flush()?;
         assert_eq!(packets.len(), 5);
-        publish(&shared, &mut enc, fps, frame, packets);
+        sink.publish(&mut enc, packets);
         let replay = shared.ring.lock().unwrap().clip(HNS_PER_SECOND).read().unwrap();
         assert!(replay.iter().map(|packet| packet.pts).eq((0..32).map(|tick| tick * frame)));
         Ok(())

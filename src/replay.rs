@@ -25,6 +25,7 @@ pub const RETRY_EVERY: Duration = Duration::from_secs(60);
 
 pub struct ReplayBuffer {
     mode: Mode,
+    intake: Intake,
     /// What every ring keeps, HNS.
     max_duration: i64,
     /// The RAM ring's byte cap.
@@ -37,6 +38,12 @@ pub struct ReplayBuffer {
     last_disk_try: Option<Instant>,
     /// A new disk ring is being created off the capture threads.
     retrying: bool,
+}
+
+enum Intake {
+    Open,
+    Paused,
+    From(i64),
 }
 
 enum Mode {
@@ -85,10 +92,30 @@ impl ReplayBuffer {
     }
 
     fn with(mode: Mode, max_duration: i64, ram_limit: usize, disk_wanted: bool) -> Self {
-        Self { mode, max_duration, ram_limit, disk_wanted, notice: None, last_disk_try: None, retrying: false }
+        Self { mode, intake: Intake::Open, max_duration, ram_limit, disk_wanted, notice: None, last_disk_try: None, retrying: false }
+    }
+
+    pub fn paused(&self) -> bool {
+        matches!(self.intake, Intake::Paused)
+    }
+
+    pub fn pause(&mut self) {
+        self.intake = Intake::Paused;
+        self.clear();
+    }
+
+    pub fn resume(&mut self, at: i64) {
+        if self.paused() {
+            self.intake = Intake::From(at);
+        }
     }
 
     pub fn push(&mut self, packet: Packet) {
+        match self.intake {
+            Intake::Paused => return,
+            Intake::From(start) if packet.pts < start => return,
+            _ => {}
+        }
         match &mut self.mode {
             Mode::Memory(ring) => ring.push(packet),
             Mode::Disk(disk) => {

@@ -730,7 +730,7 @@ impl App {
     fn stop_recording(&mut self) -> Option<Result<Saved>> {
         let r = self.recording.take()?;
         if let Some(engine) = &self.engine {
-            engine.shared.finish_tap();
+            engine.shared.finish_tap(super::clock::now_hns());
         }
         // Finishing writes the moov table; this takes well under a second
         // even for long recordings, so joining here is fine.
