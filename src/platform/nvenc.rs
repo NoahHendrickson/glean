@@ -135,48 +135,40 @@ struct RateParams {
     target_quality: Option<u8>,
 }
 
-/// How long peak mode may run at the ceiling, in seconds of the ceiling.
-const PEAK_VBV_SECONDS: u32 = 2;
-
-/// `seconds` of `bps`, in bits, saturating at what NVENC can take.
-fn seconds_at(bps: u32, seconds: u32) -> u32 {
-    bps.saturating_mul(seconds)
-}
-
 /// Picks the rate-control numbers for `rate` at `settings`' ceiling.
+///
+/// The bitrate the user sets is a ceiling in every mode, not a target to
+/// overshoot. With `maxBitRate` and a one-second VBV buffer at that rate,
+/// no second of video is much bigger than the setting allows (measured on
+/// an RTX 5090: at most 3% over with AV1, 15% with HEVC on a cut from a
+/// still picture to full-screen detail), so the replay buffer, sized for
+/// the ceiling plus 25%, holds in every mode.
 fn rate_params(settings: &EncoderSettings, rate: RateControl) -> RateParams {
     let ceiling = settings.bitrate_bps;
+    let flat = RateParams {
+        average_bps: ceiling,
+        max_bps: ceiling,
+        vbv_bits: ceiling, // one second
+        vbv_initial_bits: ceiling,
+        target_quality: None,
+    };
     match rate {
-        // The bitrate the user sets is a ceiling, not a target to
-        // overshoot: busy scenes run at it, and easy ones (the desktop) use
-        // less. With a one-second VBV buffer at that rate, no second of
-        // video is bigger than the setting allows.
-        RateControl::Flat => RateParams {
-            average_bps: ceiling,
-            max_bps: ceiling,
-            vbv_bits: ceiling,
-            vbv_initial_bits: ceiling,
-            target_quality: None,
-        },
+        // Busy scenes run at the ceiling, and easy ones (the desktop) use less.
+        RateControl::Flat => flat,
+        // NVENC's VBR keeps the average over the whole run, not over the
+        // VBV window: after easy scenes it spends what they saved at up to
+        // the ceiling, then settles to the average. A bigger VBV buffer
+        // (tried 0.1 to 4 s) made no measurable difference, so it stays at
+        // the flat mode's one second, the tightest bound on a burst.
         RateControl::Peak { average_mbps } => {
-            let window = seconds_at(ceiling, PEAK_VBV_SECONDS);
-            RateParams {
-                average_bps: average_mbps.saturating_mul(1_000_000).min(ceiling),
-                max_bps: ceiling,
-                vbv_bits: window,
-                vbv_initial_bits: window,
-                target_quality: None,
-            }
+            RateParams { average_bps: average_mbps.saturating_mul(1_000_000).min(ceiling), ..flat }
         }
+        // Constant quality, capped at the ceiling. As FFmpeg does, no
+        // average: only the target and the max apply. (An average at the
+        // ceiling, or an automatic VBV size, measured identical.)
         RateControl::Quality { level } => {
             let max = if settings.codec == VideoCodec::Hevc { 51 } else { 63 };
-            RateParams {
-                average_bps: 0,
-                max_bps: ceiling,
-                vbv_bits: ceiling,
-                vbv_initial_bits: ceiling,
-                target_quality: Some(level.clamp(1, max) as u8),
-            }
+            RateParams { average_bps: 0, target_quality: Some(level.clamp(1, max) as u8), ..flat }
         }
     }
 }
@@ -339,7 +331,8 @@ impl Encoder {
         match enc.start(device) {
             Err(error) if settings.codec == VideoCodec::Av1 => {
                 log::warn!("AV1 encoder failed to start ({error:#}); using HEVC instead");
-                Self::open(device, EncoderSettings { codec: VideoCodec::Hevc, ..settings })?.start(device)
+                let rate_control = settings.rate_control.for_hevc_fallback();
+                Self::open(device, EncoderSettings { codec: VideoCodec::Hevc, rate_control, ..settings })?.start(device)
             }
             result => result,
         }
@@ -419,12 +412,14 @@ impl Encoder {
         let Caps { engines, max_b, .. } = caps;
         let Tuning { preset, b_frames, b_ref_middle, rate, .. } = tuning;
         let params = rate_params(settings, rate);
-        #[cfg(test)]
-        let params = experiment::apply(params);
         log::info!(
-            "NVENC {}: {engines} engine(s), {b_frames} B-frame(s) (max {max_b}), B-frame ref middle: {b_ref_middle}, {preset:?} HQ,              {rate} rate control (average {} Mbps, max {} Mbps, VBV {:.1} s at max{})",
+            "NVENC {}: {engines} engine(s), {b_frames} B-frame(s) (max {max_b}), B-frame ref middle: {b_ref_middle}, {preset:?} HQ, \
+             {rate} rate control (average {} Mbps, max {} Mbps, VBV {:.1} s at max{})",
             self.codec().label(),
-            params.average_bps / 1_000_000,
+            match params.average_bps {
+                0 => "auto".to_string(),
+                bps => (bps / 1_000_000).to_string(),
+            },
             params.max_bps / 1_000_000,
             f64::from(params.vbv_bits) / f64::from(params.max_bps.max(1)),
             params.target_quality.map(|q| format!(", target quality {q}")).unwrap_or_default(),
@@ -836,22 +831,6 @@ fn load_api() -> Result<NV_ENCODE_API_FUNCTION_LIST> {
 }
 
 #[cfg(test)]
-mod experiment {
-    // TEMPORARY: GLEAN_RC_EXP="avg,max,vbv,init,tq" overrides (empty = keep).
-    pub fn apply(mut p: super::RateParams) -> super::RateParams {
-        let Ok(v) = std::env::var("GLEAN_RC_EXP") else { return p };
-        let f: Vec<&str> = v.split(',').collect();
-        let g = |i: usize| f.get(i).filter(|x| !x.is_empty()).map(|x| x.parse::<u32>().unwrap());
-        if let Some(x) = g(0) { p.average_bps = x }
-        if let Some(x) = g(1) { p.max_bps = x }
-        if let Some(x) = g(2) { p.vbv_bits = x }
-        if let Some(x) = g(3) { p.vbv_initial_bits = x }
-        if let Some(x) = g(4) { p.target_quality = Some(x as u8) }
-        p
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -951,6 +930,229 @@ mod tests {
         Ok(())
     }
 
+    /// One encode of an easy stretch (a still picture with a small counter)
+    /// followed by a hard one (a full-screen zone plate whose rings and
+    /// centre move every frame: fine detail no motion search can predict).
+    struct SceneRun {
+        /// Mbps over the easy and hard stretches, each without its first
+        /// second (start-up and the cut).
+        easy_mbps: f64,
+        hard_mbps: f64,
+        /// The largest one-second (fps-frame) window anywhere in the run.
+        worst_second_mbps: f64,
+    }
+
+    const SCENE_SECONDS: usize = 4;
+
+    fn encode_scenes(
+        device: &ID3D11Device,
+        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        settings: EncoderSettings,
+    ) -> Result<SceneRun> {
+        use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
+        use crate::mux::{Clip, write_mp4};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let (w, h, fps) = (settings.width as usize, settings.height as usize, settings.fps as usize);
+        let codec = settings.codec;
+        let duration = HNS_PER_SECOND / settings.fps as i64;
+        let easy_frames = SCENE_SECONDS * fps;
+        let frames = 2 * easy_frames;
+        let wave: Vec<u32> =
+            (0..256).map(|i| (127.5 + 127.5 * (i as f64 * std::f64::consts::TAU / 256.0).sin()) as u32).collect();
+        let mut pixels = vec![0xff505050u32; w * h];
+        let mut enc = Encoder::new(device, settings)?;
+        assert_eq!(enc.codec(), codec);
+        let mut outputs = Vec::new();
+        for tick in 0..frames {
+            outputs.extend(enc.readback()?);
+            if tick < easy_frames {
+                // Easy: the same grey picture, a 64x8 counter in the corner.
+                for row in pixels.chunks_exact_mut(w).take(8) {
+                    for bit in 0..8 {
+                        row[bit * 8..(bit + 1) * 8].fill(if tick & (1 << bit) == 0 { 0xff000000 } else { 0xffffffff });
+                    }
+                }
+            } else {
+                let t = tick as f64 / fps as f64;
+                let (cx, cy) = (w as f64 * (0.5 + 0.3 * (t * 1.7).cos()), h as f64 * (0.5 + 0.3 * (t * 2.3).sin()));
+                let xx: Vec<u64> = (0..w).map(|x| ((x as f64 - cx).powi(2)) as u64).collect();
+                let yy: Vec<u64> = (0..h).map(|y| ((y as f64 - cy).powi(2)) as u64).collect();
+                let phase = (tick * 23) as u64;
+                for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let r = (xx[x] + yy[y]) >> 6;
+                        let at = |shift: u64| wave[((r >> shift).wrapping_add(phase) & 0xff) as usize];
+                        *pixel = 0xff000000 | at(0) << 16 | at(1) << 8 | at(2);
+                    }
+                }
+            }
+            let input = enc.next_input()?;
+            unsafe { context.UpdateSubresource(input, 0, None, pixels.as_ptr().cast(), w as u32 * 4, 0) };
+            enc.encode(tick as i64 * duration)?;
+        }
+        outputs.extend(enc.flush()?);
+        assert_eq!(outputs.len(), frames);
+
+        let mut bytes = vec![0usize; frames];
+        for packet in &outputs {
+            bytes[(packet.pts / duration) as usize] += packet.data.len();
+        }
+        let mbps = |range: std::ops::Range<usize>| {
+            bytes[range.clone()].iter().sum::<usize>() as f64 * 8.0 / 1e6 / (range.len() as f64 / fps as f64)
+        };
+        let half = easy_frames;
+        let run = SceneRun {
+            easy_mbps: mbps(fps..half),
+            hard_mbps: mbps(half + fps..frames),
+            worst_second_mbps: (0..=frames - fps).map(|start| mbps(start..start + fps)).fold(0.0, f64::max),
+        };
+
+        let video = VideoParams {
+            codec,
+            width: w as u32,
+            height: h as u32,
+            fps: fps as u32,
+            config: enc.new_config().context("missing codec config")?,
+        };
+        let packets: Vec<_> = outputs
+            .into_iter()
+            .map(|packet| Packet {
+                stream: StreamId::Video,
+                pts: packet.pts,
+                duration,
+                data: packet.data.into(),
+                keyframe: packet.keyframe,
+            })
+            .collect();
+        let mut mp4 = Vec::new();
+        write_mp4(&mut mp4, &Clip { video: &video, audio: &[], packets: &packets })?;
+        let mut decoder = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-xerror", "-i", "pipe:0", "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough",
+                "-f", "rawvideo", "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = decoder.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&mp4));
+        let decoded = decoder.wait_with_output()?;
+        writer.join().unwrap()?;
+        assert!(decoded.status.success(), "{codec:?} output doesn't decode");
+        assert_eq!(decoded.stdout.len(), frames, "{codec:?} decoded frame count");
+        Ok(run)
+    }
+
+    /// Encodes an easy stretch then a hard one in every rate-control mode
+    /// at 1440p120 with a 300 Mbps ceiling, and prints the Mbps of each
+    /// (run with `--nocapture` to see the table).
+    #[test]
+    #[ignore = "requires a Windows NVIDIA adapter with AV1 and HEVC, and ffmpeg"]
+    fn hardware_rate_control_follows_the_scene() -> Result<()> {
+        let (device, context) = crate::platform::video::create_device()?;
+        let ceiling_mbps = 300;
+        let base = EncoderSettings { bitrate_bps: ceiling_mbps * 1_000_000, ..SETTINGS };
+        let ceiling = f64::from(ceiling_mbps);
+        let mut quality_hard = Vec::new();
+        let modes = [
+            (VideoCodec::Av1, RateControl::Flat),
+            (VideoCodec::Av1, RateControl::Peak { average_mbps: ceiling_mbps / 2 }),
+            (VideoCodec::Av1, RateControl::Quality { level: 15 }),
+            (VideoCodec::Av1, RateControl::Quality { level: 20 }),
+            (VideoCodec::Av1, RateControl::Quality { level: RateControl::default_quality(VideoCodec::Av1) }),
+            (VideoCodec::Av1, RateControl::Quality { level: 30 }),
+            (VideoCodec::Av1, RateControl::Quality { level: 40 }),
+            (VideoCodec::Hevc, RateControl::Flat),
+            (VideoCodec::Hevc, RateControl::Peak { average_mbps: ceiling_mbps / 2 }),
+            (VideoCodec::Hevc, RateControl::Quality { level: RateControl::default_quality(VideoCodec::Hevc) }),
+        ];
+        println!("codec | mode | easy Mbps | hard Mbps | worst second Mbps");
+        for (codec, rate_control) in modes {
+            let run = encode_scenes(&device, &context, EncoderSettings { codec, rate_control, ..base.clone() })?;
+            println!(
+                "{} | {rate_control} | {:.1} | {:.1} | {:.1}",
+                codec.label(),
+                run.easy_mbps,
+                run.hard_mbps,
+                run.worst_second_mbps
+            );
+            let what = format!("{codec:?} {rate_control}");
+            // The easy stretch costs far less than the hard one...
+            assert!(run.easy_mbps * 5.0 < run.hard_mbps, "{what}: easy {:.1}, hard {:.1}", run.easy_mbps, run.hard_mbps);
+            // ...and no second goes past the ceiling by more than the replay
+            // buffer's 25% margin.
+            assert!(run.worst_second_mbps <= ceiling * 1.25, "{what}: a second at {:.1} Mbps", run.worst_second_mbps);
+            match rate_control {
+                // The hard stretch is hard enough to need the whole ceiling.
+                RateControl::Flat => assert!(run.hard_mbps >= ceiling * 0.9, "{what}: hard {:.1}", run.hard_mbps),
+                // Peak climbs above its average in the hard stretch.
+                RateControl::Peak { average_mbps } => assert!(run.hard_mbps > f64::from(average_mbps), "{what}"),
+                RateControl::Quality { .. } if codec == VideoCodec::Av1 => quality_hard.push(run.hard_mbps),
+                RateControl::Quality { .. } => {}
+            }
+        }
+        // A coarser quality level never costs more.
+        assert!(quality_hard.windows(2).all(|pair| pair[1] <= pair[0] * 1.05), "{quality_hard:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn flat_rate_control_is_unchanged() {
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            for bitrate_bps in [1_000_000, 150_000_000, 1_000_000_000] {
+                let settings = EncoderSettings { codec, bitrate_bps, ..SETTINGS };
+                let flat = RateParams {
+                    average_bps: bitrate_bps,
+                    max_bps: bitrate_bps,
+                    vbv_bits: bitrate_bps,
+                    vbv_initial_bits: bitrate_bps,
+                    target_quality: None,
+                };
+                assert_eq!(rate_params(&settings, RateControl::Flat), flat);
+            }
+        }
+    }
+
+    #[test]
+    fn variable_modes_keep_the_ceiling_as_max() {
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            let settings = EncoderSettings { codec, bitrate_bps: 300_000_000, ..SETTINGS };
+            let flat = rate_params(&settings, RateControl::Flat);
+            let peak = rate_params(&settings, RateControl::Peak { average_mbps: 150 });
+            assert_eq!(peak, RateParams { average_bps: 150_000_000, ..flat });
+            let top = rate_params(&settings, RateControl::Peak { average_mbps: 300 });
+            assert_eq!(top, flat);
+
+            let quality = rate_params(&settings, RateControl::Quality { level: 30 });
+            assert_eq!(quality, RateParams { average_bps: 0, target_quality: Some(30), ..flat });
+            // AV1's scale goes to 63, HEVC's to 51: a level from an AV1
+            // setting is clamped if the GPU falls back to HEVC.
+            let finest = rate_params(&settings, RateControl::Quality { level: 63 }).target_quality;
+            assert_eq!(finest, Some(if codec == VideoCodec::Hevc { 51 } else { 63 }));
+        }
+    }
+
+    #[test]
+    fn refused_rate_control_falls_back_to_flat_before_p5() {
+        let quality = RateControl::Quality { level: 30 };
+        let settings = EncoderSettings { rate_control: quality, ..SETTINGS };
+        let first = Tuning::select(&settings, CAPS);
+        assert_eq!(first, Tuning { rate: quality, ..FAST });
+        // The fast path survives a refused mode...
+        let second = first.fallback(CAPS).unwrap();
+        assert_eq!(second, FAST);
+        // ...and only then is P3 itself given up.
+        assert_eq!(second.fallback(CAPS), Some(STANDARD));
+        assert_eq!(STANDARD.fallback(CAPS), None);
+        let peak = RateControl::Peak { average_mbps: 75 };
+        let hevc = EncoderSettings { codec: VideoCodec::Hevc, rate_control: peak, ..SETTINGS };
+        let first = Tuning::select(&hevc, CAPS);
+        assert_eq!(first, Tuning { rate: peak, ..STANDARD });
+        assert_eq!(first.fallback(CAPS), Some(STANDARD));
+    }
+
     #[test]
     fn high_rate_requires_av1_and_at_least_one_bit_per_three_pixels() {
         let select = |settings| Tuning::select(&settings, CAPS);
@@ -982,166 +1184,5 @@ mod tests {
         assert_eq!(tuning.fallback(single), None);
         assert_eq!(STANDARD.fallback(CAPS), None);
         assert_eq!(FAST.fallback(CAPS), Some(STANDARD));
-    }
-
-    /// Bits per one-second stretch of a synthetic recording: an easy,
-    /// almost still desktop, then a hard scene (fine detail panning fast
-    /// under fresh grain every frame).
-    struct Measured {
-        easy_mbps: f64,
-        hard_mbps: f64,
-        /// The largest one-second window anywhere, in Mbps.
-        peak_window_mbps: f64,
-        /// Mbps of each second, in order.
-        seconds: Vec<f64>,
-    }
-
-    const EASY_SECONDS: usize = 3;
-    const HARD_SECONDS: usize = 6;
-
-    struct Scene {
-        width: usize,
-        height: usize,
-        detail: Vec<u32>,
-        grain: Vec<Vec<u32>>,
-        desktop: Vec<u32>,
-    }
-
-    const PAN: usize = 256;
-
-    impl Scene {
-        fn new(width: usize, height: usize, grain_mask: u32) -> Self {
-            let mut state = 0x9e3779b97f4a7c15u64;
-            let mut next = move || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
-            let (w, h) = (width + PAN, height + PAN);
-            // Fine detail: noise blurred over two pixels, like foliage or gravel.
-            let raw: Vec<u32> = (0..w * h).map(|_| next() as u32).collect();
-            let detail = (0..w * h)
-                .map(|i| {
-                    let j = if i % w + 1 < w { i + 1 } else { i };
-                    let k = if i + w < w * h { i + w } else { i };
-                    let mut px = 0xff000000u32;
-                    for shift in [0, 8, 16] {
-                        let c = |v: u32| (v >> shift) & 0xff;
-                        px |= ((c(raw[i]) * 2 + c(raw[j]) + c(raw[k])) / 4) << shift;
-                    }
-                    px
-                })
-                .collect();
-            let grain = (0..7).map(|_| (0..width * height).map(|_| next() as u32 & grain_mask).collect()).collect();
-            let desktop = (0..width * height)
-                .map(|i| {
-                    let (x, y) = (i % width, i / width);
-                    if y < 40 { 0xff202020 } else if (x / 160 + y / 90) % 5 == 0 { 0xffd0d0d0 } else { 0xff3a5f8a }
-                })
-                .collect();
-            Self { width, height, detail, grain, desktop }
-        }
-
-        fn easy(&self, tick: usize, out: &mut [u32]) {
-            out.copy_from_slice(&self.desktop);
-            // A blinking cursor: the screen is almost, not entirely, still.
-            if tick / 60 % 2 == 0 {
-                for row in out.chunks_exact_mut(self.width).skip(600).take(20) {
-                    row[1200..1202].fill(0xffffffff);
-                }
-            }
-        }
-
-        fn hard(&self, tick: usize, out: &mut [u32]) {
-            let w = self.width + PAN;
-            let (dx, dy) = (tick * 7 % PAN, tick * 3 % PAN);
-            let grain = &self.grain[tick % self.grain.len()];
-            for (y, row) in out.chunks_exact_mut(self.width).enumerate() {
-                let src = &self.detail[(y + dy) * w + dx..][..self.width];
-                let g = &grain[y * self.width..][..self.width];
-                for ((o, s), g) in row.iter_mut().zip(src).zip(g) {
-                    *o = s ^ g;
-                }
-            }
-        }
-    }
-
-    fn measure(device: &ID3D11Device, context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext, scene: &Scene, settings: EncoderSettings) -> Result<Measured> {
-        use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
-        use crate::mux::{Clip, write_mp4};
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let fps = settings.fps as usize;
-        let duration = HNS_PER_SECOND / settings.fps as i64;
-        let mut enc = Encoder::new(device, settings.clone())?;
-        assert_eq!(enc.codec(), settings.codec);
-        let mut pixels = vec![0u32; scene.width * scene.height];
-        let total = (EASY_SECONDS + HARD_SECONDS) * fps;
-        let mut outputs = Vec::new();
-        for tick in 0..total {
-            outputs.extend(enc.readback()?);
-            if tick < EASY_SECONDS * fps { scene.easy(tick, &mut pixels) } else { scene.hard(tick, &mut pixels) }
-            let input = enc.next_input()?;
-            unsafe { context.UpdateSubresource(input, 0, None, pixels.as_ptr().cast(), scene.width as u32 * 4, 0) };
-            enc.encode(tick as i64 * duration)?;
-        }
-        outputs.extend(enc.flush()?);
-        assert_eq!(outputs.len(), total);
-        let mut bytes = vec![0usize; total];
-        for packet in &outputs {
-            bytes[(packet.pts / duration) as usize] += packet.data.len();
-        }
-        let mbps = |frames: &[usize]| frames.iter().sum::<usize>() as f64 * 8.0 / (frames.len() as f64 / fps as f64) / 1e6;
-        let seconds = bytes.chunks(fps).map(mbps).collect();
-        let peak_window_mbps = bytes.windows(fps).map(mbps).fold(0.0, f64::max);
-        // The first second of each stretch settles; measure the rest.
-        let easy_mbps = mbps(&bytes[fps..EASY_SECONDS * fps]);
-        let hard_mbps = mbps(&bytes[(EASY_SECONDS + 1) * fps..]);
-
-        let video = VideoParams {
-            codec: settings.codec, width: settings.width, height: settings.height, fps: settings.fps,
-            config: enc.new_config().context("missing codec config")?,
-        };
-        let packets: Vec<_> = outputs.into_iter().map(|packet| Packet {
-            stream: StreamId::Video, pts: packet.pts, duration, data: packet.data.into(), keyframe: packet.keyframe,
-        }).collect();
-        let mut mp4 = Vec::new();
-        write_mp4(&mut mp4, &Clip { video: &video, audio: &[], packets: &packets })?;
-        let mut decoder = Command::new("ffmpeg").args([
-            "-v", "error", "-xerror", "-i", "pipe:0", "-vf", "scale=8:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
-        ]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let mut stdin = decoder.stdin.take().unwrap();
-        let writer = std::thread::spawn(move || stdin.write_all(&mp4));
-        let decoded = decoder.wait_with_output()?;
-        writer.join().unwrap()?;
-        assert!(decoded.status.success(), "{:?} {}: decode failed", settings.codec, settings.rate_control);
-        assert_eq!(decoded.stdout.len(), total * 8, "{:?} {}: decoded frames", settings.codec, settings.rate_control);
-        Ok(Measured { easy_mbps, hard_mbps, peak_window_mbps, seconds })
-    }
-
-    #[test]
-    #[ignore = "exploration"]
-    fn hardware_explore() -> Result<()> {
-        let (device, context) = crate::platform::video::create_device()?;
-        let grain = u32::from_str_radix(&std::env::var("GRAIN").unwrap_or("0f0f0f".into()), 16)?;
-        let scene = Scene::new(2560, 1440, grain);
-        let codec = if std::env::var("HEVC").is_ok() { VideoCodec::Hevc } else { VideoCodec::Av1 };
-        let mode = std::env::var("MODE").unwrap_or("flat".into());
-        let ceiling: u32 = std::env::var("CEIL").map(|v| v.parse().unwrap()).unwrap_or(300);
-        let rate_control = match mode.as_str() {
-            "flat" => RateControl::Flat,
-            "peak" => RateControl::Peak { average_mbps: std::env::var("AVG").map(|v| v.parse().unwrap()).unwrap_or(ceiling / 2) },
-            q => RateControl::Quality { level: q.parse()? },
-        };
-        let settings = EncoderSettings { codec, width: 2560, height: 1440, fps: 120, bitrate_bps: ceiling * 1_000_000, rate_control, gop: 120 };
-        let m = measure(&device, &context, &scene, settings)?;
-        println!(
-            "RESULT {codec:?} {mode} exp={:?}: easy {:.1} hard {:.1} peak1s {:.1} seconds {:?}",
-            std::env::var("GLEAN_RC_EXP").ok(), m.easy_mbps, m.hard_mbps, m.peak_window_mbps,
-            m.seconds.iter().map(|s| s.round() as i64).collect::<Vec<_>>()
-        );
-        Ok(())
     }
 }

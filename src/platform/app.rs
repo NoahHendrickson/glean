@@ -396,12 +396,13 @@ impl App {
         if let Some(engine) = &self.engine {
             engine.retry_disk(&self.write_stats);
         }
-        if self.last_health.elapsed() >= HEALTH_EVERY {
+        let interval = self.last_health.elapsed();
+        if interval >= HEALTH_EVERY {
             self.last_health = Instant::now();
             let buffer = self.buffer_mode();
             if let Some(engine) = &mut self.engine {
                 let counts = engine.shared.health.counts();
-                log::info!("{}", counts.since(&engine.last_counts).summary(&buffer));
+                log::info!("{}", counts.since(&engine.last_counts).summary(&buffer, interval.as_secs_f64()));
                 engine.last_counts = counts;
             }
         }

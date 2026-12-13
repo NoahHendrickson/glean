@@ -34,6 +34,8 @@ pub enum Counter {
     EncoderStarts,
     /// Times the video pipeline stopped on an error and was restarted.
     PipelineRestarts,
+    /// Bytes of encoded video handed on (to the replay buffer, a recording).
+    VideoBytes,
     /// Audio buffers that arrived after their place was filled, so some or
     /// all of their samples were dropped.
     AudioLate,
@@ -44,7 +46,7 @@ pub enum Counter {
 }
 
 impl Counter {
-    const COUNT: usize = 10;
+    const COUNT: usize = 11;
 }
 
 /// A snapshot of every counter.
@@ -99,18 +101,20 @@ impl Counts {
         Counts(std::array::from_fn(|i| self.0[i].saturating_sub(earlier.0[i])))
     }
 
-    /// The log line for one interval, with where the buffer is.
-    pub fn summary(&self, buffer: &str) -> String {
+    /// The log line for an interval `seconds` long, with where the buffer
+    /// is.
+    pub fn summary(&self, buffer: &str, seconds: f64) -> String {
         use Counter::*;
         let c = |k| self.get(k);
         format!(
-            "health: video {} ticks ({} new frames, {} repeats, {} late, {} skips), {} encoder starts, \
-             {} pipeline restarts; audio {} late buffers, {} drift fixes, {} captures lost; buffer {buffer}",
+            "health: video {} ticks ({} new frames, {} repeats, {} late, {} skips), {:.1} Mbps encoded, \
+             {} encoder starts, {} pipeline restarts; audio {} late buffers, {} drift fixes, {} captures lost; buffer {buffer}",
             c(Ticks),
             c(NewFrames),
             c(Repeats),
             c(LateTicks),
             c(Skips),
+            c(VideoBytes) as f64 * 8.0 / 1e6 / seconds.max(1e-3),
             c(EncoderStarts),
             c(PipelineRestarts),
             c(AudioLate),
@@ -132,12 +136,14 @@ mod tests {
         let first = h.counts();
         h.add(Counter::Ticks, 119);
         h.bump(Counter::PipelineRestarts);
+        h.add(Counter::VideoBytes, 750_000_000);
         let d = h.counts().since(&first);
         assert_eq!(d.get(Counter::Ticks), 119);
         assert_eq!(d.get(Counter::NewFrames), 0);
         assert_eq!(d.get(Counter::PipelineRestarts), 1);
-        let line = d.summary("on the SSD");
+        let line = d.summary("on the SSD", 60.0);
         assert!(line.starts_with("health: video 119 ticks (0 new frames"), "{line}");
+        assert!(line.contains("0 skips), 100.0 Mbps encoded, 0 encoder starts"), "{line}");
         assert!(line.contains("1 pipeline restarts"), "{line}");
         assert!(line.ends_with("buffer on the SSD"), "{line}");
     }

@@ -562,6 +562,7 @@ impl<'shared> VideoSink<'shared> {
             *video = Some(VideoParams { codec: enc.codec(), width, height, fps: self.fps, config });
         }
         for packet in packets {
+            self.shared.health.add(Counter::VideoBytes, packet.data.len() as u64);
             self.shared.push(self.packet(packet));
         }
     }

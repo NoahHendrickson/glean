@@ -1177,7 +1177,11 @@ impl Panel {
                     }
                 }
             }
-            Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
+            Id::BitrateDown => self.edit(|c| {
+                c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false);
+                // A peak-mode average can't stay above the new ceiling.
+                c.video.average_mbps = c.video.average_mbps.map(|a| a.min(c.video.bitrate_mbps));
+            }),
             Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
             // A length being typed is dropped (a click commits it first;
             // see `mouse_down`), then the saved one steps.
@@ -1469,6 +1473,22 @@ mod tests {
 
     fn sends_settings(effects: &[Effect]) -> bool {
         effects.iter().any(|e| matches!(e, Effect::Send(Action::ApplySettings(_))))
+    }
+
+    #[test]
+    fn lowering_the_ceiling_keeps_a_peak_average_valid() {
+        let cfg = Config::from_toml("[video]
+bitrate_mbps = 160
+rate_control = \"peak\"
+average_mbps = 155
+").unwrap();
+        let mut p = panel(cfg);
+        p.activate(Id::BitrateDown);
+        let draft = p.draft.as_ref().unwrap();
+        assert_eq!((draft.video.bitrate_mbps, draft.video.average_mbps), (150, Some(150)));
+        assert!(draft.validate().is_ok());
+        p.activate(Id::BitrateUp);
+        assert_eq!(p.draft.as_ref().unwrap().video.average_mbps, Some(150));
     }
 
     #[test]
