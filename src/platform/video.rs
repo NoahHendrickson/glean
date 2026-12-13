@@ -399,9 +399,18 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     height: f.height & !1,
                     fps,
                     bitrate_bps: cfg.video.bitrate_mbps * 1_000_000,
+                    rate_control: cfg.rate_control()?,
                     gop: fps, // a keyframe every second
                 };
-                log::info!("starting encoder {}x{} @ {} fps, {} Mbps, {}", settings.width, settings.height, fps, cfg.video.bitrate_mbps, settings.codec.label());
+                log::info!(
+                    "starting encoder {}x{} @ {} fps, {} Mbps ceiling, {} rate control, {}",
+                    settings.width,
+                    settings.height,
+                    fps,
+                    cfg.video.bitrate_mbps,
+                    settings.rate_control,
+                    settings.codec.label()
+                );
                 let enc = Encoder::new(&device, settings.clone())?;
                 health.bump(Counter::EncoderStarts);
                 encoder = Some(enc);
@@ -569,6 +578,7 @@ impl Drop for VideoSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RateControl;
     use crate::media::VideoCodec;
     use std::sync::mpsc::sync_channel;
 
@@ -653,7 +663,7 @@ mod tests {
         let fps = 120;
         let frame = HNS_PER_SECOND / i64::from(fps);
         let mut enc = Encoder::new(&device, EncoderSettings {
-            codec: VideoCodec::Av1, width: 2560, height: 1440, fps, bitrate_bps: 150_000_000, gop: fps,
+            codec: VideoCodec::Av1, width: 2560, height: 1440, fps, bitrate_bps: 150_000_000, rate_control: RateControl::Flat, gop: fps,
         })?;
         let mut sink = VideoSink::new(&shared, fps);
         let pixels = vec![0xff303030u32; 2560 * 1440];
@@ -686,7 +696,7 @@ mod tests {
                 let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 32 << 20));
                 let (sender, receiver) = sync_channel(32);
                 let mut enc = Encoder::new(&device, EncoderSettings {
-                    codec, width: 2560, height: 1440, fps, bitrate_bps: mbps * 1_000_000, gop: fps,
+                    codec, width: 2560, height: 1440, fps, bitrate_bps: mbps * 1_000_000, rate_control: RateControl::Flat, gop: fps,
                 })?;
                 assert_eq!(enc.codec(), codec);
                 let mut sink = VideoSink::new(&shared, fps);

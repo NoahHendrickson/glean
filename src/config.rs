@@ -30,8 +30,22 @@ pub struct VideoConfig {
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
-    /// Target bitrate in megabits per second.
+    /// Bitrate ceiling in megabits per second. With the default
+    /// `rate_control` ("flat") busy scenes run at it; every mode stays
+    /// under it.
     pub bitrate_mbps: u32,
+    /// How the bitrate follows the picture: "flat" (the default), "peak" or
+    /// "quality". See `RateControl`.
+    #[serde(skip_serializing_if = "is_flat")]
+    pub rate_control: String,
+    /// The quality level for `rate_control = "quality"`: 1-63 for AV1,
+    /// 1-51 for HEVC, lower is finer. Unset means `DEFAULT_QUALITY`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u32>,
+    /// The average for `rate_control = "peak"`, in Mbps, at most
+    /// `bitrate_mbps`. Unset means half the ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub average_mbps: Option<u32>,
     /// The retired `ten_bit` setting (video is always 8-bit, like NVIDIA's
     /// SDR capture). Settings files from 0.3.7 and earlier have the key,
     /// so it is still read, and ignored; it is never written back.
@@ -55,6 +69,41 @@ pub struct ReplayConfig {
     /// automatic: enough for `seconds` at this bitrate. Either way the
     /// buffer never uses more than half of the PC's memory.
     pub max_ram_mb: u32,
+}
+
+fn is_flat(rate_control: &str) -> bool {
+    rate_control == RateControl::FLAT
+}
+
+/// How the encoder spends bits (`video.rate_control`). In every mode
+/// `video.bitrate_mbps` is the ceiling, so the replay buffer, sized for the
+/// ceiling, fits any of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateControl {
+    /// Busy scenes run at the ceiling; easy ones use less.
+    Flat,
+    /// Averages `average_mbps` and climbs toward the ceiling in hard scenes.
+    Peak { average_mbps: u32 },
+    /// Holds a constant quality `level` (lower is finer), spending only what
+    /// the scene needs, never more than the ceiling.
+    Quality { level: u32 },
+}
+
+impl RateControl {
+    const FLAT: &str = "flat";
+    /// Provisional: picked from synthetic hard scenes on an RTX 5090, until
+    /// a benchmark on real games settles it.
+    pub const DEFAULT_QUALITY: u32 = 30;
+}
+
+impl std::fmt::Display for RateControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RateControl::Flat => f.write_str("flat"),
+            RateControl::Peak { average_mbps } => write!(f, "peak, average {average_mbps} Mbps"),
+            RateControl::Quality { level } => write!(f, "quality {level}"),
+        }
+    }
 }
 
 /// Where the replay buffer lives (`replay.storage`).
@@ -279,7 +328,16 @@ pub struct UpdatesConfig {
 
 impl Default for VideoConfig {
     fn default() -> Self {
-        Self { codec: "av1".into(), fps: 120, bitrate_mbps: 120, retired_ten_bit: IgnoredAny, monitor: 0 }
+        Self {
+            codec: "av1".into(),
+            fps: 120,
+            bitrate_mbps: 120,
+            rate_control: RateControl::FLAT.into(),
+            quality: None,
+            average_mbps: None,
+            retired_ten_bit: IgnoredAny,
+            monitor: 0,
+        }
     }
 }
 
@@ -367,6 +425,7 @@ impl Config {
         if !(1..=1000).contains(&self.video.bitrate_mbps) {
             bail!("video.bitrate_mbps must be 1-1000, got {}", self.video.bitrate_mbps);
         }
+        self.rate_control()?;
         if !(5..=1800).contains(&self.replay.seconds) {
             bail!("replay.seconds must be 5-1800, got {}", self.replay.seconds);
         }
@@ -437,6 +496,31 @@ impl Config {
             "av1" => Ok(VideoCodec::Av1),
             "h264" | "avc" => bail!("video.codec = \"h264\" is not supported; use \"av1\" or \"hevc\""),
             other => bail!("unknown video.codec {other:?}"),
+        }
+    }
+
+    /// `video.rate_control` with its numbers, checked against the codec
+    /// and the ceiling.
+    pub fn rate_control(&self) -> Result<RateControl> {
+        let v = &self.video;
+        match v.rate_control.to_ascii_lowercase().as_str() {
+            RateControl::FLAT => Ok(RateControl::Flat),
+            "peak" => {
+                let average_mbps = v.average_mbps.unwrap_or((v.bitrate_mbps / 2).max(1));
+                if !(1..=v.bitrate_mbps).contains(&average_mbps) {
+                    bail!("video.average_mbps must be 1-{} (at most video.bitrate_mbps), got {average_mbps}", v.bitrate_mbps);
+                }
+                Ok(RateControl::Peak { average_mbps })
+            }
+            "quality" => {
+                let max = if self.codec()? == VideoCodec::Hevc { 51 } else { 63 };
+                let level = v.quality.unwrap_or(RateControl::DEFAULT_QUALITY);
+                if !(1..=max).contains(&level) {
+                    bail!("video.quality must be 1-{max} for {}, got {level}", self.codec()?.label());
+                }
+                Ok(RateControl::Quality { level })
+            }
+            other => bail!("video.rate_control must be \"flat\", \"peak\" or \"quality\", got {other:?}"),
         }
     }
 
