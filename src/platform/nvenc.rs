@@ -82,7 +82,7 @@ pub struct EncoderSettings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// The ceiling: every rate-control mode stays under it.
+    /// The ceiling: every rate-control mode is capped by it.
     pub bitrate_bps: u32,
     pub rate_control: RateControl,
     /// Keyframe interval in frames. Clips start on a keyframe, so this is

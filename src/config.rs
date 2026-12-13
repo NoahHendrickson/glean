@@ -31,8 +31,8 @@ pub struct VideoConfig {
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
     /// Bitrate ceiling in megabits per second. With the default
-    /// `rate_control` ("flat") busy scenes run at it; every mode stays
-    /// under it.
+    /// `rate_control` ("flat") busy scenes run at it; every mode is capped
+    /// by it.
     pub bitrate_mbps: u32,
     /// How the bitrate follows the picture: "flat" (the default), "peak" or
     /// "quality". See `RateControl`.
@@ -86,7 +86,7 @@ pub enum RateControl {
     /// Averages `average_mbps` and climbs toward the ceiling in hard scenes.
     Peak { average_mbps: u32 },
     /// Holds a constant quality `level` (lower is finer), spending only what
-    /// the scene needs, never more than the ceiling.
+    /// the scene needs, up to the ceiling.
     Quality { level: u32 },
 }
 

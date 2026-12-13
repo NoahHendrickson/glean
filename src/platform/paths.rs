@@ -62,7 +62,11 @@ const HEADER: &str = "\
 #
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
-# video.bitrate_mbps   target bitrate; the buffer holds about bitrate x replay.seconds / 8
+# video.bitrate_mbps   bitrate ceiling; the buffer holds about bitrate x replay.seconds / 8
+# video.rate_control   how the bitrate moves under the ceiling: \"flat\" (default; busy scenes run at it),
+#                      \"peak\" (averages video.average_mbps, half the ceiling unless set, and climbs in
+#                      hard scenes) or \"quality\" (holds video.quality, AV1 1-63 / HEVC 1-51, lower is
+#                      finer; unset = 25 for AV1, 20 for HEVC, provisional)
 # video.monitor        0 = primary, 1.. = other monitors
 # replay.seconds       how much history the buffer keeps
 # replay.storage       \"disk\" (default): a fixed-size file on the SSD, few MB of RAM; \"memory\": all in RAM

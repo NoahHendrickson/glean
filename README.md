@@ -23,9 +23,26 @@ It is built to fix three problems with NVIDIA Instant Replay:
   - The replay buffer keeps only the Clip audio tracks, captured all the time. Tracks only recordings use, and any capture only they need (with the defaults: Game, PC sounds and Mic, and the two per-process captures), start with a recording and stop with it. They can begin a few tens of ms after the recording's first frame; they stay in sync, starting with that much silence. Settings files from 0.2.x (`mix_track`, `system_track` and so on) still load: a Two tracks setup carries over to Clip audio, and recordings get Mix + separate.
 - **The buffer barely touches RAM.** By default it lives in one preallocated file on the SSD that loops in place, with only a small index in RAM (a few MB). If you'd rather not write to the SSD, `replay.storage = "memory"` keeps it all in RAM instead. See [Where the buffer lives](#where-the-buffer-lives).
 
-Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), at the bitrate you set. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), glean falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
+Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), with the bitrate you set as its ceiling. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), glean falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
 
 For AV1 at 120 fps or more with at least one bit per three pixels per frame (for example, 1440p120 at 150 Mbps), glean uses NVENC P3 HQ without B-frames and reads output five ticks later so capture doesn't have to wait for a group of frames. This favors smoother motion over some fine texture detail at the same bitrate. A single encoder above 4K100 throughput always uses P4 HQ instead. Other recordings use P5 HQ, which glean also retries if P3 initialization fails. The startup log shows the preset and B-frame count.
+
+The bitrate setting (`video.bitrate_mbps`) is a ceiling. How the bitrate moves under it is `video.rate_control`, set in `glean.toml` only:
+
+- `"flat"` (the default, and how every earlier version works): busy scenes run at the ceiling, easy ones like the desktop use less.
+- `"peak"`: averages `video.average_mbps` (half the ceiling unless set; at most the ceiling) and climbs toward the ceiling in hard scenes. NVENC keeps the average over the whole stream, not over a few seconds: after easy scenes it spends what they saved, at up to the ceiling, then settles back to the average while the scene stays hard.
+- `"quality"`: holds a constant quality, `video.quality` (1-63 for AV1, 1-51 for HEVC, lower is finer), and spends only what the scene needs, up to the ceiling. Unset, it is 25 for AV1 and 20 for HEVC. Those defaults are provisional, until a benchmark on real games settles them.
+
+Measured on an RTX 5090 at 1440p120 with a 300 Mbps ceiling: 4 s of a still picture, then 4 s of full-screen moving fine detail (harder than a game; flat needs all of 300 Mbps for it), each measured without its first second:
+
+| Mode | Still | Hard | Worst single second |
+|---|---|---|---|
+| AV1 flat | 0.0 Mbps | 300 Mbps | 309 Mbps |
+| AV1 peak, average 150 | 0.0 | 294 | 309 |
+| AV1 quality 20 / 25 / 30 / 40 | 0.0-0.1 | 205 / 141 / 100 / 47 | 217 / 151 / 106 / 51 |
+| HEVC flat / peak 150 / quality 20 | 0.3 | 303 / 295 / 149 | 347 / 319 / 161 |
+
+Peak stays near the ceiling for about as long as the still picture saved, then settles: on a 20 s hard stretch it ran at 290-310 Mbps for 4 s, then came down to about 150 Mbps within another 4 s and stayed there. In every mode no second goes more than about 15% over the ceiling, so the replay buffer, sized for the ceiling, fits all three. The health line in the log shows the bitrate actually encoded each minute.
 
 **Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what glean never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
@@ -100,14 +117,14 @@ glean watches itself, so a failure shows up in the tray instead of in a clip you
 - **A missing clips folder doesn't stop glean.** If the clips folder is on a drive that isn't there yet, the replay buffer still starts, a card says saves will fail, and each save or recording tries to create the folder again. If glean can't start at all, the log says why.
 - **Files are never overwritten.** A clip or recording that would get the name of an existing file gets " (2)", " (3)" and so on, and so does a recovered recording.
 - **Deleting a clip from the overlay sends it to the Recycle Bin.** If it can't (a network drive, or a full bin), Windows asks before deleting it for good.
-- **The log has a health line once a minute**: how many frames were new, repeated, late or skipped, encoder and capture restarts, audio buffers that arrived too late, clock drift corrections and lost audio captures, and where the buffer is. For example: `health: video 7200 ticks (6950 new frames, 250 repeats, 0 late, 0 skips), 0 encoder starts, 0 pipeline restarts; audio 0 late buffers, 12 drift fixes, 0 captures lost; buffer on the SSD (2316 MB file)`.
+- **The log has a health line once a minute**: how many frames were new, repeated, late or skipped, the video bitrate actually encoded, encoder and capture restarts, audio buffers that arrived too late, clock drift corrections and lost audio captures, and where the buffer is. For example: `health: video 7200 ticks (6950 new frames, 250 repeats, 0 late, 0 skips), 112.8 Mbps encoded, 0 encoder starts, 0 pipeline restarts; audio 0 late buffers, 12 drift fixes, 0 captures lost; buffer on the SSD (2316 MB file)`.
 
 ## Where the buffer lives
 
 `replay.storage` in Settings ("Replay buffer: SSD / Memory") or in `glean.toml`:
 
 - **SSD (`"disk"`, the default).** The buffer is one file, `%LOCALAPPDATA%\glean\replay.buf`, created at capture start and used as a loop: new video overwrites the oldest in place.
-  - Its size is the same formula as the automatic RAM limit, 1.25x the estimate plus 64 MB. The encoder never goes above the bitrate you set (busy scenes run at it, easy ones like the desktop use less), so the margin only covers the extra keyframe interval kept and audio. At the default 120 Mbps and 1 minute, that is about a 1.2 GB file (2.4 GB for 2 minutes). There is no half-of-RAM cap, but glean refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
+  - Its size is the same formula as the automatic RAM limit, 1.25x the estimate plus 64 MB. The encoder holds to the bitrate you set as a ceiling in every rate-control mode (a single second can run up to about 15% over on a cut to a hard scene; with the default "flat", busy scenes run at the ceiling and easy ones like the desktop use less), so the margin only covers the extra keyframe interval kept and audio. At the default 120 Mbps and 1 minute, that is about a 1.2 GB file (2.4 GB for 2 minutes). There is no half-of-RAM cap, but glean refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
   - RAM use is the packet index (about 40 bytes per packet, roughly 0.7 MB for a minute at 120 fps) plus a 1 MB staging block and a couple of spare blocks: about 5 MB at the defaults. If the SSD is briefly slow, up to 32 MB more queues while it catches up.
   - Writes are whole 1 MB blocks, unbuffered (they bypass the Windows file cache, so the buffer doesn't come back as cached RAM). The file is deleted when glean closes it, crash or not; a leftover from a power cut is deleted at the next start.
   - It writes continuously while the buffer runs: at most 15 MB/s, or 54 GB an hour, at 120 Mbps, and less on easy scenes like the desktop. Settings shows "Replay buffer: SSD (2.4 GB file) · X written today, Y this session", and the log has a summary every hour. Pausing the replay stops the writes.
