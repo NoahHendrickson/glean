@@ -24,7 +24,8 @@ use super::panel::{DeviceKind, HotkeyField, Id, Panel, Select, Status, Tab};
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
-use crate::config::{RateControl, ReplayStorage};
+use crate::config::ReplayStorage;
+use crate::rate_control::RateControl;
 
 pub struct Item {
     pub rect: Rect,

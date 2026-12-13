@@ -64,9 +64,9 @@ const HEADER: &str = "\
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
 # video.bitrate_mbps   bitrate ceiling; the buffer holds about bitrate x replay.seconds / 8
 # video.rate_control   how the bitrate moves under the ceiling: \"flat\" (default; busy scenes run at it),
-#                      \"peak\" (averages video.average_mbps, half the ceiling unless set, and climbs in
-#                      hard scenes) or \"quality\" (holds video.quality, AV1 1-63 / HEVC 1-51, lower is
-#                      finer; unset = 25 for AV1, 20 for HEVC, provisional)
+#                      \"peak\" (averages video.average_mbps, half the ceiling unless set, the ceiling
+#                      if set above it, and climbs in hard scenes) or \"quality\" (holds video.quality,
+#                      AV1 1-63 / HEVC 1-51, lower is finer; unset = 25 for AV1, 20 for HEVC, provisional)
 #                      These three keys are experimental: a glean older than the one that added them
 #                      refuses a file containing any of them and starts from defaults (keeping the
 #                      old file as glean.toml.bad). glean doesn't write them while they're defaults.

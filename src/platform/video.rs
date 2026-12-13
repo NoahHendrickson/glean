@@ -590,7 +590,7 @@ impl Drop for VideoSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RateControl;
+    use crate::rate_control::RateControl;
     use crate::media::VideoCodec;
     use std::sync::mpsc::sync_channel;
 
