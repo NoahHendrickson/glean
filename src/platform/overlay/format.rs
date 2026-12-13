@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use crate::rate_control::{BUSY_PIXEL_RATE, QualityOption, clip_bytes};
+
 /// "1:47", or "1:02:03" past an hour.
 pub fn clock(d: Duration) -> String {
     clock_secs(d.as_secs())
@@ -129,6 +131,45 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
+/// The Quality control's tooltip: what High and Ultra do, each with about
+/// how big a busy game's clips get, for 30 s and for the replay length; then
+/// the most a clip of the replay length can be at the maximum bitrate.
+/// `capture` is the resolution being captured; unknown, the figures are
+/// 1440p120's, and the text says so. `custom`: the settings hold neither
+/// option (flat, peak or another level), so no estimate is shown for them.
+pub fn quality_tooltip(custom: bool, capture: Option<(u32, u32)>, fps: u32, max_mbps: u32, replay_secs: u32) -> Vec<String> {
+    let (pixel_rate, at) = match capture {
+        Some((w, h)) => (u64::from(w) * u64::from(h) * u64::from(fps), ""),
+        None => (BUSY_PIXEL_RATE, " at 1440p 120 fps"),
+    };
+    let length = short_length(u64::from(replay_secs));
+    let options = [
+        (QualityOption::High, "High: clean in fast action, smaller files."),
+        (QualityOption::Ultra, "Ultra: finest detail, for editing or zooming in, larger files."),
+    ];
+    let mut lines = Vec::new();
+    for (option, what) in options {
+        lines.push(what.to_string());
+        if !custom {
+            let size = |secs| bytes(clip_bytes(option.busy_mbps(pixel_rate, max_mbps), secs));
+            let mut line = format!("In a busy game{at}: a 30 s clip is about {}", size(30));
+            if replay_secs != 30 {
+                line += &format!(", a {length} clip about {}", size(replay_secs));
+            }
+            lines.push(line + ".");
+        }
+    }
+    let most = bytes(clip_bytes(f64::from(max_mbps), replay_secs));
+    let bound = format!("up to {max_mbps} Mbps a {length} clip is never more than about {most}.");
+    if custom {
+        lines.push("Now a custom setting from glean.toml; picking one replaces it.".into());
+        lines.push(format!("At {bound}"));
+    } else {
+        lines.push(format!("Quieter scenes are much smaller; at {bound}"));
+    }
+    lines
+}
+
 /// RAM estimate from `Config::estimated_buffer_mb`, for "About 1.8 GB".
 pub fn megabytes(mb: u64) -> String {
     if mb >= 1000 { format!("{:.1} GB", mb as f64 / 1000.0) } else { format!("{mb} MB") }
@@ -217,6 +258,43 @@ pub fn hotkey(mods: Mods, vk: u16) -> Result<String, HotkeyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_tooltip_gives_typical_and_largest_sizes() {
+        assert_eq!(
+            quality_tooltip(false, Some((2560, 1440)), 120, 300, 90),
+            [
+                "High: clean in fast action, smaller files.",
+                "In a busy game: a 30 s clip is about 694 MB, a 1 min 30 s clip about 2.1 GB.",
+                "Ultra: finest detail, for editing or zooming in, larger files.",
+                "In a busy game: a 30 s clip is about 1.1 GB, a 1 min 30 s clip about 3.2 GB.",
+                "Quieter scenes are much smaller; at up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
+            ]
+        );
+        // The user's own pixel rate (1080p60 is 0.28 of 1440p120's), and a
+        // 30 s replay isn't said twice.
+        let p1080 = quality_tooltip(false, Some((1920, 1080)), 60, 300, 30);
+        assert_eq!(p1080[1], "In a busy game: a 30 s clip is about 195 MB.");
+        assert_eq!(p1080[3], "In a busy game: a 30 s clip is about 301 MB.");
+        // A low maximum caps both options at the same size.
+        let low = quality_tooltip(false, Some((2560, 1440)), 120, 100, 60);
+        assert_eq!(low[1], "In a busy game: a 30 s clip is about 375 MB, a 1 min clip about 750 MB.");
+        assert_eq!(low[3], low[1]);
+        assert_eq!(low[4], "Quieter scenes are much smaller; at up to 100 Mbps a 1 min clip is never more than about 750 MB.");
+        // Capture not known yet: 1440p120's figures, said so.
+        let unknown = quality_tooltip(false, None, 60, 300, 90);
+        assert_eq!(unknown[1], "In a busy game at 1440p 120 fps: a 30 s clip is about 694 MB, a 1 min 30 s clip about 2.1 GB.");
+        // Custom: no estimate as if an option applied; the bound still holds.
+        assert_eq!(
+            quality_tooltip(true, Some((2560, 1440)), 120, 300, 90),
+            [
+                "High: clean in fast action, smaller files.",
+                "Ultra: finest detail, for editing or zooming in, larger files.",
+                "Now a custom setting from glean.toml; picking one replaces it.",
+                "At up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
+            ]
+        );
+    }
 
     #[test]
     fn clip_title_is_the_game_name() {

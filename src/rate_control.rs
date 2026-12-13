@@ -89,6 +89,19 @@ pub enum QualityOption {
     Ultra,
 }
 
+/// Typical bitrates in a busy game, in Mbps: measured in Destiny on 13
+/// December 2026 at 2560x1440, 120 fps, AV1, with this build. One game at
+/// one resolution, so only a guide (`QualityOption::busy_mbps`).
+pub const HIGH_BUSY_MBPS: f64 = 185.0;
+pub const ULTRA_BUSY_MBPS: f64 = 285.0;
+/// The pixel rate (width x height x fps) they were measured at.
+pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
+
+/// Bytes `seconds` of video take at `mbps`.
+pub fn clip_bytes(mbps: f64, seconds: u32) -> u64 {
+    (mbps * 1e6 * f64::from(seconds) / 8.0).round() as u64
+}
+
 impl QualityOption {
     pub const ALL: [Self; 2] = [Self::High, Self::Ultra];
     /// What an unset `video.quality` means.
@@ -101,6 +114,18 @@ impl QualityOption {
             Self::Ultra => 15,
         };
         VideoCodec::Av1.rescale_quality(av1, codec)
+    }
+
+    /// About what a busy game costs with this option, in Mbps, at
+    /// `pixel_rate` (width x height x fps): the measured rate in proportion
+    /// to 2560x1440 at 120 fps, capped at the maximum bitrate. The same for
+    /// HEVC: its matching level spent about the same bits.
+    pub fn busy_mbps(self, pixel_rate: u64, max_mbps: u32) -> f64 {
+        let measured = match self {
+            Self::High => HIGH_BUSY_MBPS,
+            Self::Ultra => ULTRA_BUSY_MBPS,
+        };
+        (measured * pixel_rate as f64 / BUSY_PIXEL_RATE as f64).min(f64::from(max_mbps))
     }
 
     /// The option `rate` is for `codec`, or none when it is another mode or
@@ -245,6 +270,22 @@ mod tests {
             let av1 = RateControl::Quality { level: option.level(VideoCodec::Av1) };
             assert_eq!(QualityOption::of(av1.for_hevc_fallback(), VideoCodec::Hevc), Some(option));
         }
+    }
+
+    #[test]
+    fn busy_rates_scale_with_the_pixel_rate_and_stop_at_the_maximum() {
+        let (high, ultra) = (QualityOption::High, QualityOption::Ultra);
+        assert_eq!((high.busy_mbps(BUSY_PIXEL_RATE, 300), ultra.busy_mbps(BUSY_PIXEL_RATE, 300)), (185.0, 285.0));
+        // 1080p60 has 0.28 of 1440p120's pixel rate.
+        let p1080_60 = 1920 * 1080 * 60;
+        assert_eq!(high.busy_mbps(p1080_60, 300), 185.0 * 0.28125);
+        assert_eq!(ultra.busy_mbps(p1080_60, 300), 285.0 * 0.28125);
+        // 4K120 would want more than the maximum: both options stop there.
+        assert_eq!(high.busy_mbps(3840 * 2160 * 120, 300), 300.0);
+        // A low maximum caps both at the same rate.
+        assert_eq!((high.busy_mbps(BUSY_PIXEL_RATE, 120), ultra.busy_mbps(BUSY_PIXEL_RATE, 120)), (120.0, 120.0));
+        assert_eq!(clip_bytes(185.0, 30), 693_750_000);
+        assert_eq!(clip_bytes(300.0, 90), 3_375_000_000);
     }
 
     #[test]

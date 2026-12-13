@@ -380,6 +380,12 @@ impl Panel {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
+            Id::Select(Select::Quality) => {
+                let cfg = self.settings();
+                let v = &cfg.video;
+                let custom = self.chosen(Select::Quality).is_none();
+                Some(format::quality_tooltip(custom, self.model.capture_size, v.fps, v.bitrate_mbps, cfg.replay.seconds))
+            }
             _ => None,
         }
     }

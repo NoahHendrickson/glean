@@ -899,13 +899,15 @@ impl App {
     /// Everything the overlay shows.
     pub fn model(&mut self) -> Model {
         let recording = self.is_recording();
-        let (buffered, bytes, status, capture_label) = match self.shared() {
+        let (buffered, bytes, status, capture_label, capture_size) = match self.shared() {
             Some(shared) => {
                 let (buffered, bytes, status) = {
                     let ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
                     (ring.span().max(0), ring.bytes(), ring.status())
                 };
-                let label = match (&*shared.video.lock().unwrap_or_else(PoisonError::into_inner), shared.health.capture_error()) {
+                let video = shared.video.lock().unwrap_or_else(PoisonError::into_inner);
+                let size = video.as_ref().filter(|_| shared.health.capture_error().is_none()).map(|v| (v.width, v.height));
+                let label = match (&*video, shared.health.capture_error()) {
                     (_, Some(_)) => "Capture restarting".into(),
                     (Some(v), None) if self.cfg.codec().ok() != Some(v.codec) => {
                         format!("{}x{} \u{b7} encoding {}", v.width, v.height, v.codec.label())
@@ -913,9 +915,10 @@ impl App {
                     (Some(v), None) => format!("{}x{}", v.width, v.height),
                     (None, None) => "Starting capture".into(),
                 };
-                (buffered, bytes, status, label)
+                drop(video);
+                (buffered, bytes, status, label, size)
             }
-            None => (0, 0, Default::default(), "Capture stopped".into()),
+            None => (0, 0, Default::default(), "Capture stopped".into(), None),
         };
         let game = self.engine.as_ref().and_then(|e| e.game.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|g| g.name.clone()));
         let (clips, clips_bytes) = self.clips();
@@ -926,6 +929,7 @@ impl App {
             buffer_bytes: bytes as u64,
             recording: self.recording.as_ref().filter(|_| recording).map(|r| r.started.elapsed()),
             capture_label,
+            capture_size,
             game,
             clips,
             clips_bytes,

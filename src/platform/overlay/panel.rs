@@ -1384,6 +1384,7 @@ mod tests {
             recording: None,
             settings_pending: false,
             capture_label: String::new(),
+            capture_size: None,
             game: None,
             clips: Vec::new(),
             clips_bytes: 0,
