@@ -27,6 +27,7 @@ use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDe
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{BOOL, Interface, PCWSTR, factory};
 
+use crate::holds::Drain;
 use crate::pacing::min_capture_interval_hns;
 
 pub struct Capture {
@@ -47,6 +48,10 @@ pub struct Frame {
     pub texture: ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
+    /// What this call took from the pool, for `crate::holds`: how many
+    /// frames (all but this one thrown away) and the compositor times of the
+    /// oldest and of this one.
+    pub drain: Drain,
     // Keeps the pool buffer alive until the copy is issued.
     _frame: Direct3D11CaptureFrame,
 }
@@ -158,10 +163,16 @@ impl Capture {
     /// frames are dropped (we only ever need the latest image).
     pub fn latest(&mut self) -> Result<Option<Frame>> {
         let mut newest: Option<Direct3D11CaptureFrame> = None;
+        let mut drain = Drain::NONE;
         while let Ok(frame) = self.pool.TryGetNextFrame() {
+            if drain.frames == 0 {
+                drain.oldest = compositor_time(&frame);
+            }
+            drain.frames += 1;
             newest = Some(frame);
         }
         let Some(frame) = newest else { return Ok(None) };
+        drain.newest = if drain.frames == 1 { drain.oldest } else { compositor_time(&frame) };
         let content = frame.ContentSize()?;
         if content.Width != self.size.Width || content.Height != self.size.Height {
             // Resolution changed: resize the pool; the caller restarts the
@@ -173,8 +184,14 @@ impl Capture {
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
-        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, _frame: frame }))
+        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, drain, _frame: frame }))
     }
+}
+
+/// When the compositor made the frame: `SystemRelativeTime`, which is QPC
+/// in 100 ns units, the clock `super::clock::now_hns` reads.
+fn compositor_time(frame: &Direct3D11CaptureFrame) -> Option<i64> {
+    frame.SystemRelativeTime().ok().map(|t| t.duration)
 }
 
 /// The monitor's device name (`\\.\DISPLAY1`), which stays the same while

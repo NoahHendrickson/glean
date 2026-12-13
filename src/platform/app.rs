@@ -33,6 +33,7 @@ use super::{audio, video};
 use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::health::{Counter, Counts};
+use crate::holds;
 use crate::media::{AudioParams, HNS_PER_SECOND};
 use crate::mux::{MovieTimes, mp4_duration};
 use crate::replay::{ReplayBuffer, write_clip};
@@ -84,6 +85,8 @@ struct Engine {
     /// and when they were read: a restart brings new counters and a new
     /// time together, so the line's bitrate is always over its own span.
     last_counts: (Counts, Instant),
+    /// The held-frame totals at the last health line.
+    last_holds: holds::Stats,
     /// The video loop's tick count at the last `tick`, and when it last
     /// moved: a loop that stops ticking is stuck.
     ticks_seen: (u64, Instant),
@@ -166,6 +169,7 @@ impl Engine {
             disk,
             started: now,
             last_counts: (Counts::default(), now),
+            last_holds: holds::Stats::EMPTY,
             ticks_seen: (0, now),
         })
     }
@@ -406,6 +410,11 @@ impl App {
                 let (last, since) = engine.last_counts;
                 log::info!("{}", counts.since(&last).summary(&buffer, now.duration_since(since).as_secs_f64()));
                 engine.last_counts = (counts, now);
+                let totals = engine.shared.holds().totals();
+                if let Some(line) = holds::minute_line(&totals.since(&engine.last_holds)) {
+                    log::info!("{line}");
+                }
+                engine.last_holds = totals;
             }
         }
         if self.last_summary.elapsed() >= SUMMARY_EVERY {
@@ -628,7 +637,7 @@ impl App {
             // Audio runs ~150 ms behind video (capture margin + encoder), so
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
-            let result = (|| -> Result<PathBuf> {
+            let result = (|| -> Result<(PathBuf, Option<(i64, i64)>)> {
                 // Streamed: from the SSD each payload is read from the file
                 // as the MP4 needs it, from RAM it is written straight from
                 // the buffer. Capture keeps running. A read that races an
@@ -636,20 +645,27 @@ impl App {
                 let video = || shared.video.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 // The MP4's creation time: when it is saved.
                 let times = MovieTimes::at(SystemTime::now());
-                let out = write_clip(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, times, || {
+                let (out, span) = write_clip(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, times, || {
                     let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
                     Ok(std::io::BufWriter::with_capacity(8 << 20, file))
                 })?;
                 drop(out); // flushed; closes the file before the rename
                 std::fs::rename(&tmp, &path)?;
-                Ok(path)
+                Ok((path, span))
             })();
             if result.is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
             match result {
-                Ok(p) => {
+                Ok((p, span)) => {
                     log::info!("saved {}", p.display());
+                    // Diagnostics: why frames in this clip were held.
+                    if let Some((start, end)) = span {
+                        let lines = shared.holds().span_report("the saved clip", start, end);
+                        for line in lines {
+                            log::info!("{line}");
+                        }
+                    }
                     done(Ok(p));
                 }
                 Err(e) => {
@@ -734,13 +750,25 @@ impl App {
     /// Returns the writer's result, or None if nothing was recording.
     fn stop_recording(&mut self) -> Option<Result<Saved>> {
         let r = self.recording.take()?;
+        // Its first frame and exclusive end in tick time, for the held-frame
+        // report. A recording the capture side ended has no tap left here.
+        let mut span = None;
         if let Some(engine) = &self.engine {
-            engine.shared.finish_tap(super::clock::now_hns());
+            let end = super::clock::now_hns();
+            span = engine.shared.recording_start().map(|start| (engine.shared.clone(), start, end));
+            engine.shared.finish_tap(end);
         }
         // Finishing writes the moov table; this takes well under a second
         // even for long recordings, so joining here is fine.
         self.clip_cache = None;
-        Some(r.writer.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recording writer crashed"))))
+        let saved = r.writer.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recording writer crashed")));
+        if let (Ok(_), Some((shared, start, end))) = (&saved, span) {
+            let lines = shared.holds().span_report("the recording", start, end);
+            for line in lines {
+                log::info!("{line}");
+            }
+        }
+        Some(saved)
     }
 
     pub fn paused(&self) -> bool {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::disk_ring::{DiskClip, DiskRing, ReadError};
-use crate::media::{AudioParams, Packet, VideoParams};
+use crate::media::{AudioParams, Packet, StreamId, VideoParams};
 use crate::mux::{Clip, MovieTimes, write_mp4};
 use crate::ring::ReplayRing;
 
@@ -305,6 +305,25 @@ impl ClipSource {
         }
     }
 
+    /// Where the clip's video lies in tick time: its earliest frame's pts,
+    /// which is the MP4's time 0, and the end of its last frame.
+    pub fn video_span(&self) -> Option<(i64, i64)> {
+        fn span(frames: impl Iterator<Item = (i64, i64)>) -> Option<(i64, i64)> {
+            frames.fold(None, |acc, (pts, duration)| {
+                let (start, end) = acc.unwrap_or((pts, pts + duration));
+                Some((start.min(pts), end.max(pts + duration)))
+            })
+        }
+        match self {
+            ClipSource::Ready(packets) => {
+                span(packets.iter().filter(|p| p.stream == StreamId::Video).map(|p| (p.pts, p.duration)))
+            }
+            ClipSource::Disk(clip) => {
+                span(clip.entries().iter().filter(|e| e.stream == StreamId::Video).map(|e| (e.pts, e.duration)))
+            }
+        }
+    }
+
     /// Writes the clip as an MP4: from RAM straight out of the packets'
     /// shared buffers, from the SSD through a few blocks of cache.
     pub fn write_mp4<W: Write>(
@@ -333,6 +352,9 @@ impl ClipSource {
 /// over, e.g. by truncating it), up to three times in all.
 ///
 /// `times` go into the MP4's `mvhd`, `tkhd` and `mdhd`: when it was saved.
+///
+/// Returns the writer and where the saved video lies in tick time (see
+/// `ClipSource::video_span`).
 pub fn write_clip<W: Write>(
     buffer: &Mutex<ReplayBuffer>,
     duration: i64,
@@ -340,7 +362,7 @@ pub fn write_clip<W: Write>(
     audio: &[(u8, AudioParams)],
     times: MovieTimes,
     mut create: impl FnMut() -> Result<W>,
-) -> Result<W> {
+) -> Result<(W, Option<(i64, i64)>)> {
     for _ in 0..3 {
         let (source, params) = {
             let buffer = buffer.lock().unwrap();
@@ -349,7 +371,7 @@ pub fn write_clip<W: Write>(
         let params = params.context("nothing recorded yet")?;
         let mut out = create()?;
         let Err(e) = source.write_mp4(&mut out, &params, audio, times) else {
-            return Ok(out);
+            return Ok((out, source.video_span()));
         };
         match e.downcast_ref::<ReadError>() {
             Some(ReadError::Overwritten) => {
@@ -491,12 +513,18 @@ mod tests {
                 *creates += 1;
                 Ok(Vec::new())
             })
+            .map(|(out, _)| out)
         };
         // Nothing interferes: one file, the same as from RAM.
         let mut creates = 0;
         let want = ram_mp4(&buf.lock().unwrap().clip(dur).read().unwrap());
         assert!(save(&mut creates).unwrap() == want);
         assert_eq!(creates, 1);
+        // The SSD's index places the video where its packets do.
+        let source = buf.lock().unwrap().clip(dur);
+        let packets = buf.lock().unwrap().clip(dur).read().unwrap();
+        assert!(source.video_span().is_some());
+        assert_eq!(source.video_span(), ClipSource::Ready(packets).video_span());
 
         // At the save's first read from the file, the stream laps the file.
         let weak = std::sync::Arc::downgrade(&buf);
@@ -533,9 +561,14 @@ mod tests {
         }
         let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), SAVED, || Ok(Vec::new())).unwrap_err();
         assert!(e.to_string().contains("nothing recorded yet"), "{e:#}");
-        let out = write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, || Ok(Vec::new()))
-            .unwrap();
-        assert!(out == ram_mp4(&buf.lock().unwrap().clip(HNS_PER_SECOND).read().unwrap()));
+        let (out, span) =
+            write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, || Ok(Vec::new())).unwrap();
+        let clip = buf.lock().unwrap().clip(HNS_PER_SECOND).read().unwrap();
+        assert!(out == ram_mp4(&clip));
+        // The span runs from the first video frame to the end of the last.
+        let video: Vec<_> = clip.iter().filter(|p| p.stream == StreamId::Video).collect();
+        let (first, last) = (video.first().unwrap(), video.last().unwrap());
+        assert_eq!(span, Some((first.pts, last.pts + last.duration)));
     }
 
     #[test]

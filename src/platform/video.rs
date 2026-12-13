@@ -33,6 +33,7 @@ use super::nvenc::{EncodedPacket, Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
 use crate::health::{Counter, Health};
+use crate::holds::{Drain, HoldTracker};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
 use crate::pacing::{RateGuard, Verdict};
 use crate::replay::ReplayBuffer;
@@ -69,6 +70,8 @@ pub struct Shared {
     pub thumbnail: Mutex<Option<PathBuf>>,
     /// Counters and problems, for the health line and the tray icon.
     pub health: Health,
+    /// Why ticks found no new frame: diagnostics only (`crate::holds`).
+    holds: Mutex<HoldTracker>,
 }
 
 impl Shared {
@@ -81,7 +84,21 @@ impl Shared {
             tap_ended: Mutex::new(None),
             thumbnail: Mutex::new(None),
             health: Health::default(),
+            // The video thread sets the real rate when it starts.
+            holds: Mutex::new(HoldTracker::new(120)),
         }
+    }
+
+    /// The held-frame tracker. It only counts, so a lock poisoned by a
+    /// panicking thread is still fine to use.
+    pub fn holds(&self) -> std::sync::MutexGuard<'_, HoldTracker> {
+        self.holds.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The tick of the running recording's first frame (its time 0), once it
+    /// has one.
+    pub fn recording_start(&self) -> Option<i64> {
+        self.tap().as_ref().and_then(|tap| tap.first_frame)
     }
 
     /// The recording tap. A writer can only ever be set or taken here, so
@@ -332,6 +349,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let mut rate_guard = RateGuard::new(2 * fps);
     let mut had_error = shared.health.capture_error().is_some();
     let mut ticks: u64 = 0;
+    shared.holds().configure(fps);
 
     while !shared.stop.load(Ordering::Relaxed) {
         pacer.sleep_until(next_tick);
@@ -372,6 +390,9 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         }
 
         let latest = capture.latest()?;
+        // Diagnostics only: what this tick found, for `crate::holds`.
+        let read_at = now_hns();
+        shared.holds().tick(tick, read_at, latest.as_ref().map_or(Drain::NONE, |f| f.drain));
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;
