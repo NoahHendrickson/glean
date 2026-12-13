@@ -31,10 +31,20 @@ use crate::holds::Drain;
 use crate::media::HNS_PER_SECOND;
 
 /// The minimum time between captured frames asked of Windows, in 100 ns
-/// units: 1 ms, shorter than any monitor's refresh, so every frame. Not 0:
-/// early Windows 11 24H2 builds ignore a 0 unless a longer interval was set
-/// first, and stay at 60 frames a second.
+/// units: 1 ms, which is every frame on monitors up to 1000 Hz. Not 0: early
+/// Windows 11 24H2 builds ignore a 0 unless a longer interval was set first,
+/// and stay at 60 frames a second.
 const EVERY_FRAME_HNS: i64 = HNS_PER_SECOND / 1000;
+
+/// How many frames the capture pool holds. Windows delivers nothing while
+/// the pool is full, so on a monitor faster than the recording the pool can
+/// fill before the encoder's next tick, and the tick then takes a frame up
+/// to one tick old. That is deliberate. A third frame was tried at 240 Hz
+/// and 120 fps: a tick whose timing let it take three frames left the next
+/// tick one or none, and two benchmark passes had 3 repeated frames and 133
+/// to 228 uneven steps per replay, against none and 6 to 128 in five passes
+/// with two.
+const POOL_FRAMES: i32 = 2;
 
 pub struct Capture {
     _item: GraphicsCaptureItem,
@@ -92,7 +102,7 @@ impl Capture {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            POOL_FRAMES,
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -162,7 +172,12 @@ impl Capture {
             // Resolution changed: resize the pool; the caller restarts the
             // encoder when it sees a different frame size.
             self.size = content;
-            self.pool.Recreate(&self.winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
+            self.pool.Recreate(
+                &self.winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                POOL_FRAMES,
+                content,
+            )?;
         }
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;

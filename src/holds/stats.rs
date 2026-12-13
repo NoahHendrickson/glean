@@ -199,7 +199,8 @@ impl Stats {
              {} 2-4 ms after, {} over 4 ms after; time between the frames either side of the hold: \
              {} under 1.5 frame intervals (frames kept coming, one just missed its tick), \
              {} 1.5 or more (no frame captured in between: the screen did not update, or capture did not deliver one); \
-             {} holds next to a thrown-away frame; {} frames thrown away (a newer one was in the pool)",
+             {} holds next to a thrown-away frame (routine when the monitor is faster than the recording); \
+             {} frames thrown away (a newer one was in the pool)",
             t.busy,
             h.count,
             h.held_ticks,
