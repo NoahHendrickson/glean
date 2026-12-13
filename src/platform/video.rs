@@ -91,10 +91,16 @@ impl Shared {
 
     /// The held-frame tracker, for reports. It only counts, so a lock
     /// poisoned by a panicking thread is still fine to use. The video thread
-    /// never takes this lock in a way that waits (see `holds::Feed`), so hold
-    /// it only to copy what a report needs.
-    pub fn holds(&self) -> std::sync::MutexGuard<'_, HoldTracker> {
+    /// never takes this lock in a way that waits (see `holds::Feed`), so it
+    /// is held only to copy what a report needs: private, so that the two
+    /// methods below are the only ways in.
+    fn holds(&self) -> std::sync::MutexGuard<'_, HoldTracker> {
         self.holds.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The held-frame running totals, for the once-a-minute line.
+    pub fn held_frame_totals(&self) -> crate::holds::Stats {
+        self.holds().totals()
     }
 
     /// Logs why frames in `what` (a saved clip or recording spanning `span`)

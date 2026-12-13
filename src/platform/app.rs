@@ -408,7 +408,7 @@ impl App {
                 let (last_counts, last_holds, since) = engine.last;
                 let seconds = now.duration_since(since).as_secs_f64();
                 log::info!("{}", counts.since(&last_counts).summary(&buffer, seconds));
-                let totals = engine.shared.holds().totals();
+                let totals = engine.shared.held_frame_totals();
                 if let Some(line) = holds::minute_line(&totals.since(&last_holds), seconds) {
                     log::info!("{line}");
                 }

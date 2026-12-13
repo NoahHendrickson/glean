@@ -1,8 +1,8 @@
-//! What the tracker keeps per second and per hold, and the reports read
-//! from it for a span of time.
+//! Reading the tracker: counts and holds for a span of time, and the log
+//! lines made from them. Nothing here writes to the tracker.
 
 use super::stats::HoldCounts;
-use super::{Cause, Hold, HoldTracker, Stats, HOLD_RING, SLOTS};
+use super::{Cause, Hold, HoldTracker, Stats, HOLD_RING};
 use crate::media::{HNS_PER_SECOND, TickSpan};
 
 /// Holds listed for a saved clip or recording.
@@ -16,35 +16,7 @@ pub fn minute_line(stats: &Stats, seconds: f64) -> Option<String> {
     (stats.ticks.busy > 0).then(|| format!("held frames: last {seconds:.0} s {}", stats.describe()))
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Slot {
-    /// Which second since `origin` this slot counts; `i64::MIN` if none.
-    second: i64,
-    stats: Stats,
-}
-
-impl Slot {
-    pub(super) const EMPTY: Slot = Slot { second: i64::MIN, stats: Stats::EMPTY };
-}
-
 impl HoldTracker {
-    fn second_of(&mut self, tick: i64) -> i64 {
-        let origin = *self.origin.get_or_insert(tick);
-        (tick - origin).div_euclid(HNS_PER_SECOND)
-    }
-
-    pub(super) fn slot(&mut self, tick: i64) -> &mut Stats {
-        let second = self.second_of(tick);
-        let slot = &mut self.slots[second.rem_euclid(SLOTS as i64) as usize];
-        if slot.second != second {
-            if slot.second != i64::MIN {
-                self.lost_second = Some(self.lost_second.map_or(slot.second, |l| l.max(slot.second)));
-            }
-            *slot = Slot { second, stats: Stats::EMPTY };
-        }
-        &mut slot.stats
-    }
-
     /// Holds still kept, oldest first.
     fn kept(&self) -> impl Iterator<Item = &Hold> {
         let n = self.stored.min(HOLD_RING as u64) as usize;
@@ -56,13 +28,6 @@ impl HoldTracker {
     /// can cut a two-tick hold).
     fn held_in(&self, h: &Hold, from: i64, to: i64) -> u8 {
         (0..i64::from(h.ticks)).filter(|i| (from..to).contains(&(h.tick + i * self.frame))).count() as u8
-    }
-
-    /// Records ticks a `Feed` had to drop, from `tick` on.
-    pub(super) fn add_dropped(&mut self, n: u32, tick: i64) {
-        self.totals.dropped = self.totals.dropped.wrapping_add(n);
-        let slot = self.slot(tick);
-        slot.dropped = slot.dropped.wrapping_add(n);
     }
 
     /// Holds with a held tick in `[from, to)`, oldest first, at most `max`
@@ -213,7 +178,7 @@ struct SpanStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::holds::Drain;
+    use crate::holds::{Drain, SLOTS};
     use crate::holds::testing::*;
 
     #[test]

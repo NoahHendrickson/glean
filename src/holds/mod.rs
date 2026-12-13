@@ -44,7 +44,6 @@ mod testing;
 pub use feed::Feed;
 pub use report::minute_line;
 pub use stats::Stats;
-use report::Slot;
 use stats::{age_bucket, TickFacts};
 
 use crate::media::HNS_PER_SECOND;
@@ -308,6 +307,44 @@ impl HoldTracker {
         self.holds[at] = hold;
         self.stored += 1;
     }
+
+    /// Records ticks a `Feed` had to drop, from `tick` on.
+    fn add_dropped(&mut self, n: u32, tick: i64) {
+        self.totals.dropped = self.totals.dropped.wrapping_add(n);
+        let slot = self.slot(tick);
+        slot.dropped = slot.dropped.wrapping_add(n);
+    }
+
+    fn second_of(&mut self, tick: i64) -> i64 {
+        let origin = *self.origin.get_or_insert(tick);
+        (tick - origin).div_euclid(HNS_PER_SECOND)
+    }
+
+    /// The counts for `tick`'s second, started afresh if the slot still
+    /// held an older second.
+    fn slot(&mut self, tick: i64) -> &mut Stats {
+        let second = self.second_of(tick);
+        let slot = &mut self.slots[second.rem_euclid(SLOTS as i64) as usize];
+        if slot.second != second {
+            if slot.second != i64::MIN {
+                self.lost_second = Some(self.lost_second.map_or(slot.second, |l| l.max(slot.second)));
+            }
+            *slot = Slot { second, stats: Stats::EMPTY };
+        }
+        &mut slot.stats
+    }
+}
+
+/// One second's counts, for span queries.
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Which second since `origin` this slot counts; `i64::MIN` if none.
+    second: i64,
+    stats: Stats,
+}
+
+impl Slot {
+    const EMPTY: Slot = Slot { second: i64::MIN, stats: Stats::EMPTY };
 }
 
 #[cfg(test)]
