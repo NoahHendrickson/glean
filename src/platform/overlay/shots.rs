@@ -23,7 +23,7 @@ use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{GUID, HSTRING, Interface};
 
-use super::panel::{DeviceKind, Id, Panel, Select, Tab};
+use super::panel::{DeviceKind, Id, Panel, Select, Tab, VK_DOWN};
 use super::render::Renderer;
 use super::theme::{PANEL_HEIGHT, PANEL_WIDTH, Rect};
 use super::thumbnails::Thumbnails;
@@ -32,8 +32,6 @@ use super::{AudioDevices, Model, StorageInfo, test_model, test_release};
 use crate::config::Config;
 use crate::platform::audio::AudioDevice;
 use crate::update::{CheckOutcome, Release, UpdateState};
-
-const VK_DOWN: u16 = 0x28;
 
 fn model() -> Model {
     let device = |i: usize, name: &str| AudioDevice { id: format!("{{dev-{i}}}"), name: name.into(), is_default: i == 0 };

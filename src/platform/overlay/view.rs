@@ -450,7 +450,8 @@ impl Panel {
         let selected = self.chosen(d.select);
         let n = choices.len();
         // A divider adds its height under its row (lists with one are short
-        // and never scroll).
+        // and never scroll). Only one is laid out.
+        debug_assert!(choices.iter().filter(|c| c.divider_after).count() <= 1, "one divider per list");
         let divider = choices.iter().position(|c| c.divider_after).filter(|&i| i + 1 < n);
         let extra = if divider.is_some() { MENU_DIVIDER_H } else { 0.0 };
         let list_h = |rows: usize| 2.0 * MENU_PAD + rows as f32 * MENU_ROW_H + extra;

@@ -66,7 +66,7 @@ const VK_SPACE: u16 = 0x20;
 const VK_END: u16 = 0x23;
 const VK_HOME: u16 = 0x24;
 const VK_UP: u16 = 0x26;
-const VK_DOWN: u16 = 0x28;
+pub(super) const VK_DOWN: u16 = 0x28;
 const VK_SNAPSHOT: u16 = 0x2C;
 const VK_F4: u16 = 0x73;
 
