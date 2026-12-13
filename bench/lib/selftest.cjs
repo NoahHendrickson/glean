@@ -6,7 +6,8 @@
 // to report exactly what was put in: a clean clip is clean, one repeated
 // and one skipped frame are counted, 80 ms of audio delay is measured as
 // 80 ms, a missing tail is seen, a blurrier encode scores lower and is
-// flagged as a regression. With `--glean`, glean's own replay ring and MP4
+// flagged as a regression, the scene's hard stretch takes more bits than its
+// easy one and each is scored on its own. With `--glean`, glean's own replay ring and MP4
 // writers then handle the clean stream (tests/bench_pipeline.rs) and their
 // output is held to the same checks.
 //
@@ -121,7 +122,7 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
     // 1. The scene is the pinned one, and markers survive a round trip.
     const { scene: sceneData, sha256 } = scene.load(cacheDir);
     assert.equal(sha256, scene.SCENE_SHA256);
-    const fields = { counter: 7654321, sceneIndex: 1919, audioMs: 16777215, audioValid: true };
+    const fields = { counter: 7654321, sceneIndex: scene.LOOP - 1, audioMs: 16777215, audioValid: true };
     const levels = Uint8Array.from(scene.encodeMarkers(fields), bit => (bit ? 235 : 16));
     assert.deepEqual(scene.decodeMarkers(levels), fields);
     levels[5] = levels[5] > 128 ? 16 : 235;
@@ -137,8 +138,10 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
     }
 
     // 3. Clips with known contents. Frame k of a faithful 120 fps recording
-    // of the 240 Hz source shows present first + 2k.
-    const first = 2 * SOURCE_HZ;
+    // of the 240 Hz source shows present first + 2k. The clips straddle the
+    // scene's two stretches: a second and a half of easy, then of hard.
+    const first = scene.STRETCH - 1.5 * SOURCE_HZ;
+    const seconds = 10; // how long the pretend source ran: past the clips' last frame
     const count = 3 * FPS;
     const clean = Array.from({ length: count }, (_, k) => first + 2 * k);
     // One repeat (frame 100 shows frame 99's picture again), then one
@@ -162,10 +165,10 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
         faulty: { replay: files.faulty },
         blurry: { replay: files.blurry },
     })) {
-        runs[name] = await analyze.analyzeRun(fakeRun(path.join(workDir, name), { seconds: 6, events, clips }), sceneData);
+        runs[name] = await analyze.analyzeRun(fakeRun(path.join(workDir, name), { seconds, events, clips }), sceneData);
         assert.deepEqual(runs[name].problems, [], `${name}: ${runs[name].problems.join('; ')}`);
     }
-    const off = await analyze.analyzeRun(fakeRun(path.join(workDir, 'off'), { seconds: 6, events, clips: {}, mode: 'off' }), sceneData);
+    const off = await analyze.analyzeRun(fakeRun(path.join(workDir, 'off'), { seconds, events, clips: {}, mode: 'off' }), sceneData);
 
     // 4. The clean clip measures clean.
     const c = runs.clean.metrics;
@@ -189,6 +192,17 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
     assert.equal(c['health.pipelineRestarts'], 0);
     log(`clean clip: VMAF ${c['quality.vmaf']}, audio lag ${c['sync.lagMeanMs']} ms, ${c['smooth.uniqueFps']} unique fps`);
 
+    // 4b. The two stretches are told apart: at one quality setting the hard
+    // one takes several times the bits and still comes out worse.
+    const rate = runs.clean.details.replay.bitrate;
+    assert.deepEqual(rate.perSecond.map(second => second.stretch), ['easy', 'mixed', 'hard']);
+    assert.ok(c['hard.bitrateMbps'] > 3 * c['easy.bitrateMbps'], `hard stretch ${c['hard.bitrateMbps']} Mbps against easy ${c['easy.bitrateMbps']} Mbps`);
+    assert.ok(c['hard.psnrY'] < c['easy.psnrY'], `hard stretch PSNR ${c['hard.psnrY']} should be below easy ${c['easy.psnrY']}`);
+    assert.ok(c['quality.psnrY'] < c['easy.psnrY'] && c['quality.psnrY'] > c['hard.psnrY'], 'the whole clip scores between its stretches');
+    assert.ok(c['quality.peakSecondMbps'] >= c['hard.bitrateMbps'] * 0.9, 'the busiest second is in the hard stretch');
+    near((rate.perSecond[0].mbps + rate.perSecond[1].mbps + rate.perSecond[2].mbps) / 3, c['quality.bitrateMbps'], c['quality.bitrateMbps'] * 0.02, 'seconds add up to the clip');
+    log(`stretches: easy ${c['easy.bitrateMbps']} Mbps at ${c['easy.psnrY']} dB, hard ${c['hard.bitrateMbps']} Mbps at ${c['hard.psnrY']} dB`);
+
     // 5. Injected faults are measured as injected.
     const f = runs.faulty;
     assert.equal(f.details.replay.smooth.repeats, 1, 'one repeated frame');
@@ -200,7 +214,7 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
 
     // 6. A worse encode scores lower everywhere and is flagged.
     const b = runs.blurry.metrics;
-    for (const key of ['quality.vmaf', 'quality.psnrY', 'quality.ssim', 'quality.detailPsnrY', 'quality.darkPsnrY', 'quality.hudSsim']) {
+    for (const key of ['quality.vmaf', 'quality.psnrY', 'quality.ssim', 'quality.detailPsnrY', 'quality.darkPsnrY', 'quality.hudSsim', 'easy.psnrY', 'hard.psnrY', 'hard.vmaf']) {
         assert.ok(b[key] < c[key], `${key}: blurry ${b[key]} should be below clean ${c[key]}`);
     }
     assert.ok(c['quality.vmaf'] - b['quality.vmaf'] > 3, 'the blurry clip loses more than 3 VMAF');
@@ -234,7 +248,7 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
         // The ring was asked for its last `replaySeconds`; the recorder was
         // started and stopped at these source presents.
         const piped = await analyze.analyzeRun(fakeRun(path.join(workDir, 'piped'), {
-            seconds: 6,
+            seconds,
             events: {
                 ...events,
                 'record-start': (first + 2 * made.recordFirstFrame) / SOURCE_HZ,
@@ -263,8 +277,10 @@ async function selftest({ workDir, cacheDir, withGlean, keep }) {
         assert.ok(p['record.endGapMs'] >= made.audioLagMs - 30 && p['record.endGapMs'] <= made.audioLagMs + 10,
             `glean recording ends ${p['record.endGapMs']} ms before its last frame; its sound was ${made.audioLagMs} ms behind`);
         near(p['record.audioMinusVideoMs'], 0, 25, 'glean recording: sound and picture end together');
-        // The muxer must not touch the picture: the same frames score the same.
-        near(p['quality.psnrY'], c['quality.psnrY'], 0.6, 'glean replay PSNR against its source');
+        // The muxer must not touch the picture: the same frames score the
+        // same. The replay is the clip's end, so the frames both have in
+        // full are the hard stretch's.
+        near(p['hard.psnrY'], c['hard.psnrY'], 0.05, 'glean replay PSNR against its source');
         log(`glean pipeline: replay ${p['replay.durationS']} s, audio lag ${p['sync.lagMeanMs']} ms, PSNR ${p['quality.psnrY']} dB`);
     }
 

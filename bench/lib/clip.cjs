@@ -31,12 +31,12 @@ async function probe(file) {
     };
 }
 
-// Presentation timestamps (seconds, ascending) of the frames a player
-// shows, and the video's bit rate over them.
+// Presentation timestamps (seconds, ascending) and sizes in bytes of the
+// frames a player shows, and the size of the whole video stream.
 async function videoTiming(file) {
     const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
         'packet=pts_time,size,flags', '-of', 'csv=p=0', file]);
-    const pts = [];
+    const shown = [];
     let bytes = 0;
     let keyframes = 0;
     for (const line of stdout.toString().split(/\r?\n/)) {
@@ -45,16 +45,16 @@ async function videoTiming(file) {
         bytes += Number(size);
         if (flags.includes('D')) continue; // decoded but never shown
         if (flags.includes('K')) keyframes++;
-        pts.push(Number(time));
+        shown.push({ pts: Number(time), size: Number(size) });
     }
-    pts.sort((a, b) => a - b);
-    return { pts, bytes, keyframes };
+    shown.sort((a, b) => a.pts - b.pts);
+    return { pts: shown.map(packet => packet.pts), sizes: shown.map(packet => packet.size), bytes, keyframes };
 }
 
 // One full decode of the file, every stream. Returns one entry per shown
-// frame, with its timestamp and what its marker strip says (`marker` is
-// null where the strip could not be read), and ffmpeg's complaints, which
-// are empty when the file plays cleanly.
+// frame, with its timestamp, its size in the file and what its marker strip
+// says (`marker` is null where the strip could not be read), and ffmpeg's
+// complaints, which are empty when the file plays cleanly.
 async function readFrames(file) {
     const [timing, decoded] = await Promise.all([
         videoTiming(file),
@@ -68,7 +68,7 @@ async function readFrames(file) {
     if (!Number.isInteger(count) || count !== timing.pts.length) {
         throw new Error(`${file}: decoded ${count} frames but the file lists ${timing.pts.length} shown packets. ${errors.slice(0, 300)}`);
     }
-    const frames = timing.pts.map((pts, index) => ({ index, pts, marker: scene.decodeMarkers(decoded.stdout, index * size) }));
+    const frames = timing.pts.map((pts, index) => ({ index, pts, size: timing.sizes[index], marker: scene.decodeMarkers(decoded.stdout, index * size) }));
     return { frames, bytes: timing.bytes, keyframes: timing.keyframes, errors };
 }
 

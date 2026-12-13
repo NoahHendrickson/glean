@@ -11,6 +11,7 @@ const path = require('node:path');
 const clip = require('./clip.cjs');
 const measure = require('./measure.cjs');
 const quality = require('./quality.cjs');
+const scene = require('./scene.cjs');
 const { round } = require('./tools.cjs');
 
 // Smoothness, sync and (when asked) quality of one clip.
@@ -24,6 +25,7 @@ async function analyzeClip(file, { player, sceneData, workDir, expectedStep, wit
         decodeErrors: errors.slice(0, 500),
         frames,
         bitrateMbps: round((bytes * 8) / info.video.durationS / 1e6, 2),
+        bitrate: measure.bitrate(frames, fps),
         smooth: measure.smoothness(frames, player, fps, expectedStep),
         sync: info.audio.length ? measure.sync(frames, await clip.readAudio(file)) : { clicks: 0 },
     };
@@ -51,13 +53,15 @@ function gleanLog(text) {
         Object.keys(health).forEach((key, i) => { health[key] += Number(match[i + 1]); });
     }
     const version = find(/glean ([\d.]+\S*) starting/);
-    const encoder = find(/starting encoder (\d+)x(\d+) @ (\d+) fps, (\d+) Mbps, (.+)$/);
+    // "..., 150 Mbps, AV1", or from builds with rate-control modes
+    // "..., 300 Mbps ceiling, quality 28 rate control, AV1".
+    const encoder = find(/starting encoder (\d+)x(\d+) @ (\d+) fps, (\d+) Mbps(?: ceiling)?(?:, (.+) rate control)?, ([^,]+)$/);
     const tuning = find(/(NVENC \w+: .+)$/);
     const capture = lines.filter(line => / capture: /.test(line)).map(line => line.replace(/^.*? capture: /, ''));
     const lockWaits = lines.map(line => /drain avg ([\d.]+) ms, max ([\d.]+) ms/.exec(line)).filter(Boolean);
     return {
         version: version ? version[1] : null,
-        encoder: encoder ? { width: Number(encoder[1]), height: Number(encoder[2]), fps: Number(encoder[3]), mbps: Number(encoder[4]), codec: encoder[5].trim() } : null,
+        encoder: encoder ? { width: Number(encoder[1]), height: Number(encoder[2]), fps: Number(encoder[3]), mbps: Number(encoder[4]), rateControl: encoder[5] || null, codec: encoder[6].trim() } : null,
         tuning: tuning ? tuning[1] : null,
         capture,
         health,
@@ -116,12 +120,17 @@ async function analyzeRun(runDir, sceneData) {
         put('quality', replay.quality, ['vmaf', 'vmafP05', 'vmafMin', 'psnrY', 'ssim', 'detailPsnrY', 'detailSsim', 'darkPsnrY', 'darkSsim',
             'grainPsnrY', 'grainSsim', 'hudPsnrY', 'hudSsim', 'guessedFrames']);
         metrics['quality.bitrateMbps'] = replay.bitrateMbps;
+        put('quality', replay.bitrate, ['peakSecondMbps']);
+        for (const name of scene.STRETCHES) {
+            put(name, replay.quality.stretches[name] || {}, ['vmaf', 'vmafP05', 'psnrY', 'ssim', 'detailPsnrY', 'darkPsnrY']);
+            put(name, { bitrateMbps: replay.bitrate.stretches[name] });
+        }
         put('smooth', replay.smooth, ['uniqueFps', 'repeatPct', 'onCadencePct', 'longestHoldMs', 'cadenceMeanAbsMs', 'cadenceP99AbsMs',
             'tsErrorP99Ms', 'tsDriftMsPerMin', 'ptsIrregular', 'backwards', 'invalidMarkers']);
         put('sync', replay.sync, ['lagMeanMs', 'lagSdMs', 'lagLastMs', 'lagDriftMsPerMin', 'clicks']);
         metrics['replay.playable'] = replay.playable;
         put('replay', measure.replayBounds(replay.frames, player, replay.info, 'save'));
-        details.replay = { info: replay.info, smooth: replay.smooth, sync: replay.sync, quality: replay.quality, decodeErrors: replay.decodeErrors };
+        details.replay = { info: replay.info, smooth: replay.smooth, sync: replay.sync, quality: replay.quality, bitrate: replay.bitrate, decodeErrors: replay.decodeErrors };
         if (replay.info.video.width !== sceneData.width || replay.info.video.height !== sceneData.height) {
             problems.push(`the replay is ${replay.info.video.width}x${replay.info.video.height}, not the scene's size`);
         }

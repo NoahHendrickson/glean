@@ -4,6 +4,7 @@
 // where it should, and what recording cost the PC.
 
 const fs = require('node:fs');
+const scene = require('./scene.cjs');
 const { mean, sd, median, percentile, slope, round } = require('./tools.cjs');
 
 // Unique frames, repeats, cadence and timestamp error.
@@ -96,6 +97,37 @@ function smoothness(frames, player, fps, expectedStep) {
         tsDriftMsPerMin: round(tsDrift),
         ptsIrregular: irregular,
     };
+}
+
+// Where the bits went: each whole second of the clip, the busiest second
+// anywhere in it, and each stretch of the scene (easy, hard). A second is
+// named after its stretch, or 'mixed' when it straddles two.
+function bitrate(frames, fps) {
+    const mbps = (bytes, count) => round((bytes * 8 * fps) / count / 1e6, 2);
+    const stretchOf = frame => (frame.marker ? scene.stretchOf(frame.marker.sceneIndex) : null);
+    const perSecond = [];
+    for (let from = 0; from + fps <= frames.length; from += fps) {
+        const second = frames.slice(from, from + fps);
+        const names = new Set(second.map(stretchOf).filter(Boolean));
+        perSecond.push({
+            mbps: mbps(second.reduce((total, frame) => total + frame.size, 0), fps),
+            stretch: names.size === 1 ? [...names][0] : 'mixed',
+        });
+    }
+    let window = 0;
+    let peak = 0;
+    for (let i = 0; i < frames.length; i++) {
+        window += frames[i].size;
+        if (i >= fps) window -= frames[i - fps].size;
+        if (i >= fps - 1 && window > peak) peak = window;
+    }
+    const stretches = {};
+    for (const name of scene.STRETCHES) {
+        const own = frames.filter(frame => stretchOf(frame) === name);
+        // Under half a second of a stretch says little about its rate.
+        if (own.length >= fps / 2) stretches[name] = mbps(own.reduce((total, frame) => total + frame.size, 0), own.length);
+    }
+    return { perSecond, peakSecondMbps: frames.length >= fps ? mbps(peak, fps) : null, stretches };
 }
 
 const CLICK_RATE = 48000;
@@ -326,4 +358,4 @@ function sourceHealth(player, expectedFps) {
     return problems;
 }
 
-module.exports = { smoothness, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, CLICK_RATE, CLICK_SAMPLES };
+module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, CLICK_RATE, CLICK_SAMPLES };

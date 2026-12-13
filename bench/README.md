@@ -1,0 +1,306 @@
+# glean's benchmark
+
+A release check that runs on its own. Instead of recording a game by hand
+after every change, one command has glean record a scene the benchmark
+draws itself, then measures what came out: picture quality against the
+exact frames that were on screen, smoothness, sound sync, whether clips
+start and end where they should, and what recording costs.
+
+```
+node bench/bench.cjs run
+```
+
+That measures the glean that is running, compares it with the stored
+baseline for this PC (`bench/baselines/<pc name>.json`) and writes a report.
+It takes about 90 seconds of screen time, then about two minutes of
+scoring in the background. To measure a build that isn't installed:
+
+```
+node bench/bench.cjs run --glean target\release\glean.exe --label my-change
+```
+
+The exit code is 0 when nothing got worse, 1 for a regression or a broken
+hard limit, 2 when the run can't be trusted or compared, 3 when the
+benchmark declined to start.
+
+## What you need
+
+- The Windows PC glean ships for: an NVIDIA GPU and a 2560x1440 display at
+  240 Hz as the main display.
+- Node 20 or newer, and `ffmpeg` and `ffprobe` on PATH, built with libvmaf
+  (and libsvtav1 for the self-test). The full builds from gyan.dev have both.
+- Nothing else. The program that draws the scene is one C# file,
+  `source/BenchSource.cs`, compiled on first use with the compiler that is
+  part of Windows.
+
+## What a run does to the PC
+
+- It **takes over the main display** with a full-screen moving scene, twice:
+  28 seconds with nothing recording, then 46 seconds with glean recording
+  (31 seconds, once, with `--replay-only`).
+  It plays a **quiet click once a second** on the default sound output; that
+  click is how sound-to-picture delay is measured. Press Q or Esc to stop
+  it; the benchmark then stops and puts everything back.
+- It **closes the glean that is running** and starts it again afterwards.
+  That glean's unsaved replay buffer is lost; clips already saved are not
+  touched. It refuses to start while glean is recording.
+- The glean being measured runs on **settings and files of its own**
+  inside the result folder (AV1, 120 fps, 150 Mbps, 20 s replay on the SSD),
+  so your settings, log and clips folder are never read or changed. This
+  works by starting glean with `APPDATA` and `LOCALAPPDATA` pointing at the
+  result folder; glean itself has no benchmark mode.
+- If **NVIDIA Instant Replay** is on, the benchmark stops, because a second
+  recorder would be measured along with glean. `--pause-nvidia` switches it
+  off for the run and back on afterwards.
+- It **won't start while the PC is in use**: keyboard or mouse input in the
+  last two minutes, a full-screen window in front, or anything else using
+  the GPU. `--force` overrides that.
+- It **stops if another program starts encoding video** on the GPU during a
+  run (an ffmpeg job, another recorder, glean's own hardware tests), and
+  names the program. Two encoders share one chip, so the numbers would not
+  be the recorder's own.
+
+### It is light on the GPU, on purpose
+
+The scene comes with a fixed amount of extra GPU work per frame, so that
+recording is measured on a card that is clocked up as it is in a game. On
+the RTX 5090 that is about 36% GPU and 246 W.
+
+An earlier version also had a scenario that saturated the GPU. On
+2026-12-12 it took this PC's RTX 5090 offline two seconds after the card
+passed 500 W, and the PC had to be restarted. That scenario is gone, and
+two limits in `lib/run.cjs` keep it gone:
+
+- `MAX_LOAD`: no run may ask for more GPU work than a level that has run
+  cleanly here (36% GPU, 246 W), which is the level the benchmark uses;
+- `POWER_LIMIT_W`: every run is stopped the moment the card draws 320 W.
+
+So the benchmark does not answer "what does recording cost a game with no
+GPU headroom". It answers what recording costs a game that has some.
+
+## What it measures
+
+A pass runs each scenario twice: once with nothing recording, for the cost
+baseline, then with the recorder.
+
+| Scenario | The source | What it shows |
+|---|---|---|
+| `pace240` | 240 new frames a second, locked to the display | The usual case: a game at the display's refresh rate, recorded at 120 fps. Saves a replay, then starts and stops a 12 s recording. |
+| `pace120` | 120 new frames a second on the 240 Hz display | A source at exactly the recording's rate, where any pacing error shows as a repeated or skipped frame. Only with `--suite full`. |
+
+Every metric is named `<scenario>.<group>.<name>`, for example
+`pace240.quality.vmaf`. The groups:
+
+| Group | Measured from | Metrics |
+|---|---|---|
+| `quality` | The saved replay against the exact frames that were on screen, over one whole loop of the scene | VMAF (mean, worst 5%, worst frame), PSNR, SSIM, and PSNR/SSIM of four regions: fine detail, a dark area, film-grain noise, static text. Bit rate of the clip and of its busiest second. |
+| `easy`, `hard` | The same, for each stretch of the scene on its own | VMAF (mean, worst 5%), PSNR, SSIM, PSNR of the fine detail and of the dark area, and the bit rate spent there. |
+| `smooth` | The frame number drawn into every frame | Unique frames a second, repeated frames, share of frames on the expected step, longest held frame, cadence error, timestamp error against the moment each frame was shown, timestamp drift, frames out of order. |
+| `sync` | The clicks in the saved sound against the frames they were played with | Sound-to-picture delay (mean, spread, at the last click, drift). Positive means the sound is late. |
+| `replay` | The saved replay as a file | Decodes without errors, length, how much of the newest footage is missing at the end, sound end against picture end. |
+| `record` | A recording started and stopped at known frames | Decodes, first frame after the start command, footage missing before the stop command, length error, delay, unique frames. |
+| `cost` | 20 s with only the replay buffer running | GPU use and power over recording off, NVENC use, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, and the source's own frame rate, 1% low and late frames against recording off. |
+| `health` | glean's own log | Pipeline restarts, tick skips, late ticks, lost audio captures, errors and warnings. |
+| `off` | The run with nothing recording | For reference; never judged. |
+
+`lib/metrics.cjs` lists every metric with its unit, which direction is
+better, and its limits.
+
+**Read PSNR and SSIM, not VMAF, on this scene.** VMAF stays within a point
+or two of its ceiling here whatever the encoder does: fast motion hides
+loss from it, so the hard stretch reads 100 even where PSNR shows eight
+decibels lost, and the easy stretch tops out near 98.6. It is still
+reported, and a real collapse would move it, but PSNR and SSIM, whole-frame,
+per stretch and per region, are the numbers that tell two builds or two
+settings apart.
+
+### How the pieces work
+
+- **The scene** (`lib/scene.cjs`) is generated from integer arithmetic, so
+  it is the same bytes on any machine; its SHA-256 is pinned in the code and
+  checked on every load. It is a detailed map, a dark panel, film-grain
+  noise, moving sprites and static text, composed from a few textures by
+  copying rectangles. One loop is 16 s in two stretches:
+  - **easy**, 8 s: the map drifts a few pixels a second, the sprites amble,
+    the grain stands still. Like standing still in a game.
+  - **hard**, 8 s: the map sweeps at up to 3200 pixels a second, the sprites
+    race, the grain is new every frame and two areas show a different patch
+    of noise every frame, which an encoder can't predict from the frame
+    before. Like a fight full of particle effects.
+
+  Hard means hard to encode. For the GPU every frame is the same dozen
+  copies in either stretch, so the load on the card does not change.
+- **The source** (`source/BenchSource.cs`) draws it full screen with exact
+  GPU copies (no scaling, no blending), so what is on screen is bit for bit
+  what the analysis rebuilds as the reference. It writes down the moment
+  every frame was shown and sends glean its tray commands (save, start and
+  stop recording) at fixed frames.
+- **The top 48 rows** of every frame carry its number, the scene frame it
+  shows and the sound clock, as black and white blocks with a checksum. The
+  analysis reads them back from the recording, which is how it knows, for
+  every recorded frame, which source frame it is and when it was shown.
+- **Scoring** (`lib/analyze.cjs`, `measure.cjs`, `quality.cjs`) needs only
+  the run folder, not the GPU. It runs after the PC has been handed back.
+
+## Verdicts, baselines and noise
+
+A baseline is one or more passes of one build: for every metric, the median
+and how far the passes disagreed. A later run is judged against it:
+
+- **tolerance** = the largest of the metric's floor (the smallest change
+  worth caring about), 3 standard deviations of the baseline passes, and
+  the whole range the baseline passes covered;
+- a metric that moved the wrong way by more than its tolerance is a
+  **regression**; the right way, an **improvement**; a metric with no
+  better direction (sound delay, say) that moved either way is **changed**;
+- **hard limits** hold whatever the baseline says: the files must decode,
+  sound must stay within 80 ms of picture, a replay may miss at most 500 ms
+  at its end, a recording 250 ms at its start and 400 ms at its end, no
+  frame out of order, no pipeline restart, no error in glean's log.
+
+After a release, or a change that is meant to move the numbers, take a new
+baseline and commit it. Either run passes back to back:
+
+```
+node bench/bench.cjs baseline --runs 3
+```
+
+or build it from passes you ran one at a time (`run --no-compare`):
+
+```
+node bench/bench.cjs baseline --from bench\results\<pass 1> bench\results\<pass 2> ...
+```
+
+Both write `bench/baselines/<pc name>.json` and, beside it, a noise table
+(`<pc name>.noise.md`). With fewer than three passes the noise is not
+measured yet and tolerances are mostly the floors, which the table says. A
+baseline is tied to the PC, the display, the recorder settings, the scene
+and the GPU load; a run that differs in any of them is reported as not
+comparable rather than judged.
+
+### Measured noise
+
+Not measured yet. No pass of the current scene has run on this PC without
+something else using the encoder, so there is no baseline in
+`bench/baselines/` and `run` reports "NOT COMPARED" until one is taken with
+the commands above. The noise table is written next to the baseline when it
+is.
+
+## Comparing recorder settings: flat against variable bit rate
+
+The scene's two stretches exist for this. A recorder that spends bits by
+need should use few in the easy stretch and many in the hard one; a flat
+one spends about the same in both. Every pass reports, for the saved
+replay:
+
+- the bit rate **second by second**, each second marked easy, hard or mixed,
+  and the **busiest second** anywhere in the clip (`quality.peakSecondMbps`),
+  which is the number to hold against a ceiling;
+- the bit rate and the quality **of each stretch** (`easy.*`, `hard.*`).
+
+Any setting in glean.toml can be set for the glean under test:
+
+```
+node bench/bench.cjs run --glean <glean.exe> --replay-only --label flat-150
+node bench/bench.cjs run --glean <glean.exe> --replay-only --label flat-300 --bitrate 300
+node bench/bench.cjs run --glean <glean.exe> --replay-only --label quality-25 --bitrate 300 --set video.rate_control=quality --set video.quality=25
+node bench/bench.cjs table benchesults<flat-150> benchesults<flat-300> benchesults<quality-25>
+```
+
+- `--bitrate` and `--set <table>.<key>=<value>` go into the settings file
+  the glean under test starts on, and into the result, so two results on
+  different settings are never judged against each other.
+- `--replay-only` is the short pass: no recording-off run and no start/stop
+  recording, about 45 seconds on screen. It has no cost-over-off numbers.
+- A run on settings of its own is measured and not compared with the
+  baseline (give `--baseline <file>` to compare it with one of its own).
+- `table` prints the runs side by side with their second-by-second bit
+  rates.
+- If the glean under test does not know a setting, the run **stops** and
+  quotes glean's own complaint. glean would otherwise set the file aside
+  and record on its defaults, and the result would describe the wrong
+  thing. The run also stops if glean's log shows a different frame rate,
+  bit rate or codec than was asked for.
+
+What the scene shows, from the GPU's AV1 encoder driven through ffmpeg with
+settings like glean's (not glean itself, and not a live run; one loop of
+the scene, 2026-12-12):
+
+| Encoder setting | Easy: Mbps | Easy: PSNR | Hard: Mbps | Hard: PSNR | Busiest second |
+|---|---:|---:|---:|---:|---:|
+| 150 Mbps flat | 140 | 51.6 dB | 151 | 35.7 dB | 157 Mbps |
+| 300 Mbps flat | 161 | 52.6 dB | 302 | 43.5 dB | 311 Mbps |
+| 150 Mbps average under a 300 ceiling | 108 | 50.3 dB | 203 | 38.3 dB | 310 Mbps |
+| Constant quality 20 under a 300 ceiling | 78 | 49.2 dB | 223 | 39.8 dB | 242 Mbps |
+| Constant quality 30, no ceiling | 28 | 42.4 dB | 40 | 29.9 dB | 42 Mbps |
+
+So the hard stretch is starved at 150 Mbps and the easy one is not, which
+is the difference the comparison needs to show.
+
+## What runs in CI and what needs the GPU
+
+| | Where | What it covers |
+|---|---|---|
+| `node bench/bench.cjs selftest --glean` | CI (`.github/workflows/checks.yml`) and any PC; no GPU | The measuring itself, and glean's replay ring and MP4 writers. |
+| `node bench/bench.cjs run` | The PC with the NVIDIA GPU and the 240 Hz display | Everything real: capture, pacing, NVENC quality, sound sync, cost. |
+
+The self-test encodes the scene in software (libsvtav1 and AAC) into clips
+with known contents and requires the analysis to report them exactly: a
+clean clip measures clean, one repeated and one skipped frame are counted
+as one and one, 80 ms of sound delay is measured as 80 ms, a blurrier
+encode scores lower in every quality metric and is flagged as a
+regression. With `--glean` the clean stream then goes through glean's own
+replay ring and both MP4 writers (`tests/bench_pipeline.rs`), and the files
+they write are held to the same checks: every frame present and in order,
+timestamps exact, sound in step, nothing missing at the start, the picture
+untouched.
+
+CI can't cover capture, NVENC or cost: GitHub's Windows runners have no
+NVIDIA GPU and no real display. Those need the run on the PC.
+
+## Comparing with NVIDIA Instant Replay
+
+```
+node bench/bench.cjs run --recorder nvidia --no-compare --label nvidia
+```
+
+runs the same scenario with Instant Replay as the recorder, driven through
+the NVIDIA app's own local agent. Its replay length and quality are
+whatever the NVIDIA app is set to, so set them to match first: a replay
+longer than 20 s reaches back before the scene started. Start and stop
+recordings are not exercised, and its clip is taken from your Videos
+folder into the result folder (`--nvidia-folder` if yours is elsewhere).
+Compare the two `report.md` files side by side; a baseline is per recorder.
+This mode has not been run yet.
+
+## Other commands
+
+```
+node bench/bench.cjs run --suite full        # both scenarios, about 2.5 minutes on screen
+node bench/bench.cjs compare <result folder> # judge a saved result again
+node bench/bench.cjs analyze <pass folder>   # score a pass again (needs --keep-clips)
+node bench/bench.cjs table <result folders>  # results side by side
+```
+
+Results go to `bench/results/<time>-<label>/` (not committed): `report.md`
+to read, `result.json` with every number and per-clip details,
+`verdict.json` with the judgement, and one folder per run with what the
+source logged, the resource samples and glean's log. Clips are deleted
+after scoring unless `--keep-clips` is given or the pass couldn't be
+trusted. Kept clips have the microphone on their second sound track.
+
+## Limits worth knowing
+
+- The benchmark records the desktop compositor's view of a full-screen
+  window, as glean does for a borderless game. It does not reproduce a
+  game's CPU load, its own audio mix, or anti-cheat.
+- Cost numbers depend on the GPU load in `lib/run.cjs`, chosen on this PC.
+  On a different GPU, choose a load that sits near a third of the card and
+  take a new baseline.
+- One GPU, one encoder: two things recording or encoding at once measure
+  each other. That includes another checkout running glean's hardware
+  tests (`cargo test hardware_`). The benchmark stops and names the
+  program, but it is quicker not to start them together.
+- Sound delay includes the sound device's own output delay, which the
+  source reports but does not remove. It is constant on one PC, so the
+  number is comparable from run to run rather than exact.

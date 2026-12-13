@@ -10,14 +10,25 @@
 // Layout of a 2560x1440 frame:
 //   y 0..47      marker strip: 64x2 blocks carrying the present counter,
 //                the scene index and the audio clock (see `encodeMarkers`)
-//   the rest     a detailed "world" panning on a 3:2 Lissajous path, with
+//   the rest     a detailed "world", with
 //                - six opaque sprites crossing the upper left,
 //                - a static HUD panel of sharp text (top right),
 //                - a dark panel of faint shadow detail (bottom right),
-//                - a panel of temporal grain, a new tile each frame
-//                  (bottom left).
-// The regions of interest in `ROI` never overlap a sprite, so each isolates
-// one kind of content.
+//                - a panel of grain (bottom left).
+// The regions of interest in `ROI` never overlap a sprite or a burst, so
+// each isolates one kind of content.
+//
+// One loop is two stretches of eight seconds, so that a recorder which
+// spends bits by need (variable bit rate) can be told from one that spends
+// the same everywhere:
+//   easy   the world drifts a few pixels a second, the sprites amble and
+//          the grain stands still: little changes from frame to frame.
+//   hard   the world sweeps at up to 3200 pixels a second, the sprites
+//          race, the grain is new every frame and two "bursts" show a
+//          different patch of noise every frame, which no encoder can
+//          predict from the frame before.
+// Hard means hard to encode. Every frame is the same dozen copies for the
+// GPU, in either stretch.
 
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
@@ -26,7 +37,10 @@ const path = require('node:path');
 const WIDTH = 2560;
 const HEIGHT = 1440;
 const STRIP = 48;
-const LOOP = 1920; // scene frames in one loop: 8 s at 240 scene frames a second
+const LOOP = 3840; // scene frames in one loop: 16 s at 240 scene frames a second
+const STRETCH = LOOP / 2; // the easy stretch, then the hard one
+const STRETCHES = ['easy', 'hard'];
+const stretchOf = sceneIndex => STRETCHES[Math.floor((sceneIndex % LOOP) / STRETCH)];
 const OPS = 12;
 const OP_INTS = 7; // texture, srcX, srcY, width, height, dstX, dstY
 const MAGIC = 'GLBS0001';
@@ -47,7 +61,7 @@ const CONTENT = [0, STRIP, WIDTH, HEIGHT - STRIP];
 
 // Pinned once the generator settled. A mismatch means the generator or the
 // JavaScript engine changed the picture, and old results no longer compare.
-const SCENE_SHA256 = 'aa97ecb12c552f5f7c8526ab4beb8725db274b47d0fd2651ce2fbf64ed931128';
+const SCENE_SHA256 = 'f4b09a7fba3cab3da4ee836f6257c9363afa488c7cf97931a678384b4c3d7890';
 
 function hash32(x, y, seed) {
     let h = Math.imul(x, 0x27d4eb2d) ^ Math.imul(y, 0x165667b1) ^ Math.imul(seed, 0x9e3779b1);
@@ -268,6 +282,28 @@ function makeGrain(tileWidth, tileHeight, tiles) {
     return tex;
 }
 
+// Two areas that show a different patch of this noise every frame in the
+// hard stretch, like particle effects: left of the regions of interest.
+const BURSTS = [[120, 200, 640, 360], [760, 620, 640, 360]];
+const BURST_FIELD = [2560, 1024];
+
+function makeBurst(width, height) {
+    const tex = texture(width, height);
+    const coarse = valueNoise(width, height, 5, 71);
+    const fine = valueNoise(width, height, 2, 72);
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            const i = y * width + x;
+            const noise = hash32(x, y, 73);
+            const v = 40 + ((coarse[i] * 90) >> 8) + ((fine[i] * 70) >> 8) + ((noise & 31) - 16);
+            // Embers on the left of the field, sparks of ice on the right.
+            const warm = x < width / 2;
+            setPixel(tex, x, y, clamp(v + (warm ? 50 : -30)), clamp(v + (((noise >> 8) & 15) - 8)), clamp(v + (warm ? -30 : 50)));
+        }
+    }
+    return tex;
+}
+
 const SPRITE = 96;
 const SPRITE_COLOURS = [[255, 64, 48], [255, 214, 10], [48, 209, 88], [10, 132, 255], [191, 90, 242], [255, 255, 255]];
 
@@ -309,26 +345,40 @@ function makeHud(width, height) {
     return tex;
 }
 
-const turn = (index, cycles, phase) => (2 * Math.PI * cycles * index) / LOOP + phase;
+// Position `index` of a stretch on a path of `cycles` whole turns. Whole
+// turns and the same phases in both stretches mean nothing jumps where one
+// stretch hands over to the other.
+const turn = (index, cycles, phase) => (2 * Math.PI * cycles * index) / STRETCH + phase;
 
 function makeOps() {
     const ops = new Int32Array(LOOP * OPS * OP_INTS);
     const set = (frame, slot, values) => ops.set(values, (frame * OPS + slot) * OP_INTS);
     for (let i = 0; i < LOOP; i++) {
         for (let slot = 0; slot < OPS; slot++) set(i, slot, [-1, 0, 0, 0, 0, 0, 0]);
-        const wx = Math.round(512 + 512 * Math.sin(turn(i, 3, 0)));
-        const wy = Math.round(288 + 288 * Math.sin(turn(i, 2, Math.PI / 3)));
+        const hard = i >= STRETCH;
+        const j = i % STRETCH;
+        const wx = Math.round(512 + (hard ? 512 * Math.sin(turn(j, 8, 0)) : 96 * Math.sin(turn(j, 1, 0))));
+        const wy = Math.round(288 + (hard ? 288 * Math.sin(turn(j, 5, 0)) : 48 * Math.sin(turn(j, 2, 0))));
         set(i, 0, [0, wx, wy, WIDTH, HEIGHT - STRIP, 0, STRIP]);
-        const dx = Math.round(64 + 64 * Math.sin(turn(i, 1, 0)));
-        const dy = Math.round(32 + 32 * Math.cos(turn(i, 1, 0)));
+        const dx = Math.round(64 + 64 * Math.sin(turn(j, 1, 0)));
+        const dy = Math.round(32 + 32 * Math.cos(turn(j, 1, 0)));
         set(i, 1, [1, dx, dy, ROI.dark[2], ROI.dark[3], ROI.dark[0], ROI.dark[1]]);
-        set(i, 2, [2, 0, (i % 8) * ROI.grain[3], ROI.grain[2], ROI.grain[3], ROI.grain[0], ROI.grain[1]]);
-        for (let s = 0; s < SPRITE_COLOURS.length; s++) {
-            const sx = Math.round(660 + 620 * Math.sin(turn(i, 2 + s, s * 1.1)));
-            const sy = Math.round(520 + 420 * Math.sin(turn(i, 3 + ((s * 2) % 5), s * 0.7)));
-            set(i, 3 + s, [3, s * SPRITE, 0, SPRITE, SPRITE, sx, sy]);
+        set(i, 2, [2, 0, (hard ? j % 8 : 0) * ROI.grain[3], ROI.grain[2], ROI.grain[3], ROI.grain[0], ROI.grain[1]]);
+        if (hard) {
+            BURSTS.forEach(([x, y, w, h], n) => {
+                const pick = hash32(j, n, 74);
+                const half = BURST_FIELD[0] / 2;
+                const sx = n * half + (pick % (half - w + 1));
+                const sy = (pick >>> 12) % (BURST_FIELD[1] - h + 1);
+                set(i, 3 + n, [5, sx, sy, w, h, x, y]);
+            });
         }
-        set(i, 9, [4, 0, 0, ROI.hud[2], ROI.hud[3], ROI.hud[0], ROI.hud[1]]);
+        for (let s = 0; s < SPRITE_COLOURS.length; s++) {
+            const sx = Math.round(660 + 620 * Math.sin(turn(j, hard ? 3 + s : 1, s * 1.1)));
+            const sy = Math.round(520 + 420 * Math.sin(turn(j, hard ? 3 + ((s * 2) % 5) : 1, s * 0.7)));
+            set(i, 5 + s, [3, s * SPRITE, 0, SPRITE, SPRITE, sx, sy]);
+        }
+        set(i, 11, [4, 0, 0, ROI.hud[2], ROI.hud[3], ROI.hud[0], ROI.hud[1]]);
     }
     return ops;
 }
@@ -340,6 +390,7 @@ function generate() {
         makeGrain(ROI.grain[2], ROI.grain[3], 8),
         makeSprites(),
         makeHud(ROI.hud[2], ROI.hud[3]),
+        makeBurst(BURST_FIELD[0], BURST_FIELD[1]),
     ];
     return { width: WIDTH, height: HEIGHT, loop: LOOP, textures, ops: makeOps() };
 }
@@ -514,6 +565,6 @@ function paintMarkers(out, fields) {
 const MARKER_FILTER = `crop=${WIDTH}:${STRIP}:0:0,scale=${MARK_COLS}:${MARK_ROWS}:flags=area,format=gray`;
 
 module.exports = {
-    WIDTH, HEIGHT, STRIP, LOOP, OPS, OP_INTS, ROI, CONTENT, MARK_COLS, MARK_ROWS, MARKER_FILTER, SCENE_SHA256,
+    WIDTH, HEIGHT, STRIP, LOOP, STRETCH, STRETCHES, stretchOf, OPS, OP_INTS, ROI, CONTENT, MARK_COLS, MARK_ROWS, MARKER_FILTER, SCENE_SHA256,
     generate, serialize, parse, load, composeFrame, encodeMarkers, decodeMarkers, paintMarkers, crc16,
 };

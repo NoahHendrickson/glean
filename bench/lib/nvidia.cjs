@@ -25,18 +25,59 @@ function card(gpu = 0) {
     return { name, driver };
 }
 
+// The programs holding a video encoder session, by process:
+// [{ pid, name, codec }]. nvidia-smi prints the list and then repeats it
+// until stopped, so it is stopped once the first copy has arrived.
+function encoderProcesses(gpu = 0) {
+    return new Promise(resolve => {
+        const child = spawn('nvidia-smi', ['encodersessions', '-i', String(gpu)], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+        let text = '';
+        let timer = setTimeout(() => child.kill(), 4000);
+        child.stdout.on('data', chunk => {
+            text += chunk;
+            clearTimeout(timer);
+            timer = setTimeout(() => child.kill(), 300);
+        });
+        child.on('error', () => resolve([]));
+        child.on('close', () => {
+            clearTimeout(timer);
+            const seen = new Map();
+            for (const line of text.split(/\r?\n/)) {
+                const match = /^\s*\d+\s+\d+\s+(\d+)\s+(\S+)\s+\d+\s+\d+/.exec(line);
+                if (match && !seen.has(Number(match[1]))) seen.set(Number(match[1]), match[2]);
+            }
+            resolve([...seen].map(([pid, codec]) => ({ pid, codec, name: processName(pid) })));
+        });
+    });
+}
+
+function processName(pid) {
+    try {
+        const row = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
+        const match = /^"([^"]+)"/.exec(row.trim());
+        return match ? match[1] : null;
+    } catch {
+        return null;
+    }
+}
+
+const describeProcesses = list => list.map(entry => `${entry.name || 'a program'} (process ${entry.pid})`).join(', ');
+
 const encoderSessions = (gpu = 0) => Number(query(['encoder.stats.sessionCount'], gpu)[0]);
 const utilization = (gpu = 0) => Number(query(['utilization.gpu'], gpu)[0]);
 
-// Logs the card's counters to `file` twice a second until `stop()`.
-function sample(file, gpu = 0) {
+// Logs the card's counters to `file` twice a second until `stop()`, and
+// hands each reading to `onRow` as it arrives.
+function sample(file, gpu = 0, onRow = null) {
     const out = fs.createWriteStream(file);
     out.write(HEADER + '\n');
     const child = spawn('nvidia-smi', ['-i', String(gpu), `--query-gpu=${FIELDS.join(',')}`, '--format=csv,noheader,nounits', '--loop-ms=500'],
         { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     createInterface({ input: child.stdout }).on('line', line => {
         const cells = line.split(/,\s*/).map(cell => (Number.isFinite(Number(cell)) ? cell.trim() : ''));
-        if (cells.length === FIELDS.length) out.write(`${Date.now()},${cells.join(',')}\n`);
+        if (cells.length !== FIELDS.length) return;
+        out.write(`${Date.now()},${cells.join(',')}\n`);
+        if (onRow) onRow({ gpuPct: Number(cells[0]), sessions: Number(cells[2]), powerW: Number(cells[5]), tempC: Number(cells[6]) });
     });
     return {
         stop: () => new Promise(resolve => {
@@ -85,4 +126,4 @@ async function instantReplayEnabled() {
 const setInstantReplay = enable => agent('nvapp_overlay_capture', { action: 'toggle_instant_replay', enable });
 const saveInstantReplay = () => agent('nvapp_overlay_capture', { action: 'save_instant_replay' });
 
-module.exports = { card, encoderSessions, utilization, sample, instantReplayEnabled, setInstantReplay, saveInstantReplay, AGENT };
+module.exports = { card, encoderSessions, encoderProcesses, describeProcesses, utilization, sample, instantReplayEnabled, setInstantReplay, saveInstantReplay, AGENT };

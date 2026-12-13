@@ -7,9 +7,9 @@
 // and SSIM over the whole picture, PSNR and SSIM over each region of
 // interest. The marker strip is cropped away on both sides.
 //
-// A window of half a scene loop of recorded frames covers the whole loop
-// once (a 120 fps recording shows every other scene frame), so every run
-// scores the same content wherever its clip happens to start.
+// The window scored is one scene loop long, so every run scores the same
+// content wherever its clip happens to start: the whole easy stretch and
+// the whole hard one. Each stretch is also scored on its own.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -76,32 +76,49 @@ async function score(clip, frames, sceneData, workDir, { from, to, fps = 120 }) 
 
     const log = JSON.parse(fs.readFileSync(path.join(workDir, 'vmaf.json'), 'utf8'));
     if (log.frames.length !== indices.length) throw new Error(`VMAF scored ${log.frames.length} of ${indices.length} frames`);
+    // Per frame: VMAF, the whole picture's squared error and SSIM, and
+    // each region's.
     const vmaf = log.frames.map(entry => entry.metrics.vmaf);
-    // PSNR from the mean squared error over all frames, not the mean of
-    // per-frame decibels, which a few perfect frames would inflate.
-    const psnr = mse => (mse > 0 ? 10 * Math.log10((255 * 255) / mse) : 100);
-    const meanMse = values => mean(values.map(db => (255 * 255) / 10 ** (db / 10)));
-    const result = {
-        frames: indices.length,
-        guessedFrames: guessed,
-        vmaf: round(mean(vmaf), 3),
-        vmafP05: round(percentile(vmaf, 5), 3),
-        vmafMin: round(Math.min(...vmaf), 3),
-        psnrY: round(psnr(meanMse(log.frames.map(entry => entry.metrics.psnr_y))), 3),
-        ssim: round(mean(log.frames.map(entry => entry.metrics.float_ssim)), 5),
-    };
+    const mse = log.frames.map(entry => (255 * 255) / 10 ** (entry.metrics.psnr_y / 10));
+    const ssim = log.frames.map(entry => entry.metrics.float_ssim);
+    const regions = {};
     for (const [name] of rois) {
         const mseY = parseStats(path.join(workDir, `${name}.psnr`), /mse_y:([\d.]+)/);
         const ssimY = parseStats(path.join(workDir, `${name}.ssim`), /Y:([\d.]+)/);
         if (mseY.length !== indices.length || ssimY.length !== indices.length) throw new Error(`Incomplete ${name} statistics`);
-        result[`${name}PsnrY`] = round(psnr(mean(mseY)), 3);
-        result[`${name}Ssim`] = round(mean(ssimY), 5);
+        regions[name] = { mse: mseY, ssim: ssimY };
+    }
+    // PSNR from the mean squared error over all frames, not the mean of
+    // per-frame decibels, which a few perfect frames would inflate.
+    const psnr = error => (error > 0 ? 10 * Math.log10((255 * 255) / error) : 100);
+    const summarize = keep => {
+        const of = values => values.filter((_, i) => keep[i]);
+        const scores = of(vmaf);
+        const summary = {
+            frames: scores.length,
+            vmaf: round(mean(scores), 3),
+            vmafP05: round(percentile(scores, 5), 3),
+            vmafMin: round(Math.min(...scores), 3),
+            psnrY: round(psnr(mean(of(mse))), 3),
+            ssim: round(mean(of(ssim)), 5),
+        };
+        for (const [name, region] of Object.entries(regions)) {
+            summary[`${name}PsnrY`] = round(psnr(mean(of(region.mse))), 3);
+            summary[`${name}Ssim`] = round(mean(of(region.ssim)), 5);
+        }
+        return summary;
+    };
+    const result = { ...summarize(indices.map(() => true)), guessedFrames: guessed, stretches: {} };
+    for (const name of scene.STRETCHES) {
+        const keep = indices.map(index => scene.stretchOf(index) === name);
+        // Under half a second of a stretch is too little to score.
+        if (keep.filter(Boolean).length >= fps / 2) result.stretches[name] = summarize(keep);
     }
     return result;
 }
 
-// The window to score: one scene loop of recorded frames, ending half a
-// second before the clip does, or as much as the clip has.
+// The window to score: one scene loop, ending half a second before the
+// clip does, or as much as the clip has.
 function window(frames, fps = 120) {
     const length = Math.round((scene.LOOP / 240) * fps);
     const to = Math.max(0, frames.length - Math.round(fps / 2));

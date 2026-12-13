@@ -82,6 +82,22 @@ function judge(metrics, baseline) {
     };
 }
 
+// "AV1, 120 fps, 150 Mbps, 20 s replay", plus any extra settings.
+function describeProfile(profile) {
+    const extra = Object.entries(profile.set || {}).map(([key, value]) => `${key}=${value}`);
+    return [profile.codec.toUpperCase(), `${profile.fps} fps`, `${profile.bitrateMbps} Mbps`, `${profile.replaySeconds} s replay`, ...extra].join(', ');
+}
+
+// "e 12 · e 14 · m 96 · h 150": the replay's bit rate second by second,
+// each marked with its stretch of the scene (easy, hard, mixed).
+const bySecond = bitrate => bitrate.perSecond.map(second => `${second.stretch[0]} ${Math.round(second.mbps)}`).join(' · ');
+
+// What a result's recorded run says about where the bits went, or null.
+function bitrateOf(result, scenario) {
+    const recorded = result.scenarios && result.scenarios[scenario] && result.scenarios[scenario].recorded;
+    return recorded && recorded.replay && recorded.replay.bitrate && recorded.replay.bitrate.perSecond.length ? recorded.replay.bitrate : null;
+}
+
 const format = value => {
     if (value === null || value === undefined) return '';
     const size = Math.abs(value);
@@ -96,9 +112,9 @@ function markdown(result, verdict, baseline) {
     const target = result.target;
     lines.push(`# glean benchmark: ${result.label}`, '');
     lines.push(`- **Target:** ${target.kind} ${target.version || ''} (${target.path || 'no recorder'}${target.sha256 ? `, SHA-256 ${target.sha256.slice(0, 16)}...` : ''})`);
-    lines.push(`- **Profile:** ${result.profile.codec.toUpperCase()}, ${result.profile.fps} fps, ${result.profile.bitrateMbps} Mbps, ${result.profile.replaySeconds} s replay`);
+    lines.push(`- **Profile:** ${describeProfile(result.profile)}`);
     lines.push(`- **Machine:** ${result.env.machine}, ${result.env.gpu}, driver ${result.env.driver}, ${result.env.display.width}x${result.env.display.height} at ${result.env.display.hz} Hz`);
-    lines.push(`- **Run:** ${result.startedAt}, suite ${result.suite}, ${result.minutes} min`);
+    lines.push(`- **Run:** ${result.startedAt}, suite ${result.suite}${result.replayOnly ? ', replay only' : ''}, ${result.minutes} min`);
     if (baseline) {
         lines.push(`- **Baseline:** ${baseline.target.kind} ${baseline.target.version || ''} on ${baseline.env.machine}, ${baseline.runs} runs from ${baseline.createdAt}`);
     } else {
@@ -129,7 +145,31 @@ function markdown(result, verdict, baseline) {
             lines.push(`| \`${name}\` ${row.label} | ${format(row.value)} ${row.unit} | ${format(row.baseline)} | ${row.delta === null ? '' : (row.delta > 0 ? '+' : '') + format(row.delta)} | ${format(row.tolerance)} | ${MARK[row.verdict]} |`);
         }
         lines.push('');
+        const bitrate = bitrateOf(result, scenario);
+        if (bitrate) lines.push(`Bit rate of the replay, second by second, in Mbps (e easy, h hard, m both): ${bySecond(bitrate)}`, '');
     }
+    return lines.join('\n');
+}
+
+// Results side by side, for comparing recorder settings: where the bits
+// went and what the picture got for them, in the easy stretch and the hard.
+function table(results) {
+    const lines = ['| Run | Settings | Mbps | Busiest second | Easy: Mbps | Easy: VMAF | Easy: PSNR | Hard: Mbps | Hard: VMAF | Hard: worst 5% | Hard: PSNR | Hard: dark PSNR | Unique fps | NVENC % |',
+        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'];
+    const seconds = [];
+    for (const result of results) {
+        const scenario = Object.keys(result.scenarios)[0];
+        const cell = name => format(result.metrics[`${scenario}.${name}`]);
+        const recorded = result.scenarios[scenario].recorded;
+        const mode = recorded && recorded.log && recorded.log.encoder && recorded.log.encoder.rateControl;
+        const name = `${result.label}${result.valid ? '' : ' (not usable)'}`;
+        lines.push(`| ${name} | ${result.target.kind} ${result.target.version || ''}: ${describeProfile(result.profile)}${mode ? ` (${mode})` : ''} | ` +
+            ['quality.bitrateMbps', 'quality.peakSecondMbps', 'easy.bitrateMbps', 'easy.vmaf', 'easy.psnrY', 'hard.bitrateMbps', 'hard.vmaf', 'hard.vmafP05',
+                'hard.psnrY', 'hard.darkPsnrY', 'smooth.uniqueFps', 'cost.encoderPct'].map(cell).join(' | ') + ' |');
+        const bitrate = bitrateOf(result, scenario);
+        if (bitrate) seconds.push(`- ${name}: ${bySecond(bitrate)}`);
+    }
+    if (seconds.length) lines.push('', 'Bit rate of each replay, second by second, in Mbps (e easy, h hard, m both):', '', ...seconds);
     return lines.join('\n');
 }
 
@@ -144,4 +184,4 @@ function noiseMarkdown(baseline) {
     return lines.join('\n');
 }
 
-module.exports = { statistics, tolerance, judge, markdown, noiseMarkdown, format, SIGMAS };
+module.exports = { statistics, tolerance, judge, markdown, noiseMarkdown, table, describeProfile, format, SIGMAS };

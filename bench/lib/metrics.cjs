@@ -27,8 +27,29 @@ const METRICS = {
     'quality.grainSsim': { unit: '', better: 'higher', floor: 0.005, label: 'Grain: SSIM' },
     'quality.hudPsnrY': { unit: 'dB', better: 'higher', floor: 0.3, label: 'Static text: PSNR' },
     'quality.hudSsim': { unit: '', better: 'higher', floor: 0.002, label: 'Static text: SSIM' },
-    'quality.bitrateMbps': { unit: 'Mbps', better: 'lower', floor: 4, label: 'Video bit rate' },
+    // Bit rates are judged as "changed", not better or worse: more bits
+    // for a better picture is a choice, and the quality rows say whether
+    // it paid.
+    'quality.bitrateMbps': { unit: 'Mbps', better: 'same', floor: 4, label: 'Video bit rate' },
+    'quality.peakSecondMbps': { unit: 'Mbps', better: 'same', floor: 8, label: 'Video bit rate, busiest second' },
     'quality.guessedFrames': { unit: 'frames', better: null, label: 'Frames scored without a readable marker' },
+
+    // The scene's two stretches on their own: eight seconds where little
+    // moves, then eight where everything does.
+    'easy.vmaf': { unit: '', better: 'higher', floor: 0.5, label: 'Easy stretch: VMAF, mean' },
+    'easy.vmafP05': { unit: '', better: 'higher', floor: 1.0, label: 'Easy stretch: VMAF, worst 5% of frames' },
+    'easy.psnrY': { unit: 'dB', better: 'higher', floor: 0.3, label: 'Easy stretch: PSNR (luma)' },
+    'easy.ssim': { unit: '', better: 'higher', floor: 0.002, label: 'Easy stretch: SSIM' },
+    'easy.detailPsnrY': { unit: 'dB', better: 'higher', floor: 0.4, label: 'Easy stretch: fine detail PSNR' },
+    'easy.darkPsnrY': { unit: 'dB', better: 'higher', floor: 0.4, label: 'Easy stretch: dark area PSNR' },
+    'easy.bitrateMbps': { unit: 'Mbps', better: 'same', floor: 6, label: 'Easy stretch: video bit rate' },
+    'hard.vmaf': { unit: '', better: 'higher', floor: 0.5, label: 'Hard stretch: VMAF, mean' },
+    'hard.vmafP05': { unit: '', better: 'higher', floor: 1.0, label: 'Hard stretch: VMAF, worst 5% of frames' },
+    'hard.psnrY': { unit: 'dB', better: 'higher', floor: 0.3, label: 'Hard stretch: PSNR (luma)' },
+    'hard.ssim': { unit: '', better: 'higher', floor: 0.002, label: 'Hard stretch: SSIM' },
+    'hard.detailPsnrY': { unit: 'dB', better: 'higher', floor: 0.4, label: 'Hard stretch: fine detail PSNR' },
+    'hard.darkPsnrY': { unit: 'dB', better: 'higher', floor: 0.4, label: 'Hard stretch: dark area PSNR' },
+    'hard.bitrateMbps': { unit: 'Mbps', better: 'same', floor: 6, label: 'Hard stretch: video bit rate' },
 
     // Smoothness of the saved replay.
     'smooth.uniqueFps': { unit: 'fps', better: 'higher', floor: 0.5, label: 'Unique frames a second' },
@@ -59,7 +80,9 @@ const METRICS = {
     // A recording started and stopped at known moments.
     'record.playable': { unit: '', better: null, gate: { min: 1 }, label: 'Decodes without errors (1 = yes)' },
     'record.startLatencyMs': { unit: 'ms', better: 'lower', floor: 12, gate: { max: 250 }, label: 'Start: first frame after the command' },
-    'record.endGapMs': { unit: 'ms', better: 'lower', floor: 12, gate: { max: 250 }, label: 'End: footage missing before the stop' },
+    // glean ends a recording where its sound ends, about 190 ms before
+    // the stop command on this PC; the limit leaves room above that.
+    'record.endGapMs': { unit: 'ms', better: 'lower', floor: 12, gate: { max: 400 }, label: 'End: footage missing before the stop' },
     'record.durationErrorMs': { unit: 'ms', better: 'same', floor: 20, label: 'Length minus the time recorded' },
     'record.audioMinusVideoMs': { unit: 'ms', better: 'same', floor: 15, gate: { min: -100, max: 100 }, label: 'Audio end minus video end' },
     'record.lagMeanMs': { unit: 'ms', better: 'same', floor: 5, gate: { min: -80, max: 80 }, label: 'Audio lag, mean' },

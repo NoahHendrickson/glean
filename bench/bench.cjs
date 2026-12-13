@@ -6,6 +6,7 @@
 //   node bench/bench.cjs baseline   measure one several times: a new baseline and its noise
 //   node bench/bench.cjs compare    judge a saved result against a baseline again
 //   node bench/bench.cjs analyze    score a captured pass again
+//   node bench/bench.cjs table      results side by side, for comparing settings
 //   node bench/bench.cjs selftest   check the measuring itself; needs no GPU
 
 const fs = require('node:fs');
@@ -24,20 +25,29 @@ const USAGE = `glean benchmark
                                              baseline and how far its passes disagreed.
   node bench/bench.cjs compare <result.json> Judge a saved result again.
   node bench/bench.cjs analyze <pass folder> Score a captured pass again (clips kept).
+  node bench/bench.cjs table <folders...>    Results side by side: bit rate and quality
+                                             in the easy and the hard stretch.
   node bench/bench.cjs selftest [--glean]    Check the analysis on software-encoded
                                              clips; --glean adds glean's own writers.
 
 Options for run and baseline:
   --glean <glean.exe>   The build to measure (default: the glean that is running).
   --recorder <name>     glean (default), nvidia (Instant Replay) or off.
-  --suite <name>        full (default, about 6 minutes a pass) or quick (pace240 only).
+  --suite <name>        standard (default: one scenario, about 90 seconds on screen)
+                        or full (two scenarios, about 2.5 minutes).
   --label <text>        Name for the result folder.
+  --bitrate <mbps>      The recorder's bit rate setting (default 150).
+  --set <key>=<value>   Any other glean.toml setting for the recorder under test,
+                        e.g. --set video.rate_control=quality --set video.quality=28.
+                        Repeat it for more.
+  --replay-only         The short pass for comparing settings: no recording-off run
+                        and no start/stop recording. About 45 seconds on screen.
   --baseline <file>     Baseline to compare with or write
                         (default: bench/baselines/<this PC>.json).
-  --runs <n>            baseline only: passes to run (default 5).
+  --runs <n>            baseline only: passes to run back to back (default 3).
   --from <folder...>    baseline only: build it from passes already run.
   --no-compare          run only: measure, don't judge.
-  --keep-clips          Keep the recorded clips (about 2 GB a pass).
+  --keep-clips          Keep the recorded clips (about 0.6 GB a pass).
   --pause-nvidia        Switch NVIDIA Instant Replay off for the run, and back on after.
   --force               Run even though the PC looks in use.
   --hz <n>              The display's refresh rate (default 240).
@@ -61,6 +71,8 @@ function parse(argv) {
         const key = name.replace(/-(.)/g, (_, letter) => letter.toUpperCase());
         if (FLAGS.has(name)) {
             options[key] = true;
+        } else if (name === 'set' && i + 1 < argv.length) {
+            (options.set = options.set || []).push(argv[++i]);
         } else if (name === 'from') {
             options.from = [];
             while (i + 1 < argv.length && !argv[i + 1].startsWith('--')) options.from.push(argv[++i]);
@@ -99,6 +111,7 @@ function incomparable(result, baseline) {
     differs('GPU loads', result.tool.loads, baseline.tool.loads);
     differs('run timing', result.tool.timing, baseline.tool.timing);
     differs('recorder', result.target.kind, baseline.target.kind);
+    differs('replay-only pass', Boolean(result.replayOnly), Boolean(baseline.replayOnly));
     return reasons;
 }
 
@@ -115,7 +128,7 @@ function report(result, dir, options) {
             baseline = null;
         } else {
             if (result.env.driver !== baseline.env.driver) notes.push(`the baseline was taken on driver ${baseline.env.driver}, this run on ${result.env.driver}`);
-            // A quick pass is judged on the scenarios it ran.
+            // A pass is judged on the scenarios it ran.
             const ran = new Set(Object.keys(result.metrics).map(key => key.split('.')[0]));
             baseline = { ...baseline, metrics: Object.fromEntries(Object.entries(baseline.metrics).filter(([key]) => ran.has(key.split('.')[0]))) };
         }
@@ -143,12 +156,27 @@ function report(result, dir, options) {
 
 function liveOptions(options, label) {
     const run = require('./lib/run.cjs');
-    const suite = options.suite || 'full';
-    if (!run.SUITES[suite]) throw new run.Refusal(`Unknown suite "${suite}" (full or quick)`);
+    const suite = options.suite || 'standard';
+    if (!run.SUITES[suite]) throw new run.Refusal(`Unknown suite "${suite}" (standard or full)`);
     const recorder = options.recorder || 'glean';
     if (!['glean', 'nvidia', 'off'].includes(recorder)) throw new run.Refusal(`Unknown recorder "${recorder}" (glean, nvidia or off)`);
     if (options.glean === true) throw new run.Refusal('--glean needs the path to a glean.exe');
+    // Settings for the recorder under test, as glean.toml keys.
+    const overrides = {};
+    for (const entry of options.set || []) {
+        const at = entry.indexOf('=');
+        if (at < 1) throw new run.Refusal(`--set takes <table>.<key>=<value>, got "${entry}"`);
+        const text = entry.slice(at + 1);
+        overrides[entry.slice(0, at)] = /^-?\d+(\.\d+)?$/.test(text) ? Number(text) : text === 'true' ? true : text === 'false' ? false : text;
+    }
+    if (options.bitrate !== undefined) {
+        if (!/^\d+$/.test(String(options.bitrate))) throw new run.Refusal('--bitrate takes a whole number of Mbps');
+        overrides['video.bitrate_mbps'] = Number(options.bitrate);
+    }
+    const replayOnly = Boolean(options.replayOnly);
+    if (replayOnly && recorder === 'off') throw new run.Refusal('--replay-only needs a recorder');
     return {
+        overrides, replayOnly, ownSettings: replayOnly || Object.keys(overrides).length > 0,
         suite, recorder, label: options.label || label, glean: options.glean, force: Boolean(options.force), pauseNvidia: Boolean(options.pauseNvidia),
         keepClips: Boolean(options.keepClips), gpu: Number(options.gpu || 0), hz: Number(options.hz || 240), nvidiaFolder: options.nvidiaFolder,
     };
@@ -157,7 +185,7 @@ function liveOptions(options, label) {
 function begin(live) {
     const run = require('./lib/run.cjs');
     const ctx = run.prepare(live);
-    ctx.profile = run.PROFILE;
+    ctx.profile = run.profileWith(live.overrides);
     ctx.target = run.target(ctx, live);
     run.assertFree(ctx, live);
     return ctx;
@@ -166,6 +194,10 @@ function begin(live) {
 async function commandRun(options) {
     const run = require('./lib/run.cjs');
     const live = liveOptions(options, 'run');
+    if (live.ownSettings && !options.baseline && !options.noCompare) {
+        log('this run uses its own settings, so it is measured and not compared with the baseline');
+        options.noCompare = true;
+    }
     const ctx = begin(live);
     const dir = path.join(BENCH, 'results', `${stamp()}-${live.label}`);
     log(`measuring ${ctx.target.path || 'no recorder'}; results in ${dir}`);
@@ -177,7 +209,7 @@ async function commandRun(options) {
 function writeBaseline(results, dir, options) {
     const usable = results.filter(result => result.valid);
     for (const result of results.filter(entry => !entry.valid)) log(`left out, not usable: ${result.label} (${result.notes.join('; ')})`);
-    if (usable.length < 2) throw new Error(`A baseline needs at least two usable passes; there ${usable.length === 1 ? 'is 1' : 'are none'}`);
+    if (!usable.length) throw new Error('A baseline needs at least one usable pass');
     const first = usable[0];
     for (const result of usable.slice(1)) {
         const reasons = incomparable(result, first);
@@ -185,14 +217,16 @@ function writeBaseline(results, dir, options) {
     }
     const baseline = {
         schema: 1, createdAt: new Date().toISOString(), runs: usable.length, suite: first.suite,
-        target: first.target, env: first.env, profile: first.profile, tool: first.tool,
+        replayOnly: Boolean(first.replayOnly), target: first.target, env: first.env, profile: first.profile, tool: first.tool,
         metrics: compare.statistics(usable.map(result => result.metrics)),
     };
     const noise = [
         `# Noise: ${usable.length} passes of ${baseline.target.kind} ${baseline.target.version || ''} on ${baseline.env.machine}`, '',
         `${baseline.createdAt}. ${baseline.env.gpu}, driver ${baseline.env.driver}, ${baseline.env.display.width}x${baseline.env.display.height} at ${baseline.env.display.hz} Hz.`, '',
-        'Each metric over passes of one unchanged build. Tolerance is how far a later run may move before it is flagged:',
-        `the largest of the metric's floor, ${compare.SIGMAS} standard deviations, and the whole range seen here.`, '',
+        usable.length < 3
+            ? `**Only ${usable.length} pass${usable.length === 1 ? '' : 'es'}: the noise is not measured yet.** Tolerances below are mostly the metrics' floors. Add passes with "baseline --from".`
+            : 'Each metric over passes of one unchanged build.',
+        `Tolerance is how far a later run may move before it is flagged: the largest of the metric's floor, ${compare.SIGMAS} standard deviations, and the whole range seen here.`, '',
         compare.noiseMarkdown(baseline), '',
     ].join('\n');
     fs.writeFileSync(path.join(dir, 'baseline.json'), JSON.stringify(baseline, null, 2) + '\n');
@@ -216,8 +250,11 @@ async function commandBaseline(options) {
     }
     const run = require('./lib/run.cjs');
     const live = liveOptions(options, 'baseline');
-    const runs = Number(options.runs || 5);
-    if (!Number.isInteger(runs) || runs < 2) throw new run.Refusal('--runs must be 2 or more');
+    if (live.ownSettings && !options.baseline) {
+        throw new run.Refusal('A baseline on settings of its own needs a file of its own: add --baseline <file>.');
+    }
+    const runs = Number(options.runs || 3);
+    if (!Number.isInteger(runs) || runs < 1) throw new run.Refusal('--runs must be 1 or more');
     const ctx = begin(live);
     const dir = path.join(BENCH, 'results', `${stamp()}-${live.label}`);
     log(`${runs} passes of ${ctx.target.path || 'no recorder'}; results in ${dir}`);
@@ -232,7 +269,7 @@ async function commandBaseline(options) {
             }
         });
     } catch (error) {
-        if (captured < 2) throw error;
+        if (captured < 1) throw error;
         log(`stopped after ${captured} passes: ${error.message}`);
     }
     const results = [];
@@ -255,36 +292,19 @@ async function commandAnalyze(options) {
     return report(result, dir, options);
 }
 
-async function commandSelftest(options) {
-    const { selftest } = require('./lib/selftest.cjs');
-    await selftest({ workDir: path.join(CACHE, 'selftest'), cacheDir: CACHE, withGlean: Boolean(options.glean), keep: Boolean(options.keep) });
+function commandTable(options) {
+    if (!options._.length) throw new Error('table needs one or more result folders');
+    const results = options._.map(entry => {
+        const file = path.resolve(entry);
+        return JSON.parse(fs.readFileSync(fs.statSync(file).isDirectory() ? path.join(file, 'result.json') : file, 'utf8'));
+    });
+    console.log(compare.table(results));
     return 0;
 }
 
-// Not part of the suite: shows what each GPU load costs with nothing
-// recording, to choose the loads in lib/run.cjs for a new PC.
-async function commandCalibrate(options) {
-    const run = require('./lib/run.cjs');
-    const { readPlayer } = require('./lib/clip.cjs');
-    const measure = require('./lib/measure.cjs');
-    const live = liveOptions({ ...options, recorder: 'off' }, 'calibrate');
-    const ctx = begin(live);
-    const loads = String(options.loads || '0,40,100,200,400,800').split(',').map(Number);
-    const dir = path.join(BENCH, 'results', `${stamp()}-calibrate`);
-    const rows = [];
-    await run.session(ctx, live, log, async () => {
-        for (const sync of [1, 0]) {
-            for (const load of loads) {
-                const scenario = { ...run.SCENARIOS[sync ? 'pace240' : 'load'], name: `sync${sync}-load${load}`, load, record: false, save: false };
-                const runDir = path.join(dir, scenario.name);
-                await run.runOnce(ctx, scenario, 'off', runDir, live, log);
-                const spent = measure.cost(runDir, readPlayer(runDir), null);
-                rows.push({ sync, load, fps: spent.sourceFps, low1: spent.sourceLow1Fps, gpuPct: spent.gpuPct, powerW: spent.gpuPowerW });
-                log(JSON.stringify(rows[rows.length - 1]));
-            }
-        }
-    });
-    console.table(rows);
+async function commandSelftest(options) {
+    const { selftest } = require('./lib/selftest.cjs');
+    await selftest({ workDir: path.join(CACHE, 'selftest'), cacheDir: CACHE, withGlean: Boolean(options.glean), keep: Boolean(options.keep) });
     return 0;
 }
 
@@ -300,8 +320,8 @@ async function main() {
         case 'baseline': return commandBaseline(options);
         case 'compare': return commandCompare(options);
         case 'analyze': return commandAnalyze(options);
+        case 'table': return commandTable(options);
         case 'selftest': return commandSelftest(options);
-        case 'calibrate': return commandCalibrate(options);
         default:
             console.error(`Unknown command "${command}"\n\n${USAGE}`);
             return 3;
