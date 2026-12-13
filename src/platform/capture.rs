@@ -41,9 +41,8 @@ const EVERY_FRAME_HNS: i64 = HNS_PER_SECOND / 1000;
 /// fill before the encoder's next tick, and the tick then takes a frame up
 /// to one tick old. That is deliberate. A third frame was tried at 240 Hz
 /// and 120 fps: a tick whose timing let it take three frames left the next
-/// tick one or none, and two benchmark passes had 3 repeated frames and 133
-/// to 228 uneven steps per replay, against none and 6 to 128 in five passes
-/// with two.
+/// tick one or none, and two benchmark passes had 3 repeated frames between
+/// them, against none in seven passes with two.
 const POOL_FRAMES: i32 = 2;
 
 pub struct Capture {
