@@ -351,8 +351,9 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let mut rate_guard = RateGuard::new(2 * fps);
     let mut had_error = shared.health.capture_error().is_some();
     let mut ticks: u64 = 0;
-    // Diagnostics only: feeds `crate::holds` without ever waiting for it.
-    let mut holds = Feed::new(fps);
+    // Diagnostics only: feeds `crate::holds` without ever waiting for it
+    // while ticking; when this pipeline ends it applies what is queued.
+    let mut holds = Feed::new(&shared.holds, fps);
 
     while !shared.stop.load(Ordering::Relaxed) {
         pacer.sleep_until(next_tick);
@@ -393,13 +394,10 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         }
 
         let latest = capture.latest()?;
-        // Diagnostics only: what this tick found, for `crate::holds`. Ticks
-        // while nothing is kept (buffer paused, no recording) are left out;
-        // the gap they leave starts a new run.
+        // Diagnostics only: what this tick found, for `crate::holds`, fed
+        // below once `prepare_input` has decided whether anything is kept.
         let read_at = now_hns();
-        if shared.active() {
-            holds.tick(&shared.holds, tick, read_at, latest.as_ref().map_or(Drain::NONE, |f| f.drain));
-        }
+        let drain = latest.as_ref().map_or(Drain::NONE, |f| f.drain);
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;
@@ -457,7 +455,13 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             }
         }
         let Some(enc) = encoder.as_mut() else { continue };
-        if !sink.prepare_input(enc, &context, latest)? {
+        let prepared = sink.prepare_input(enc, &context, latest)?;
+        // Ticks while nothing is kept (buffer paused, no recording) are left
+        // out; the gap they leave starts a new run.
+        if sink.active {
+            holds.tick(tick, read_at, drain);
+        }
+        if !prepared {
             continue;
         }
         if let Some(path) = shared.thumbnail.lock().unwrap().take() {
@@ -485,15 +489,19 @@ struct VideoSink<'shared> {
     shared: &'shared Shared,
     fps: u32,
     image: Image,
+    /// Whether the last `prepare_input` found anything keeping video (the
+    /// buffer, or a recording).
+    active: bool,
 }
 
 impl<'shared> VideoSink<'shared> {
     fn new(shared: &'shared Shared, fps: u32) -> Self {
-        Self { shared, fps, image: Image::Empty }
+        Self { shared, fps, image: Image::Empty, active: false }
     }
 
     fn prepare_input(&mut self, enc: &mut Encoder, context: &ID3D11DeviceContext, latest: Option<Frame>) -> Result<bool> {
         let active = self.shared.active();
+        self.active = active;
         if active {
             self.readback(enc)?;
         } else if self.image == Image::Submitted {
