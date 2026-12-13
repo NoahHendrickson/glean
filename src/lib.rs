@@ -11,6 +11,7 @@ pub mod chime;
 pub mod config;
 pub mod disk_ring;
 pub mod health;
+pub mod holds;
 pub mod icons;
 pub mod media;
 pub mod mux;

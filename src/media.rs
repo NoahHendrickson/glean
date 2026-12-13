@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 /// and WASAPI buffers, so every stream shares one clock.
 pub const HNS_PER_SECOND: i64 = 10_000_000;
 
+/// A stretch of tick time (the video packets' pts), `[start, end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickSpan {
+    pub start: i64,
+    pub end: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StreamId {
     Video,
