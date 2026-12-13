@@ -34,7 +34,7 @@ use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::health::{Counter, Counts};
 use crate::holds;
-use crate::media::{AudioParams, HNS_PER_SECOND};
+use crate::media::{AudioParams, HNS_PER_SECOND, TickSpan};
 use crate::mux::{MovieTimes, mp4_duration};
 use crate::replay::{ReplayBuffer, write_clip};
 use crate::update::UpdateState;
@@ -81,13 +81,11 @@ struct Engine {
     /// The SSD buffer file to (re)create, when the SSD was chosen.
     disk: Option<DiskTarget>,
     started: Instant,
-    /// The health counters at the last health line (or the engine's start)
-    /// and when they were read: a restart brings new counters and a new
-    /// time together, so the line's bitrate is always over its own span.
-    last_counts: (Counts, Instant),
-    /// The held-frame totals at the last health line (or the engine's
-    /// start), and when they were read.
-    last_holds: (holds::Stats, Instant),
+    /// The health counters and held-frame totals at the last health line
+    /// (or the engine's start), and when they were read: a restart brings
+    /// new counters and a new time together, so the line's bitrate is always
+    /// over its own span.
+    last: (Counts, holds::Stats, Instant),
     /// The video loop's tick count at the last `tick`, and when it last
     /// moved: a loop that stops ticking is stuck.
     ticks_seen: (u64, Instant),
@@ -147,7 +145,7 @@ impl Engine {
                 (buffer, Some(target))
             }
         };
-        let shared = Arc::new(Shared::new(buffer));
+        let shared = Arc::new(Shared::new(buffer, cfg.video.fps));
         let game = Arc::new(Mutex::new(None));
         let audio_notices = Arc::new(AudioNotices::default());
         let mut threads = Vec::new();
@@ -169,8 +167,7 @@ impl Engine {
             threads,
             disk,
             started: now,
-            last_counts: (Counts::default(), now),
-            last_holds: (holds::Stats::EMPTY, now),
+            last: (Counts::default(), holds::Stats::EMPTY, now),
             ticks_seen: (0, now),
         })
     }
@@ -408,15 +405,14 @@ impl App {
             let buffer = self.buffer_mode();
             if let Some(engine) = &mut self.engine {
                 let (counts, now) = (engine.shared.health.counts(), Instant::now());
-                let (last, since) = engine.last_counts;
-                log::info!("{}", counts.since(&last).summary(&buffer, now.duration_since(since).as_secs_f64()));
-                engine.last_counts = (counts, now);
+                let (last_counts, last_holds, since) = engine.last;
+                let seconds = now.duration_since(since).as_secs_f64();
+                log::info!("{}", counts.since(&last_counts).summary(&buffer, seconds));
                 let totals = engine.shared.holds().totals();
-                let (last, since) = engine.last_holds;
-                if let Some(line) = holds::minute_line(&totals.since(&last), now.duration_since(since).as_secs_f64()) {
+                if let Some(line) = holds::minute_line(&totals.since(&last_holds), seconds) {
                     log::info!("{line}");
                 }
-                engine.last_holds = (totals, now);
+                engine.last = (counts, totals, now);
             }
         }
         if self.last_summary.elapsed() >= SUMMARY_EVERY {
@@ -639,7 +635,7 @@ impl App {
             // Audio runs ~150 ms behind video (capture margin + encoder), so
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
-            let result = (|| -> Result<(PathBuf, Option<(i64, i64)>)> {
+            let result = (|| -> Result<(PathBuf, Option<TickSpan>)> {
                 // Streamed: from the SSD each payload is read from the file
                 // as the MP4 needs it, from RAM it is written straight from
                 // the buffer. Capture keeps running. A read that races an
@@ -662,13 +658,8 @@ impl App {
                 Ok((p, span)) => {
                     log::info!("saved {}", p.display());
                     // Diagnostics: why frames in this clip were held.
-                    // Copied under the lock, worked out after it (the video
-                    // thread never waits for it either way; see `holds::Feed`).
-                    if let Some((start, end)) = span {
-                        let tracker = shared.holds().clone();
-                        for line in tracker.span_report("the saved clip", start, end) {
-                            log::info!("{line}");
-                        }
+                    if let Some(span) = span {
+                        shared.log_held_frames("the saved clip", span);
                     }
                     done(Ok(p));
                 }
@@ -756,21 +747,16 @@ impl App {
         let r = self.recording.take()?;
         // Its first frame and exclusive end in tick time, for the held-frame
         // report. A recording the capture side ended has no tap left here.
-        let mut span = None;
-        if let Some(engine) = &self.engine {
+        let span = self.shared().and_then(|shared| {
             let end = super::clock::now_hns();
-            span = engine.shared.recording_start().map(|start| (engine.shared.clone(), start, end));
-            engine.shared.finish_tap(end);
-        }
+            shared.finish_tap(end).map(|start| TickSpan { start, end })
+        });
         // Finishing writes the moov table; this takes well under a second
         // even for long recordings, so joining here is fine.
         self.clip_cache = None;
         let saved = r.writer.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recording writer crashed")));
-        if let (Ok(_), Some((shared, start, end))) = (&saved, span) {
-            let tracker = shared.holds().clone();
-            for line in tracker.span_report("the recording", start, end) {
-                log::info!("{line}");
-            }
+        if let (Ok(_), Some(span), Some(shared)) = (&saved, span, self.shared()) {
+            shared.log_held_frames("the recording", span);
         }
         Some(saved)
     }

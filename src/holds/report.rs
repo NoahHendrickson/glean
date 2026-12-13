@@ -1,18 +1,19 @@
 //! What the tracker keeps per second and per hold, and the reports read
 //! from it for a span of time.
 
-use super::{Hold, HoldTracker, Stats, HOLD_RING, SLOTS};
-use crate::media::HNS_PER_SECOND;
+use super::stats::HoldCounts;
+use super::{Cause, Hold, HoldTracker, Stats, HOLD_RING, SLOTS};
+use crate::media::{HNS_PER_SECOND, TickSpan};
 
 /// Holds listed for a saved clip or recording.
-pub const LISTED_HOLDS: usize = 60;
+const LISTED_HOLDS: usize = 60;
 /// Holds per listing line.
 const HOLDS_PER_LINE: usize = 20;
 
 /// The once-a-minute log line for the last `seconds`, or None when they had
 /// no busy picture.
 pub fn minute_line(stats: &Stats, seconds: f64) -> Option<String> {
-    (stats.busy_ticks > 0).then(|| format!("held frames: last {seconds:.0} s {}", stats.describe()))
+    (stats.ticks.busy > 0).then(|| format!("held frames: last {seconds:.0} s {}", stats.describe()))
 }
 
 #[derive(Clone, Copy)]
@@ -66,7 +67,7 @@ impl HoldTracker {
 
     /// Holds with a held tick in `[from, to)`, oldest first, at most `max`
     /// of them, and how many there were in all.
-    pub fn holds_between(&self, from: i64, to: i64, max: usize) -> (Vec<Hold>, usize) {
+    pub(super) fn holds_between(&self, from: i64, to: i64, max: usize) -> (Vec<Hold>, usize) {
         let mut list = Vec::new();
         let mut total = 0;
         for h in self.kept().filter(|h| self.held_in(h, from, to) > 0) {
@@ -86,7 +87,7 @@ impl HoldTracker {
     /// shorter than a second counts the ticks around its holds. Hold counts
     /// are exact while every hold in the span is still kept (`HOLD_RING`),
     /// and otherwise come from the one-second totals as well.
-    pub fn stats_between(&self, from: i64, to: i64) -> SpanStats {
+    fn stats_between(&self, from: i64, to: i64) -> SpanStats {
         let mut stats = Stats::EMPTY;
         let mut earliest: Option<i64> = None;
         let mut seconds = 0;
@@ -102,14 +103,15 @@ impl HoldTracker {
         }
         let holds_exact = self.lost_until.is_none_or(|lost| lost < from);
         if holds_exact {
-            stats.clear_holds();
+            let mut holds = HoldCounts::EMPTY;
             for h in self.kept() {
                 // Only the held frames inside the span count.
                 let ticks = self.held_in(h, from, to);
                 if ticks > 0 {
-                    stats.add_hold(&Hold { ticks, ..*h }, self.frame);
+                    holds.add(&Hold { ticks, ..*h }, self.frame);
                 }
             }
+            stats.holds = holds;
         }
         // Complete unless a second the span touches was overwritten.
         let complete = match (self.origin, self.lost_second) {
@@ -122,11 +124,11 @@ impl HoldTracker {
     /// The log lines for a saved clip or recording spanning `[start, end)`
     /// in tick time, `start` being its first frame: a summary, then up to
     /// `LISTED_HOLDS` holds by position and offset from `start`.
-    pub fn span_report(&self, what: &str, start: i64, end: i64) -> Vec<String> {
+    pub fn span_report(&self, what: &str, TickSpan { start, end }: TickSpan) -> Vec<String> {
         let span = self.stats_between(start, end);
         let seconds = (end - start) as f64 / HNS_PER_SECOND as f64;
         let mut first = format!("held frames in {what} ({seconds:.1} s): ");
-        if span.stats.busy_ticks == 0 && span.stats.holds == 0 {
+        if span.stats.ticks.busy == 0 && span.stats.holds.count == 0 {
             first += "no busy picture";
         } else {
             first += &span.stats.describe();
@@ -184,37 +186,35 @@ impl HoldTracker {
         if h.near_thrown {
             s += " T";
         }
-        if h.loop_late {
-            s += " L";
-        }
-        if h.loop_maybe {
-            s += " L?";
-        }
+        s += match h.cause {
+            Cause::Capture => "",
+            Cause::LoopLate => " L",
+            Cause::Unclear => " L?",
+        };
         s
     }
 }
 
 /// Counts for a span of time.
 #[derive(Clone, Copy, Debug)]
-pub struct SpanStats {
-    pub stats: Stats,
+struct SpanStats {
+    stats: Stats,
     /// The hold counts came from the kept holds (exact), not the one-second
     /// totals.
-    pub holds_exact: bool,
+    holds_exact: bool,
     /// The one-second totals still reached back to the span's start.
-    pub complete: bool,
+    complete: bool,
     /// The start of the earliest second counted.
-    pub earliest: Option<i64>,
+    earliest: Option<i64>,
     /// Whole seconds counted for the tick counts.
-    pub seconds: u32,
+    seconds: u32,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::holds::Drain;
     use crate::holds::testing::*;
-    use crate::holds::{Drain, LISTED_HOLDS};
-
 
     #[test]
     fn the_ring_keeps_the_newest_holds() {
@@ -223,7 +223,7 @@ mod tests {
         let ticks = 10 * (HOLD_RING as i64 + 500) + FPS as i64;
         let frames: Vec<F> = (0..ticks).filter(|k| k % 10 != 5).map(|k| on_time(k * FRAME - 1_000)).collect();
         run(&mut t, ticks, &frames);
-        let total = t.totals().holds as usize;
+        let total = t.totals().holds.count as usize;
         assert!(total > HOLD_RING + 400, "{total}");
         let holds = all_holds(&t);
         assert_eq!(holds.len(), HOLD_RING);
@@ -232,12 +232,12 @@ mod tests {
         // A span reaching back past the ring: counts come from the seconds.
         let all = t.stats_between(0, ticks * FRAME);
         assert!(!all.holds_exact);
-        assert_eq!(all.stats.holds as usize, total);
+        assert_eq!(all.stats.holds.count as usize, total);
         // The last 10 s are all still kept: exact.
         let end = ticks * FRAME;
         let recent = t.stats_between(end - 10 * HNS_PER_SECOND, end);
         assert!(recent.holds_exact && recent.complete);
-        assert_eq!(recent.stats.holds, 120);
+        assert_eq!(recent.stats.holds.count, 120);
     }
 
     #[test]
@@ -259,12 +259,12 @@ mod tests {
         assert_eq!(total, expected.len());
         let span = t.stats_between(start, end);
         assert!(span.holds_exact && span.complete);
-        assert_eq!(span.stats.holds as usize, expected.len());
+        assert_eq!(span.stats.holds.count as usize, expected.len());
         // Whole seconds 9 to 19: the clip starts 40 us before second 10.
         assert_eq!(span.seconds, 11);
-        assert!((1200..=1200 + 2 * FPS).contains(&span.stats.busy_ticks), "{}", span.stats.busy_ticks);
-        let lines = t.span_report("the saved clip", start, end);
-        assert!(lines[0].starts_with(&format!("held frames in the saved clip (10.0 s): {} ticks with busy picture", span.stats.busy_ticks)), "{}", lines[0]);
+        assert!((1200..=1200 + 2 * FPS).contains(&span.stats.ticks.busy), "{}", span.stats.ticks.busy);
+        let lines = t.span_report("the saved clip", TickSpan { start, end });
+        assert!(lines[0].starts_with(&format!("held frames in the saved clip (10.0 s): {} ticks with busy picture", span.stats.ticks.busy)), "{}", lines[0]);
         assert!(lines[0].contains("counted over the 11 whole seconds it touches"), "{}", lines[0]);
         // Tick 1300 (k % 240 == 100) is frame 100 of the clip, 833.3 ms in:
         // composed 0.2 ms after its tick, so tick 1301 throws one away.
@@ -279,7 +279,7 @@ mod tests {
         let ticks = 100 * FPS as i64;
         let frames: Vec<F> = (0..ticks).filter(|k| k % 20 != 7).map(|k| on_time(k * FRAME - 1_000)).collect();
         run(&mut t, ticks, &frames);
-        let lines = t.span_report("the recording", 0, ticks * FRAME);
+        let lines = t.span_report("the recording", TickSpan { start: 0, end: ticks * FRAME });
         // A summary, three lines of 20, and the rest counted.
         assert_eq!(lines.len(), 5);
         assert!(lines[3].contains("holds 41-60 of"), "{}", lines[3]);
@@ -292,9 +292,9 @@ mod tests {
         let frames: Vec<F> = (0..1000).map(|k| on_time(k * FRAME + if k < 500 { -1_000 } else { 3_000 })).collect();
         run(&mut t, 1000, &frames);
         let span = t.stats_between(498 * FRAME, 503 * FRAME);
-        assert_eq!(span.stats.holds, 1);
+        assert_eq!(span.stats.holds.count, 1);
         assert_eq!(span.seconds, 1);
-        assert!(span.stats.busy_ticks >= FPS, "{}", span.stats.busy_ticks);
+        assert!(span.stats.ticks.busy >= FPS, "{}", span.stats.ticks.busy);
     }
 
     #[test]
@@ -305,13 +305,13 @@ mod tests {
         run(&mut t, 1000, &frames);
         // A clip ending on tick 300 (exclusive end at tick 301).
         let s = t.stats_between(0, 301 * FRAME).stats;
-        assert_eq!((s.holds, s.held_ticks), (1, 1));
+        assert_eq!((s.holds.count, s.holds.held_ticks), (1, 1));
         // A clip starting on tick 301.
         let s = t.stats_between(301 * FRAME, 1000 * FRAME).stats;
-        assert_eq!((s.holds, s.held_ticks), (1, 1));
+        assert_eq!((s.holds.count, s.holds.held_ticks), (1, 1));
         assert_eq!(t.holds_between(301 * FRAME, 1000 * FRAME, 10).1, 1);
         // The whole of it.
-        assert_eq!(t.stats_between(0, 1000 * FRAME).stats.held_ticks, 2);
+        assert_eq!(t.stats_between(0, 1000 * FRAME).stats.holds.held_ticks, 2);
     }
 
     #[test]
@@ -329,14 +329,14 @@ mod tests {
         // The span starting just after the last overwritten second is whole.
         assert!(t.stats_between(100 * HNS_PER_SECOND, end).complete);
         assert!(!t.stats_between(99 * HNS_PER_SECOND, end).complete);
-        assert!(t.span_report("the recording", 0, end)[0].contains("were still counted"));
+        assert!(t.span_report("the recording", TickSpan { start: 0, end })[0].contains("were still counted"));
     }
 
     #[test]
     fn a_clip_report_says_the_file_ends_with_its_audio() {
         let mut t = HoldTracker::new(FPS);
         run(&mut t, 600, &steady(600, 1_000));
-        let line = &t.span_report("the saved clip", 0, 600 * FRAME)[0];
+        let line = &t.span_report("the saved clip", TickSpan { start: 0, end: 600 * FRAME })[0];
         assert!(line.contains("the saved file ends with its audio"), "{line}");
     }
 }

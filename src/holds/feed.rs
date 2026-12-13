@@ -5,7 +5,7 @@ use std::sync::{Mutex, TryLockError};
 use super::{Drain, HoldTracker};
 
 /// Ticks a `Feed` keeps while the tracker is locked: 2 s at 120 fps.
-pub const FEED_BACKLOG: usize = 256;
+const FEED_BACKLOG: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct Sample {
@@ -22,11 +22,9 @@ struct Sample {
 /// in the tracker's `Stats::dropped`, which marks the reports incomplete; the
 /// tracker sees the gap and starts a new run, so no hold is made up across
 /// it. When the feed is dropped (the pipeline ends), it waits for the lock
-/// once and applies what is still queued.
+/// once, applies what is still queued, and ends the tracker's run.
 pub struct Feed<'a> {
     tracker: &'a Mutex<HoldTracker>,
-    /// A rate to set before the next ticks are applied.
-    configure: Option<u32>,
     backlog: Box<[Sample]>,
     len: usize,
     /// Ticks dropped since the backlog was last applied, from `first_dropped`.
@@ -35,12 +33,10 @@ pub struct Feed<'a> {
 }
 
 impl<'a> Feed<'a> {
-    /// A feed for a video pipeline recording at `fps`; the tracker is set to
-    /// that rate (and starts a new run) with the first ticks applied.
-    pub fn new(tracker: &'a Mutex<HoldTracker>, fps: u32) -> Self {
+    /// A feed for one video pipeline.
+    pub fn new(tracker: &'a Mutex<HoldTracker>) -> Self {
         Self {
             tracker,
-            configure: Some(fps),
             backlog: vec![Sample::default(); FEED_BACKLOG].into_boxed_slice(),
             len: 0,
             dropped: 0,
@@ -51,7 +47,8 @@ impl<'a> Feed<'a> {
     /// Records one tick (see `HoldTracker::tick`) without waiting: applied
     /// now if the tracker is free, else with a later tick.
     pub fn tick(&mut self, tick: i64, read_at: i64, drain: Drain) {
-        let mut guard = match self.tracker.try_lock() {
+        let tracker = self.tracker;
+        let mut guard = match tracker.try_lock() {
             Ok(guard) => guard,
             // The tracker only counts: a panic elsewhere left it usable.
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -68,47 +65,41 @@ impl<'a> Feed<'a> {
                 return;
             }
         };
-        Self::apply(&mut guard, &mut self.configure, &self.backlog[..self.len], &mut self.dropped, self.first_dropped);
-        self.len = 0;
+        self.flush(&mut guard);
         guard.tick(tick, read_at, drain);
     }
 
     /// Applies what is queued, oldest first, then the count of dropped ticks.
-    fn apply(
-        guard: &mut HoldTracker,
-        configure: &mut Option<u32>,
-        backlog: &[Sample],
-        dropped: &mut u32,
-        first_dropped: i64,
-    ) {
-        if let Some(fps) = configure.take() {
-            guard.configure(fps);
+    fn flush(&mut self, tracker: &mut HoldTracker) {
+        for s in &self.backlog[..self.len] {
+            tracker.tick(s.tick, s.read_at, s.drain);
         }
-        for s in backlog {
-            guard.tick(s.tick, s.read_at, s.drain);
-        }
-        if *dropped > 0 {
-            guard.add_dropped(*dropped, first_dropped);
-            *dropped = 0;
+        self.len = 0;
+        if self.dropped > 0 {
+            tracker.add_dropped(self.dropped, self.first_dropped);
+            self.dropped = 0;
         }
     }
 }
 
 impl Drop for Feed<'_> {
-    /// The pipeline ended: outside the timing loop, so waiting is fine.
+    /// The pipeline ended: outside the timing loop, so waiting is fine. The
+    /// next pipeline starts a new run: its first ticks are not neighbours of
+    /// this one's last, however soon it starts.
     fn drop(&mut self) {
-        let mut guard = self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::apply(&mut guard, &mut self.configure, &self.backlog[..self.len], &mut self.dropped, self.first_dropped);
-        self.len = 0;
+        let tracker = self.tracker;
+        let mut guard = tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.flush(&mut guard);
+        guard.reset_run();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::holds::testing::*;
     use crate::holds::minute_line;
-
+    use crate::holds::testing::*;
+    use crate::media::TickSpan;
 
     #[test]
     fn the_feed_never_waits_and_catches_up() {
@@ -121,8 +112,8 @@ mod tests {
         }
         // Through a feed, with the tracker locked from tick 450 to 649 (a
         // report copying it): those ticks wait in the backlog.
-        let tracker = Mutex::new(HoldTracker::new(30));
-        let mut feed = Feed::new(&tracker, FPS);
+        let tracker = Mutex::new(HoldTracker::new(FPS));
+        let mut feed = Feed::new(&tracker);
         for &(tick, read, d) in &ticks[..450] {
             feed.tick(tick, read, d);
         }
@@ -131,7 +122,7 @@ mod tests {
             for &(tick, read, d) in &ticks[450..650] {
                 feed.tick(tick, read, d);
             }
-            assert_eq!(held.totals().ticks, 450);
+            assert_eq!(held.totals().ticks.count, 450);
         }
         for &(tick, read, d) in &ticks[650..] {
             feed.tick(tick, read, d);
@@ -148,7 +139,7 @@ mod tests {
     #[test]
     fn a_full_feed_backlog_drops_ticks_and_says_so() {
         let tracker = Mutex::new(HoldTracker::new(FPS));
-        let mut feed = Feed::new(&tracker, FPS);
+        let mut feed = Feed::new(&tracker);
         let drain = |frames| Drain { frames, oldest: Some(0), newest: Some(0) };
         for i in 0..200 {
             feed.tick(i * FRAME, i * FRAME + WAKE, drain(1));
@@ -168,16 +159,16 @@ mod tests {
         drop(feed);
         let t = tracker.lock().unwrap();
         let s = t.totals();
-        assert_eq!((s.ticks, s.dropped, s.holds), (200 + FEED_BACKLOG as u32 + 1, 10, 0));
+        assert_eq!((s.ticks.count, s.dropped, s.holds.count), (200 + FEED_BACKLOG as u32 + 1, 10, 0));
         assert!(minute_line(&s, 3.0).unwrap().contains("INCOMPLETE: 10 ticks were not counted"));
-        let report = t.span_report("the recording", 0, (next + 1) * FRAME);
+        let report = t.span_report("the recording", TickSpan { start: 0, end: (next + 1) * FRAME });
         assert!(report[0].contains("INCOMPLETE: 10 ticks were not counted"), "{}", report[0]);
     }
 
     #[test]
     fn the_backlog_is_applied_when_the_pipeline_ends() {
         let tracker = Mutex::new(HoldTracker::new(FPS));
-        let mut feed = Feed::new(&tracker, FPS);
+        let mut feed = Feed::new(&tracker);
         let held = tracker.lock().unwrap();
         for i in 0..50 {
             feed.tick(i * FRAME, i * FRAME + WAKE, Drain { frames: 1, oldest: Some(0), newest: Some(0) });
@@ -185,6 +176,6 @@ mod tests {
         drop(held);
         // Ending the pipeline drops the feed, which waits for the lock once.
         drop(feed);
-        assert_eq!(tracker.lock().unwrap().totals().ticks, 50);
+        assert_eq!(tracker.lock().unwrap().totals().ticks.count, 50);
     }
 }

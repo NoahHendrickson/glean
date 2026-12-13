@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::disk_ring::{DiskClip, DiskRing, ReadError};
-use crate::media::{AudioParams, Packet, StreamId, VideoParams};
+use crate::media::{AudioParams, Packet, StreamId, TickSpan, VideoParams};
 use crate::mux::{Clip, MovieTimes, write_mp4};
 use crate::ring::ReplayRing;
 
@@ -310,11 +310,11 @@ impl ClipSource {
     /// file can stop showing video a little before that end: it ends with
     /// the audio, which runs about 150-250 ms behind (at most 1 s is cut;
     /// see `mux::movie`). The start is not affected.
-    pub fn video_span(&self) -> Option<(i64, i64)> {
-        fn span(frames: impl Iterator<Item = (i64, i64)>) -> Option<(i64, i64)> {
+    pub fn video_span(&self) -> Option<TickSpan> {
+        fn span(frames: impl Iterator<Item = (i64, i64)>) -> Option<TickSpan> {
             frames.fold(None, |acc, (pts, duration)| {
-                let (start, end) = acc.unwrap_or((pts, pts + duration));
-                Some((start.min(pts), end.max(pts + duration)))
+                let TickSpan { start, end } = acc.unwrap_or(TickSpan { start: pts, end: pts + duration });
+                Some(TickSpan { start: start.min(pts), end: end.max(pts + duration) })
             })
         }
         match self {
@@ -365,7 +365,7 @@ pub fn write_clip<W: Write>(
     audio: &[(u8, AudioParams)],
     times: MovieTimes,
     mut create: impl FnMut() -> Result<W>,
-) -> Result<(W, Option<(i64, i64)>)> {
+) -> Result<(W, Option<TickSpan>)> {
     for _ in 0..3 {
         let (source, params) = {
             let buffer = buffer.lock().unwrap();
@@ -571,7 +571,7 @@ mod tests {
         // The span runs from the first video frame to the end of the last.
         let video: Vec<_> = clip.iter().filter(|p| p.stream == StreamId::Video).collect();
         let (first, last) = (video.first().unwrap(), video.last().unwrap());
-        assert_eq!(span, Some((first.pts, last.pts + last.duration)));
+        assert_eq!(span, Some(TickSpan { start: first.pts, end: last.pts + last.duration }));
     }
 
     #[test]
