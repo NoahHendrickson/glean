@@ -32,6 +32,7 @@ use super::clock::now_hns;
 use super::nvenc::{EncodedPacket, Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
+use crate::frame_wait::{self, FrameWait};
 use crate::health::{Counter, Health};
 use crate::holds::{Drain, Feed, HoldTracker};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
@@ -367,6 +368,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     // while ticking; when this pipeline ends it applies what is queued and
     // ends the tracker's run.
     let mut holds = Feed::new(&shared.holds);
+    let mut frame_wait = FrameWait::new(fps);
 
     while !shared.stop.load(Ordering::Relaxed) {
         pacer.sleep_until(next_tick);
@@ -406,11 +408,27 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             }
         }
 
-        let latest = capture.latest()?;
-        // Diagnostics only: what this tick found, for `crate::holds`, fed
-        // below once `prepare_input` has decided whether anything is kept.
-        let read_at = now_hns();
-        let drain = latest.as_ref().map_or(Drain::NONE, |f| f.drain);
+        // Whether anything keeps video (the buffer, or a recording).
+        let active = shared.active();
+        let mut latest = capture.latest()?;
+        let mut read_at = now_hns();
+        // Nothing new yet while the picture moves: look again every
+        // `frame_wait::POLL` until the deadline, half a frame interval after
+        // the tick at most. The frame keeps this tick's time.
+        let mut waited = false;
+        if latest.is_none() && active && let Some(deadline) = frame_wait.deadline(tick, read_at) {
+            waited = true;
+            while latest.is_none() && read_at < deadline {
+                pacer.sleep_until((read_at + frame_wait::POLL).min(deadline));
+                latest = capture.latest()?;
+                read_at = now_hns();
+            }
+        }
+        // Diagnostics only: what this tick found and when it last read the
+        // pool, for `crate::holds`, fed below once `prepare_input` has
+        // decided whether anything is kept.
+        let drain = Drain { waited, ..latest.as_ref().map_or(Drain::NONE, |f| f.drain) };
+        frame_wait.record(drain.frames, waited);
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;
@@ -454,8 +472,6 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             }
         }
         let Some(enc) = encoder.as_mut() else { continue };
-        // Whether anything keeps video (the buffer, or a recording).
-        let active = shared.active();
         let prepared = sink.prepare_input(enc, &context, latest, active)?;
         // Ticks while nothing is kept (buffer paused, no recording) are left
         // out; the gap they leave starts a new run.

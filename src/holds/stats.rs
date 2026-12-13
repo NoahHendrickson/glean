@@ -35,6 +35,10 @@ pub(super) struct TickCounts {
     pub(super) busy: u32,
     /// Frames taken from the pool and not encoded (a newer one was there).
     pub(super) thrown: u32,
+    /// Ticks that found no frame and waited for one (`crate::frame_wait`).
+    pub(super) waited: u32,
+    /// Of those, the ticks that got one.
+    pub(super) waited_got: u32,
     /// Frame age at busy ticks that took a frame: tick read time minus the
     /// encoded frame's compositor time.
     pub(super) age: [u32; AGE_BUCKETS],
@@ -71,16 +75,20 @@ impl Default for Stats {
 pub(super) struct TickFacts {
     pub(super) busy: bool,
     pub(super) thrown: u32,
+    pub(super) waited: bool,
+    pub(super) waited_got: bool,
     pub(super) age_bucket: Option<usize>,
 }
 
 impl TickCounts {
-    pub(super) const EMPTY: TickCounts = TickCounts { count: 0, busy: 0, thrown: 0, age: [0; AGE_BUCKETS] };
+    pub(super) const EMPTY: TickCounts = TickCounts { count: 0, busy: 0, thrown: 0, waited: 0, waited_got: 0, age: [0; AGE_BUCKETS] };
 
     pub(super) fn add(&mut self, facts: &TickFacts) {
         self.count = self.count.wrapping_add(1);
         self.busy = self.busy.wrapping_add(u32::from(facts.busy));
         self.thrown = self.thrown.wrapping_add(facts.thrown);
+        self.waited = self.waited.wrapping_add(u32::from(facts.waited));
+        self.waited_got = self.waited_got.wrapping_add(u32::from(facts.waited_got));
         if let Some(bucket) = facts.age_bucket {
             self.age[bucket] = self.age[bucket].wrapping_add(1);
         }
@@ -90,6 +98,8 @@ impl TickCounts {
         self.count = op(self.count, other.count);
         self.busy = op(self.busy, other.busy);
         self.thrown = op(self.thrown, other.thrown);
+        self.waited = op(self.waited, other.waited);
+        self.waited_got = op(self.waited_got, other.waited_got);
         for (a, b) in self.age.iter_mut().zip(other.age) {
             *a = op(*a, b);
         }
@@ -200,7 +210,8 @@ impl Stats {
              {} under 1.5 frame intervals (frames kept coming, one just missed its tick), \
              {} 1.5 or more (no frame captured in between: the screen did not update, or capture did not deliver one); \
              {} holds next to a thrown-away frame (routine when the monitor is faster than the recording); \
-             {} frames thrown away (a newer one was in the pool)",
+             {} frames thrown away (a newer one was in the pool); \
+             {} ticks found no frame and waited for one (at most half a frame interval), {} of them got it",
             t.busy,
             h.count,
             h.held_ticks,
@@ -215,6 +226,8 @@ impl Stats {
             h.gap_more,
             h.near_thrown,
             t.thrown,
+            t.waited,
+            t.waited_got,
         );
         if self.dropped > 0 {
             s += &format!(
@@ -276,7 +289,7 @@ mod tests {
         let mut t = HoldTracker::new(FPS);
         for i in 0..1000i64 {
             let frames = u32::from(i != 500);
-            t.tick(i * FRAME, i * FRAME + WAKE, Drain { frames, oldest: None, newest: None });
+            t.tick(i * FRAME, i * FRAME + WAKE, Drain { frames, oldest: None, newest: None, waited: false });
         }
         let s = t.totals();
         assert_eq!((s.holds.count, s.holds.unstamped, s.holds.gap_one + s.holds.gap_more), (1, 1, 0));

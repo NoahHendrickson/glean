@@ -10,6 +10,7 @@ pub mod audio_timeline;
 pub mod chime;
 pub mod config;
 pub mod disk_ring;
+pub mod frame_wait;
 pub mod health;
 pub mod holds;
 pub mod icons;
