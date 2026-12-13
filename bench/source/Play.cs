@@ -209,11 +209,9 @@ static partial class Program
         return adapter;
     }
 
-    // A borderless window covering the primary display and a flip-model
-    // swap chain on it. `sync` 0 presents without waiting for the refresh.
-    static Screen OpenScreen(int width, int height, int sync)
+    // A borderless window, not yet shown. Q, Esc or closing it sets `quit`.
+    static IntPtr CreatePopup(string title, int x, int y, int width, int height)
     {
-        Screen s = new Screen();
         windowProc = WindowProc;
         Native.WNDCLASSEX wc = new Native.WNDCLASSEX();
         wc.Size = (uint)Marshal.SizeOf(typeof(Native.WNDCLASSEX));
@@ -221,9 +219,18 @@ static partial class Program
         wc.Instance = Native.GetModuleHandleW(IntPtr.Zero);
         wc.ClassName = "GleanBenchSource";
         if (Native.RegisterClassExW(ref wc) == 0) throw new BenchError("Could not register the window class");
-        s.Window = Native.CreateWindowExW(0, wc.ClassName, "glean bench - Q to exit", Native.WS_POPUP, 0, 0, width, height,
+        IntPtr window = Native.CreateWindowExW(0, wc.ClassName, title, Native.WS_POPUP, x, y, width, height,
             IntPtr.Zero, IntPtr.Zero, wc.Instance, IntPtr.Zero);
-        if (s.Window == IntPtr.Zero) throw new BenchError("Could not create the window");
+        if (window == IntPtr.Zero) throw new BenchError("Could not create the window");
+        return window;
+    }
+
+    // A borderless window covering the primary display and a flip-model
+    // swap chain on it. `sync` 0 presents without waiting for the refresh.
+    static Screen OpenScreen(int width, int height, int sync)
+    {
+        Screen s = new Screen();
+        s.Window = CreatePopup("glean bench - Q to exit", 0, 0, width, height);
 
         IntPtr adapter = PrimaryAdapter(out s.Adapter);
         const int bgra = 87;
@@ -423,6 +430,9 @@ static partial class Program
                 second.Foreground = Native.GetForegroundWindow() == screen.Window;
                 second.Uncovered = Uncovered(screen.Window, scene.Width, scene.Height);
                 log.Seconds.Add(second);
+                // Not in front, or pushed out of it, in the first seconds,
+                // before anything is measured: take the place again.
+                if (!second.Foreground && after < 3.0) TakeForeground(screen.Window, true);
                 // The runner reads these lines as they come: clock, presents, rate, in front, uncovered.
                 Console.WriteLine(second.T.ToString("F3", Inv) + "," + second.Presents + "," + second.Fps.ToString("F2", Inv) + "," +
                     (second.Foreground ? 1 : 0) + "," + (second.Uncovered ? 1 : 0));
@@ -511,7 +521,9 @@ static partial class Program
         }
 
         Native.ShowWindow(screen.Window, 5);
-        Native.SetForegroundWindow(screen.Window);
+        // If this fails the run goes on: each second's log line says whether
+        // the source was in front, and the pass is judged on that.
+        TakeForeground(screen.Window, true);
         PlayLog log = Present(o, scene, screen, textures, markTexture, loadView, audio);
         if (audio != null) audio.Stop();
         Native.DestroyWindow(screen.Window);

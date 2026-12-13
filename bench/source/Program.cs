@@ -12,6 +12,7 @@
 //   BenchSource tray     post one command to a running glean's tray window
 //   BenchSource info     print the display mode and what else holds the desktop
 //   BenchSource markers  print one frame's marker bits, for the self-test                           (Markers.cs)
+//   BenchSource front    try taking the foreground with a small window                              (Foreground.cs)
 //
 // What the frames are made of is in bench/lib/scene.cjs. The player only
 // copies rectangles (CopySubresourceRegion copies bits), so every frame on
@@ -33,7 +34,7 @@ static partial class Program
     {
         try
         {
-            if (args.Length == 0) throw new BenchError("Usage: BenchSource play|sample|tray|info|markers [--option value]...");
+            if (args.Length == 0) throw new BenchError("Usage: BenchSource play|sample|tray|info|markers|front [--option value]...");
             Dictionary<string, List<string>> options = Parse(args);
             switch (args[0])
             {
@@ -42,6 +43,7 @@ static partial class Program
                 case "tray": return Tray(options);
                 case "info": return Info();
                 case "markers": return Markers(options);
+                case "front": return Front(options);
                 default: throw new BenchError("Unknown command " + args[0]);
             }
         }
