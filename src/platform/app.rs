@@ -85,8 +85,9 @@ struct Engine {
     /// and when they were read: a restart brings new counters and a new
     /// time together, so the line's bitrate is always over its own span.
     last_counts: (Counts, Instant),
-    /// The held-frame totals at the last health line.
-    last_holds: holds::Stats,
+    /// The held-frame totals at the last health line (or the engine's
+    /// start), and when they were read.
+    last_holds: (holds::Stats, Instant),
     /// The video loop's tick count at the last `tick`, and when it last
     /// moved: a loop that stops ticking is stuck.
     ticks_seen: (u64, Instant),
@@ -169,7 +170,7 @@ impl Engine {
             disk,
             started: now,
             last_counts: (Counts::default(), now),
-            last_holds: holds::Stats::EMPTY,
+            last_holds: (holds::Stats::EMPTY, now),
             ticks_seen: (0, now),
         })
     }
@@ -411,10 +412,11 @@ impl App {
                 log::info!("{}", counts.since(&last).summary(&buffer, now.duration_since(since).as_secs_f64()));
                 engine.last_counts = (counts, now);
                 let totals = engine.shared.holds().totals();
-                if let Some(line) = holds::minute_line(&totals.since(&engine.last_holds)) {
+                let (last, since) = engine.last_holds;
+                if let Some(line) = holds::minute_line(&totals.since(&last), now.duration_since(since).as_secs_f64()) {
                     log::info!("{line}");
                 }
-                engine.last_holds = totals;
+                engine.last_holds = (totals, now);
             }
         }
         if self.last_summary.elapsed() >= SUMMARY_EVERY {
@@ -660,9 +662,11 @@ impl App {
                 Ok((p, span)) => {
                     log::info!("saved {}", p.display());
                     // Diagnostics: why frames in this clip were held.
+                    // Copied under the lock, worked out after it (the video
+                    // thread never waits for it either way; see `holds::Feed`).
                     if let Some((start, end)) = span {
-                        let lines = shared.holds().span_report("the saved clip", start, end);
-                        for line in lines {
+                        let tracker = shared.holds().clone();
+                        for line in tracker.span_report("the saved clip", start, end) {
                             log::info!("{line}");
                         }
                     }
@@ -763,8 +767,8 @@ impl App {
         self.clip_cache = None;
         let saved = r.writer.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recording writer crashed")));
         if let (Ok(_), Some((shared, start, end))) = (&saved, span) {
-            let lines = shared.holds().span_report("the recording", start, end);
-            for line in lines {
+            let tracker = shared.holds().clone();
+            for line in tracker.span_report("the recording", start, end) {
                 log::info!("{line}");
             }
         }

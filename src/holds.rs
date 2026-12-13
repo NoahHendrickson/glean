@@ -18,11 +18,19 @@
 //! - whether a tick next to it took more than one frame from the pool, so
 //!   that a frame was thrown away (a repeat-then-skip: a phase problem).
 //!
+//! A hold where the video loop itself ran late (a tick next to it read the
+//! pool more than a frame after its scheduled time) is counted on its own:
+//! overdue ticks run back to back, the first takes every queued frame and the
+//! next find nothing, which says nothing about phase or delivery.
+//!
 //! Compositor times are `Direct3D11CaptureFrame::SystemRelativeTime`, QPC in
 //! 100 ns units, the same clock as the tick (`platform::clock::now_hns`).
 //!
 //! The tick path does no allocation and no logging: a few additions into
-//! fixed arrays allocated when the tracker is made.
+//! fixed arrays allocated when the tracker is made. The video thread feeds
+//! the tracker through a `Feed`, which never waits for the tracker's lock.
+
+use std::sync::{Mutex, TryLockError};
 
 use crate::media::HNS_PER_SECOND;
 
@@ -53,6 +61,8 @@ const WINDOW_MAX: usize = 512;
 pub const LISTED_HOLDS: usize = 60;
 /// Holds per listing line.
 const HOLDS_PER_LINE: usize = 20;
+/// Ticks a `Feed` keeps while the tracker is locked: 2 s at 120 fps.
+pub const FEED_BACKLOG: usize = 256;
 
 /// What one tick took from the capture pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +95,9 @@ pub struct Hold {
     pub gap: Option<i32>,
     /// A tick either side took more than one frame.
     pub near_thrown: bool,
+    /// The video loop itself was late: the tick before the hold or a held
+    /// tick read the pool more than a frame after its scheduled time.
+    pub loop_late: bool,
 }
 
 /// Counts over some span of ticks.
@@ -99,6 +112,9 @@ pub struct Stats {
     pub holds: u32,
     /// Ticks held, over all holds (a hold is one or two).
     pub held_ticks: u32,
+    /// Holds while the video loop itself was late. They count in `holds`
+    /// and `held_ticks` only, not in the buckets below.
+    pub loop_late: u32,
     pub lateness: [u32; LATENESS_BUCKETS],
     pub gap_one: u32,
     pub gap_more: u32,
@@ -131,6 +147,7 @@ impl Stats {
         thrown: 0,
         holds: 0,
         held_ticks: 0,
+        loop_late: 0,
         lateness: [0; LATENESS_BUCKETS],
         gap_one: 0,
         gap_more: 0,
@@ -151,6 +168,10 @@ impl Stats {
     fn add_hold(&mut self, hold: &Hold, frame: i64) {
         self.holds = self.holds.wrapping_add(1);
         self.held_ticks = self.held_ticks.wrapping_add(u32::from(hold.ticks));
+        if hold.loop_late {
+            self.loop_late = self.loop_late.wrapping_add(1);
+            return;
+        }
         self.near_thrown = self.near_thrown.wrapping_add(u32::from(hold.near_thrown));
         if hold.lateness.is_none() || hold.gap.is_none() {
             self.unstamped = self.unstamped.wrapping_add(1);
@@ -171,6 +192,7 @@ impl Stats {
     fn clear_holds(&mut self) {
         self.holds = 0;
         self.held_ticks = 0;
+        self.loop_late = 0;
         self.lateness = [0; LATENESS_BUCKETS];
         self.gap_one = 0;
         self.gap_more = 0;
@@ -195,6 +217,7 @@ impl Stats {
         self.thrown = op(self.thrown, other.thrown);
         self.holds = op(self.holds, other.holds);
         self.held_ticks = op(self.held_ticks, other.held_ticks);
+        self.loop_late = op(self.loop_late, other.loop_late);
         for (a, b) in self.lateness.iter_mut().zip(other.lateness) {
             *a = op(*a, b);
         }
@@ -226,7 +249,8 @@ impl Stats {
     pub fn describe(&self) -> String {
         let l = &self.lateness;
         let mut s = format!(
-            "{} ticks with busy picture, {} holds ({} held frames); the frame each hold missed was composed \
+            "{} ticks with busy picture, {} holds ({} held frames); {} holds while the video loop itself was late \
+             (a tick ran over a frame late; not counted below); of the other holds, the frame each missed was composed \
              {} before the tick read the pool (delivered late), {} 0-1 ms after the tick, {} 1-2 ms after, \
              {} 2-4 ms after, {} over 4 ms after; time between the frames either side of the hold: \
              {} under 1.5 frame intervals (frames kept coming, one just missed its tick), \
@@ -235,6 +259,7 @@ impl Stats {
             self.busy_ticks,
             self.holds,
             self.held_ticks,
+            self.loop_late,
             l[0],
             l[1],
             l[2],
@@ -293,9 +318,10 @@ fn clamp_i32(v: i64) -> i32 {
     v.clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
-/// The per-minute log line, or None when the minute had no busy picture.
-pub fn minute_line(stats: &Stats) -> Option<String> {
-    (stats.busy_ticks > 0).then(|| format!("held frames: last minute {}", stats.describe()))
+/// The once-a-minute log line for the last `seconds`, or None when they had
+/// no busy picture.
+pub fn minute_line(stats: &Stats, seconds: f64) -> Option<String> {
+    (stats.busy_ticks > 0).then(|| format!("held frames: last {seconds:.0} s {}", stats.describe()))
 }
 
 #[derive(Clone, Copy)]
@@ -314,9 +340,12 @@ impl Slot {
 struct Before {
     newest: Option<i64>,
     frames: u32,
+    /// It read the pool more than a frame after its scheduled time.
+    late: bool,
 }
 
 /// Counts held frames and why they happened. See the module docs.
+#[derive(Clone)]
 pub struct HoldTracker {
     /// The recording frame interval, 100 ns units.
     frame: i64,
@@ -333,6 +362,8 @@ pub struct HoldTracker {
     empty_run: u32,
     first_empty: i64,
     last_empty_read: i64,
+    /// A tick in the current run read the pool more than a frame late.
+    run_late: bool,
     // What has been counted.
     totals: Stats,
     origin: Option<i64>,
@@ -359,6 +390,7 @@ impl HoldTracker {
             empty_run: 0,
             first_empty: 0,
             last_empty_read: 0,
+            run_late: false,
             totals: Stats::EMPTY,
             origin: None,
             slots: vec![Slot::EMPTY; SLOTS].into_boxed_slice(),
@@ -409,8 +441,9 @@ impl HoldTracker {
         self.empty_run = 0;
     }
 
-    /// Records one tick. `tick` is the encoded frame's time, `read_at` when
-    /// the pool was read, `drain` what it held.
+    /// Records one tick. `tick` is the encoded frame's scheduled time,
+    /// `read_at` when the pool was read, `drain` what it held. A tick read
+    /// more than a frame after `tick` means the video loop was running late.
     pub fn tick(&mut self, tick: i64, read_at: i64, drain: Drain) {
         // A stall that skipped ticks, or a restart: the ticks either side
         // aren't neighbours.
@@ -420,6 +453,7 @@ impl HoldTracker {
             self.reset_run();
         }
         self.last_tick = Some(tick);
+        let late = read_at - tick > self.frame;
         let new = drain.frames > 0;
         let busy = self.push_window(new);
         let facts = TickFacts {
@@ -434,7 +468,9 @@ impl HoldTracker {
             self.empty_run = self.empty_run.saturating_add(1);
             if self.empty_run == 1 {
                 self.first_empty = tick;
+                self.run_late = false;
             }
+            self.run_late |= late;
             self.last_empty_read = read_at;
             return;
         }
@@ -449,10 +485,11 @@ impl HoldTracker {
                 lateness: after.map(|a| clamp_i32(a - self.last_empty_read)),
                 gap: before.newest.zip(after).map(|(b, a)| clamp_i32(a - b)),
                 near_thrown: before.frames > 1 || drain.frames > 1,
+                loop_late: before.late || self.run_late,
             };
             self.push_hold(hold);
         }
-        self.before = Some(Before { newest: drain.newest, frames: drain.frames });
+        self.before = Some(Before { newest: drain.newest, frames: drain.frames, late });
         self.empty_run = 0;
     }
 
@@ -521,18 +558,21 @@ impl HoldTracker {
     /// Counts for ticks in `[from, to)`.
     ///
     /// Tick counts (busy ticks, frames thrown away, frame ages) come from
-    /// one-second totals: a second counts if its middle is in the span, so
-    /// each end can be off by up to half a second of ticks. Hold counts are
-    /// exact while every hold in the span is still kept (`HOLD_RING`), and
-    /// otherwise come from the one-second totals as well.
+    /// one-second totals over every whole second the span touches, so they
+    /// can include up to a second of ticks beyond each end; even a span
+    /// shorter than a second counts the ticks around its holds. Hold counts
+    /// are exact while every hold in the span is still kept (`HOLD_RING`),
+    /// and otherwise come from the one-second totals as well.
     pub fn stats_between(&self, from: i64, to: i64) -> SpanStats {
         let mut stats = Stats::EMPTY;
         let mut earliest: Option<i64> = None;
+        let mut seconds = 0;
         if let Some(origin) = self.origin {
             for slot in self.slots.iter().filter(|s| s.second != i64::MIN) {
                 let start = origin + slot.second * HNS_PER_SECOND;
-                if (from..to).contains(&(start + HNS_PER_SECOND / 2)) {
+                if start < to && start + HNS_PER_SECOND > from {
                     stats.add(&slot.stats);
+                    seconds += 1;
                     earliest = Some(earliest.map_or(start, |e| e.min(start)));
                 }
             }
@@ -550,7 +590,7 @@ impl HoldTracker {
             (Some(origin), Some(oldest)) => origin + oldest * HNS_PER_SECOND <= from + HNS_PER_SECOND,
             _ => true,
         };
-        SpanStats { stats, holds_exact, complete, earliest }
+        SpanStats { stats, holds_exact, complete, earliest, seconds }
     }
 
     /// The log lines for a saved clip or recording spanning `[start, end)`
@@ -564,6 +604,12 @@ impl HoldTracker {
             first += "no busy picture";
         } else {
             first += &span.stats.describe();
+        }
+        if span.seconds > 0 {
+            first += &format!(
+                "; busy ticks, frames thrown away and ages are counted over the {} whole seconds it touches",
+                span.seconds
+            );
         }
         if !span.complete {
             first += &format!(
@@ -581,7 +627,7 @@ impl HoldTracker {
             let mut line = format!(
                 "held frames in {what}, holds {from}-{} of {total} (frame number from the start, ms from the start: \
                  missed frame composed ms after the tick, frames between the frames either side; \
-                 x2 = two frames held, T = next to a thrown-away frame):",
+                 x2 = two frames held, T = next to a thrown-away frame, L = the video loop itself was late):",
                 from + chunk.len() - 1
             );
             for h in chunk {
@@ -608,6 +654,9 @@ impl HoldTracker {
         if h.near_thrown {
             s += " T";
         }
+        if h.loop_late {
+            s += " L";
+        }
         s
     }
 }
@@ -623,6 +672,66 @@ pub struct SpanStats {
     pub complete: bool,
     /// The start of the earliest second counted.
     pub earliest: Option<i64>,
+    /// Whole seconds counted for the tick counts.
+    pub seconds: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    tick: i64,
+    read_at: i64,
+    drain: Drain,
+}
+
+/// The video thread's side of a `HoldTracker`: it never waits for the
+/// tracker's lock. Each tick is queued in a fixed backlog and the backlog is
+/// applied whenever `try_lock` succeeds, so a report holding the lock only
+/// delays the counting, never the tick. If the lock stays taken for longer
+/// than `FEED_BACKLOG` ticks, later ticks are dropped (counted in
+/// `dropped`); the tracker sees the gap and starts a new run, so no hold is
+/// made up across it.
+pub struct Feed {
+    /// A rate to set before the next ticks are applied.
+    configure: Option<u32>,
+    backlog: Box<[Sample]>,
+    len: usize,
+    /// Ticks dropped because the backlog was full.
+    pub dropped: u64,
+}
+
+impl Feed {
+    /// A feed for a video pipeline recording at `fps`; the tracker is set to
+    /// that rate (and starts a new run) with the first ticks applied.
+    pub fn new(fps: u32) -> Self {
+        Self { configure: Some(fps), backlog: vec![Sample::default(); FEED_BACKLOG].into_boxed_slice(), len: 0, dropped: 0 }
+    }
+
+    /// Records one tick (see `HoldTracker::tick`) without waiting: applied
+    /// now if the tracker is free, else with a later tick.
+    pub fn tick(&mut self, tracker: &Mutex<HoldTracker>, tick: i64, read_at: i64, drain: Drain) {
+        let mut guard = match tracker.try_lock() {
+            Ok(guard) => guard,
+            // The tracker only counts: a panic elsewhere left it usable.
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if self.len < self.backlog.len() {
+                    self.backlog[self.len] = Sample { tick, read_at, drain };
+                    self.len += 1;
+                } else {
+                    self.dropped += 1;
+                }
+                return;
+            }
+        };
+        if let Some(fps) = self.configure.take() {
+            guard.configure(fps);
+        }
+        for s in &self.backlog[..self.len] {
+            guard.tick(s.tick, s.read_at, s.drain);
+        }
+        self.len = 0;
+        guard.tick(tick, read_at, drain);
+    }
 }
 
 #[cfg(test)]
@@ -653,10 +762,24 @@ mod tests {
     }
 
     fn run_from(tracker: &mut HoldTracker, first: i64, ticks: i64, frames: &[F]) {
+        run_reads(tracker, first, ticks, frames, |tick| tick + WAKE);
+    }
+
+    /// As `run_from`, with tick `t` reading the pool at `read(t)`.
+    fn run_reads(tracker: &mut HoldTracker, first: i64, ticks: i64, frames: &[F], read: impl Fn(i64) -> i64) {
+        for (tick, read, drain) in samples(first, ticks, frames, read) {
+            tracker.tick(tick, read, drain);
+        }
+    }
+
+    /// What ticks `first..first + ticks` find, tick `t` reading the pool at
+    /// `read(t)` and taking everything that had reached it.
+    fn samples(first: i64, ticks: i64, frames: &[F], read: impl Fn(i64) -> i64) -> Vec<(i64, i64, Drain)> {
         let mut next = frames.iter().position(|f| f.arrival > first * FRAME + WAKE - FRAME).unwrap_or(frames.len());
+        let mut out = Vec::new();
         for i in first..first + ticks {
             let tick = i * FRAME;
-            let read = tick + WAKE;
+            let read = read(tick);
             let mut drain = Drain::NONE;
             while next < frames.len() && frames[next].arrival <= read {
                 let f = frames[next];
@@ -665,8 +788,9 @@ mod tests {
                 drain.frames += 1;
                 next += 1;
             }
-            tracker.tick(tick, read, drain);
+            out.push((tick, read, drain));
         }
+        out
     }
 
     /// One frame per tick, composed `lead` before it.
@@ -689,7 +813,7 @@ mod tests {
         assert_eq!((s.holds, s.thrown), (0, 0));
         // Every busy tick took a frame 0.1 ms + the wake-up old: 0-0.5 ms.
         assert_eq!(s.age[1], s.busy_ticks);
-        assert!(minute_line(&s).unwrap().contains("10% under 0.5 ms, half under 0.5 ms, 90% under 0.5 ms"));
+        assert!(minute_line(&s, 10.0).unwrap().contains("10% under 0.5 ms, half under 0.5 ms, 90% under 0.5 ms"));
     }
 
     #[test]
@@ -796,7 +920,7 @@ mod tests {
         assert_eq!(s.ticks, 2400);
         assert_eq!((s.busy_ticks, s.holds), (0, 0));
         assert!(s.age.iter().all(|&n| n == 0));
-        assert_eq!(minute_line(&s), None);
+        assert_eq!(minute_line(&s, 20.0), None);
     }
 
     #[test]
@@ -856,9 +980,12 @@ mod tests {
         let span = t.stats_between(start, end);
         assert!(span.holds_exact && span.complete);
         assert_eq!(span.stats.holds as usize, expected.len());
-        assert_eq!(span.stats.busy_ticks, 1200);
+        // Whole seconds 9 to 19: the clip starts 40 us before second 10.
+        assert_eq!(span.seconds, 11);
+        assert!((1200..=1200 + 2 * FPS).contains(&span.stats.busy_ticks), "{}", span.stats.busy_ticks);
         let lines = t.span_report("the saved clip", start, end);
-        assert!(lines[0].starts_with("held frames in the saved clip (10.0 s): 1200 ticks with busy picture"), "{}", lines[0]);
+        assert!(lines[0].starts_with(&format!("held frames in the saved clip (10.0 s): {} ticks with busy picture", span.stats.busy_ticks)), "{}", lines[0]);
+        assert!(lines[0].contains("counted over the 11 whole seconds it touches"), "{}", lines[0]);
         // Tick 1300 (k % 240 == 100) is frame 100 of the clip, 833.3 ms in:
         // composed 0.2 ms after its tick, so tick 1301 throws one away.
         assert!(lines[1].contains(" #100 833.3 ms: +0.20, 1.04 T;"), "{}", lines[1]);
@@ -901,7 +1028,124 @@ mod tests {
         run_from(&mut t, 1200, 1200, &frames);
         let minute = t.totals().since(&first);
         assert_eq!((minute.ticks, minute.busy_ticks, minute.holds), (1200, 1200, 1));
-        let line = minute_line(&minute).unwrap();
-        assert!(line.starts_with("held frames: last minute 1200 ticks with busy picture, 1 holds (1 held frames)"), "{line}");
+        let line = minute_line(&minute, 10.04).unwrap();
+        assert!(
+            line.starts_with("held frames: last 10 s 1200 ticks with busy picture, 1 holds (1 held frames); 0 holds while the video loop itself was late"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn holds_from_a_late_video_loop_get_their_own_bucket() {
+        // The loop falls behind at tick 500: ticks 500 to 502 all run when
+        // tick 502 is due. Tick 500 takes frames 500-502, ticks 501 and 502
+        // find nothing.
+        let mut t = HoldTracker::new(FPS);
+        let read = |tick: i64| if (500 * FRAME..=502 * FRAME).contains(&tick) { 502 * FRAME + WAKE } else { tick + WAKE };
+        run_reads(&mut t, 0, 1000, &steady(1000, 1_000), read);
+        let holds = all_holds(&t);
+        assert_eq!(holds.len(), 1);
+        assert_eq!((holds[0].tick, holds[0].ticks), (501 * FRAME, 2));
+        assert!(holds[0].loop_late);
+        let s = t.totals();
+        assert_eq!((s.holds, s.held_ticks, s.loop_late, s.thrown), (1, 2, 1, 2));
+        // Not blamed on phase, delivery or the screen.
+        assert_eq!(s.lateness, [0; LATENESS_BUCKETS]);
+        assert_eq!((s.gap_one, s.gap_more, s.near_thrown, s.unstamped), (0, 0, 0, 0));
+        assert!(s.describe().contains("1 holds while the video loop itself was late"), "{}", s.describe());
+        let lines = t.span_report("the saved clip", 0, 1000 * FRAME);
+        assert!(lines[1].contains(" #501 ") && lines[1].ends_with(" x2 T L"), "{}", lines[1]);
+
+        // Late by one tick only: the late tick takes two frames, the next
+        // (on time) finds nothing. Still the loop's doing.
+        let mut t = HoldTracker::new(FPS);
+        let read = |tick: i64| if tick == 500 * FRAME { 501 * FRAME + WAKE } else { tick + WAKE };
+        run_reads(&mut t, 0, 1000, &steady(1000, 1_000), read);
+        let holds = all_holds(&t);
+        assert_eq!(holds.len(), 1);
+        assert!(holds[0].loop_late && holds[0].near_thrown);
+        assert_eq!((t.totals().loop_late, t.totals().near_thrown), (1, 0));
+    }
+
+    #[test]
+    fn a_skipped_tick_starts_a_new_run() {
+        // Tick 500 finds nothing, tick 501 isn't fed (capture paused for a
+        // tick), tick 502 finds a frame: no hold across the gap.
+        let mut t = HoldTracker::new(FPS);
+        let frames: Vec<F> = steady(1000, 1_000).into_iter().enumerate().filter(|(k, _)| *k != 500).map(|(_, f)| f).collect();
+        run(&mut t, 501, &frames);
+        run_from(&mut t, 502, 498, &frames);
+        assert_eq!(t.totals().holds, 0);
+    }
+
+    #[test]
+    fn a_span_shorter_than_a_second_counts_its_ticks() {
+        let mut t = HoldTracker::new(FPS);
+        let frames: Vec<F> = (0..1000).map(|k| on_time(k * FRAME + if k < 500 { -1_000 } else { 3_000 })).collect();
+        run(&mut t, 1000, &frames);
+        let span = t.stats_between(498 * FRAME, 503 * FRAME);
+        assert_eq!(span.stats.holds, 1);
+        assert_eq!(span.seconds, 1);
+        assert!(span.stats.busy_ticks >= FPS, "{}", span.stats.busy_ticks);
+    }
+
+    #[test]
+    fn the_feed_never_waits_and_catches_up() {
+        let frames: Vec<F> = steady(1000, 1_000).into_iter().enumerate().filter(|(k, _)| *k != 500).map(|(_, f)| f).collect();
+        let ticks = samples(0, 1000, &frames, |tick| tick + WAKE);
+        // Straight through, as a reference.
+        let mut direct = HoldTracker::new(FPS);
+        for &(tick, read, d) in &ticks {
+            direct.tick(tick, read, d);
+        }
+        // Through a feed, with the tracker locked from tick 450 to 649 (a
+        // report copying it): those ticks wait in the backlog.
+        let tracker = Mutex::new(HoldTracker::new(30));
+        let mut feed = Feed::new(FPS);
+        for &(tick, read, d) in &ticks[..450] {
+            feed.tick(&tracker, tick, read, d);
+        }
+        {
+            let held = tracker.lock().unwrap();
+            for &(tick, read, d) in &ticks[450..650] {
+                feed.tick(&tracker, tick, read, d);
+            }
+            assert_eq!(held.totals().ticks, 450);
+        }
+        for &(tick, read, d) in &ticks[650..] {
+            feed.tick(&tracker, tick, read, d);
+        }
+        let t = tracker.lock().unwrap();
+        assert_eq!(t.frame(), FRAME);
+        assert_eq!(feed.dropped, 0);
+        assert_eq!(t.totals(), direct.totals());
+        assert_eq!(all_holds(&t), all_holds(&direct));
+        assert_eq!(all_holds(&t).len(), 1);
+    }
+
+    #[test]
+    fn a_full_feed_backlog_drops_ticks_and_starts_a_new_run() {
+        let tracker = Mutex::new(HoldTracker::new(FPS));
+        let mut feed = Feed::new(FPS);
+        let drain = |frames| Drain { frames, oldest: Some(0), newest: Some(0) };
+        for i in 0..200 {
+            feed.tick(&tracker, i * FRAME, i * FRAME + WAKE, drain(1));
+        }
+        {
+            let _held = tracker.lock().unwrap();
+            // The last fed tick before the drop finds nothing...
+            for i in 200..200 + FEED_BACKLOG as i64 + 10 {
+                let frames = u32::from(i != 200 + FEED_BACKLOG as i64 - 1);
+                feed.tick(&tracker, i * FRAME, i * FRAME + WAKE, drain(frames));
+            }
+        }
+        assert_eq!(feed.dropped, 10);
+        // ...and the next applied tick has one, but ten ticks were lost in
+        // between: no hold.
+        let next = 200 + FEED_BACKLOG as i64 + 10;
+        feed.tick(&tracker, next * FRAME, next * FRAME + WAKE, drain(1));
+        let t = tracker.lock().unwrap();
+        assert_eq!(t.totals().ticks, 200 + FEED_BACKLOG as u32 + 1);
+        assert_eq!(t.totals().holds, 0);
     }
 }
