@@ -205,7 +205,7 @@ impl Stats {
              (a tick ran a frame late, or read late and took the next tick's frame) and {} with an unclear cause \
              (a tick read late and took the next tick's frame, but its own was never captured), \
              both not counted below; of the other holds, the frame each missed was composed \
-             {} before the tick read the pool (delivered late), {} 0-1 ms after the tick, {} 1-2 ms after, \
+             {} before the held tick last read the pool (delivered late), {} 0-1 ms after that read, {} 1-2 ms after, \
              {} 2-4 ms after, {} over 4 ms after; time between the frames either side of the hold: \
              {} under 1.5 frame intervals (frames kept coming, one just missed its tick), \
              {} 1.5 or more (no frame captured in between: the screen did not update, or capture did not deliver one); \

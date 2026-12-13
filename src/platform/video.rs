@@ -408,18 +408,23 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             }
         }
 
-        // Whether anything keeps video (the buffer, or a recording).
-        let active = shared.active();
         let mut latest = capture.latest()?;
         let mut read_at = now_hns();
-        // Nothing new yet while the picture moves: look again every
-        // `frame_wait::POLL` until the deadline, half a frame interval after
-        // the tick at most. The frame keeps this tick's time.
+        // Nothing new yet while the picture moves and something keeps video:
+        // look again every `frame_wait::POLL` until the deadline, half a
+        // frame interval after the tick at most. The frame keeps this tick's
+        // time.
         let mut waited = false;
-        if latest.is_none() && active && let Some(deadline) = frame_wait.deadline(tick, read_at) {
+        if latest.is_none() && shared.active() && let Some(deadline) = frame_wait.deadline(tick, read_at) {
             waited = true;
             while latest.is_none() && read_at < deadline {
                 pacer.sleep_until((read_at + frame_wait::POLL).min(deadline));
+                // Stopping, the monitor gone, or woken well past the deadline
+                // (a stall: what is in the pool now is the next tick's).
+                if shared.stop.load(Ordering::Relaxed) || capture.is_closed() || frame_wait::overslept(deadline, now_hns())
+                {
+                    break;
+                }
                 latest = capture.latest()?;
                 read_at = now_hns();
             }
@@ -472,6 +477,8 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             }
         }
         let Some(enc) = encoder.as_mut() else { continue };
+        // Whether anything keeps video (the buffer, or a recording).
+        let active = shared.active();
         let prepared = sink.prepare_input(enc, &context, latest, active)?;
         // Ticks while nothing is kept (buffer paused, no recording) are left
         // out; the gap they leave starts a new run.

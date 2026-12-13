@@ -19,17 +19,17 @@
 //! scheduled time at the latest, and the rest of a tick's work (reading back
 //! and submitting to the encoder, under a millisecond: the log's NVENC lock
 //! waits stay under 0.5 ms) fits in the half left. A frame submitted after a
-//! wait leaves the encoder half an interval less before it is read back: four
-//! intervals less half on the fast AV1 path, which reads back four frames
+//! wait leaves the encoder half an interval less before it is read back: five
+//! intervals less half on the fast AV1 path, which reads back five frames
 //! later; on the B-frame path, read back at the next tick, a group not done by
-//! then makes that tick's readback wait for the rest, still inside the tick.
+//! then makes that tick's readback wait for the rest.
 //!
 //! Only when it can pay off: the last second's ticks were busy (85% or more
 //! found a frame, as `holds` counts it) and took at least as many frames as
 //! there were ticks. A still desktop, a 60 fps video recorded at 120, and a
-//! game slower than the recording (whose repeats no wait can remove) never
-//! wait. When the picture stops, the first two ticks wait in vain, then
-//! ticks stop waiting until a frame comes again.
+//! game slower than the recording (whose repeats no wait can remove) do not
+//! wait once that second has passed. When the picture stops, the first two
+//! ticks wait in vain, then ticks stop waiting until a frame comes again.
 //!
 //! Pure: the video thread asks for a deadline, polls the pool until then,
 //! and records what each tick took.
@@ -44,6 +44,13 @@ pub const POLL: i64 = HNS_PER_SECOND / 2000;
 const MAX_VAIN: u8 = 2;
 /// The window never exceeds this many ticks.
 const WINDOW_MAX: usize = 512;
+
+/// Whether a waiting tick that woke at `now` is too far past its `deadline`
+/// to read the pool: more than one `POLL`. The timer overslept, and a frame
+/// in the pool by now belongs to the next tick.
+pub fn overslept(deadline: i64, now: i64) -> bool {
+    now > deadline + POLL
+}
 
 /// Decides which ticks wait for a frame. See the module docs.
 pub struct FrameWait {
@@ -255,6 +262,13 @@ mod tests {
         let ticks = simulate(&arrivals, 839, true);
         assert_eq!(waits(&ticks), (2, 0));
         assert!(ticks[241].waited && ticks[242].waited && !ticks[243].waited);
+        // Once the game has run for a second again, a tick that finds
+        // nothing waits again: refresh 1681 comes 3.17 ms after tick 840.
+        let arrivals: Vec<i64> =
+            (0..480).chain(1200..1920).filter(|j| !(1679..=1680).contains(j)).map(refresh).collect();
+        let ticks = simulate(&arrivals, 900, true);
+        assert_eq!(waits(&ticks), (3, 1));
+        assert!(ticks[840].waited && ticks[840].frames == 1);
         // A desktop that never moved: no waits at all.
         let ticks = simulate(&[], 600, true);
         assert_eq!(waits(&ticks), (0, 0));
@@ -293,7 +307,12 @@ mod tests {
         let ticks = simulate(&arrivals, 240, true);
         assert_eq!(held(&ticks, 1), [120]);
         assert_eq!(ticks[120].read, 120 * T + T / 2);
-        assert!(ticks[121].frames > 0);
+        // The frame that came too late, and refresh 242 with it.
+        assert_eq!(ticks[121].frames, 2);
+
+        // The timer waking more than one poll past the deadline is a stall.
+        assert!(!overslept(tick + T / 2, tick + T / 2 + POLL));
+        assert!(overslept(tick + T / 2, tick + T / 2 + POLL + 1));
         // Exactly at the deadline: taken.
         *arrivals.iter_mut().find(|a| **a == 120 * T + T / 2 + 1_000).unwrap() = 120 * T + T / 2;
         let ticks = simulate(&arrivals, 240, true);
