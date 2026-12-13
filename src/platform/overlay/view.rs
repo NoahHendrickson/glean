@@ -375,12 +375,12 @@ impl Panel {
     }
 
     /// What a control's tooltip says, if it has one.
-    fn tooltip(&self, id: Id) -> Option<Vec<String>> {
+    pub(super) fn tooltip(&self, id: Id) -> Option<Vec<String>> {
         match id {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
-            Id::Select(Select::Quality) => {
+            Id::QualityInfo => {
                 let cfg = self.settings();
                 let v = &cfg.video;
                 let custom = self.chosen(Select::Quality).is_none();
@@ -746,13 +746,13 @@ impl Panel {
         let mut y = top;
         heading(b, &mut y, w, "Video");
 
-        // Quality, in one row: High or Ultra, frame rate, then the maximum
-        // bitrate as - [up to value] + (the value in a raised box as wide as
-        // the largest, so the + doesn't move), 16 apart.
+        // Quality, in one row: frame rate, the maximum bitrate as
+        // - [up to value] + (the value in a raised box as wide as the
+        // largest, so nothing after it moves), then High or Ultra and an
+        // info button whose tooltip says what each does and about how big
+        // clips get. 16 between groups, 8 inside them.
         row_label(b, y, "Quality");
-        let quality = control(y, SHORT_SELECT_W);
-        self.select(b, quality, Select::Quality, false);
-        let fps = Rect { x: quality.right() + 2.0 * GRID, ..quality };
+        let fps = control(y, SHORT_SELECT_W);
         self.select(b, fps, Select::Fps, false);
 
         let (min, max, _) = super::panel::BITRATE_RANGE;
@@ -764,6 +764,11 @@ impl Panel {
         b.push(value, None, true, Kind::Segment { label: format!("up to {v} Mbps"), selected: true });
         let up = Rect { x: value.right() + GRID, ..down };
         b.push(up, Some(Id::BitrateUp), v < max, Kind::IconButton { icon: Icon::Plus, framed: true });
+
+        let quality = Rect { x: up.right() + 2.0 * GRID, w: SHORT_SELECT_W, ..up };
+        self.select(b, quality, Select::Quality, false);
+        let info = Rect { x: quality.right() + GRID, w: CONTROL_H, ..quality };
+        b.push(info, Some(Id::QualityInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
 
         y += pitch;
 

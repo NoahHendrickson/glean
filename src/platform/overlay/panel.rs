@@ -296,6 +296,9 @@ pub enum Id {
     /// The info button beside the replay buffer: hovering or focusing it
     /// shows what the running buffer is doing.
     BufferInfo,
+    /// The info button beside High or Ultra: hovering or focusing it says
+    /// what each does and about how big clips get.
+    QualityInfo,
     /// A dropdown's button.
     Select(Select),
     /// A row in the open dropdown's list.
@@ -1238,8 +1241,8 @@ impl Panel {
                     self.length_edit = Some(String::new());
                 }
             }
-            // Nothing to do: its tooltip shows on hover and focus.
-            Id::BufferInfo => {}
+            // Nothing to do: their tooltips show on hover and focus.
+            Id::BufferInfo | Id::QualityInfo => {}
             Id::Select(select) => {
                 if self.dropdown.is_some_and(|d| d.select == select) {
                     self.close_dropdown();
@@ -1759,6 +1762,22 @@ mod tests {
         let mut p = load("");
         p.activate(Id::Choice(Select::Codec, 1));
         assert_eq!((p.select_label(Select::Quality), p.settings().video.quality), ("High".to_string(), None));
+    }
+
+    #[test]
+    fn quality_info_button_holds_the_size_tooltip() {
+        let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
+        p.model.capture_size = Some((2560, 1440));
+        let expected = super::super::format::quality_tooltip(false, Some((2560, 1440)), 120, 300, 90);
+        assert_eq!(p.tooltip(Id::QualityInfo), Some(expected));
+        // In one place only: the dropdown itself has none.
+        assert_eq!(p.tooltip(Id::Select(Select::Quality)), None);
+        // It follows the settings: Custom shows only the bound.
+        p.activate(Id::BitrateDown);
+        p.draft.as_mut().unwrap().video.rate_control = "flat".into();
+        let custom = p.tooltip(Id::QualityInfo).unwrap();
+        assert_eq!(custom.last().unwrap(), "At up to 290 Mbps a 1 min 30 s clip is never more than about 3.3 GB.");
+        assert_eq!(custom.len(), 4);
     }
 
     #[test]
