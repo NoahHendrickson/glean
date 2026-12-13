@@ -43,6 +43,7 @@ pub struct ReplayBuffer {
 enum Intake {
     Open,
     Paused,
+    Resuming,
     From(i64),
 }
 
@@ -104,15 +105,23 @@ impl ReplayBuffer {
         self.clear();
     }
 
-    pub fn resume(&mut self, at: i64) {
+    pub fn resume(&mut self) {
         if self.paused() {
-            self.intake = Intake::From(at);
+            self.intake = Intake::Resuming;
         }
+    }
+
+    pub fn begin_frame(&mut self, tick: i64) -> bool {
+        if !matches!(self.intake, Intake::Resuming) {
+            return false;
+        }
+        self.intake = Intake::From(tick);
+        true
     }
 
     pub fn push(&mut self, packet: Packet) {
         match self.intake {
-            Intake::Paused => return,
+            Intake::Paused | Intake::Resuming => return,
             Intake::From(start) if packet.pts < start => return,
             _ => {}
         }
