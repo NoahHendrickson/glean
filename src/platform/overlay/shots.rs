@@ -235,8 +235,17 @@ fn save_png(wic: &IWICImagingFactory, source: &IWICBitmapSource, path: &Path) ->
     Ok(())
 }
 
-/// `r` (DIPs) plus `margin` around it, at `scale`, enlarged 3x.
-fn save_zoom(wic: &IWICImagingFactory, bitmap: &IWICBitmap, r: Rect, scale: f32, path: &Path) -> windows::core::Result<()> {
+/// `r` (DIPs) plus `margin` around it, at `scale`, enlarged 3x. With
+/// `levels`, greys from 24 to 60 are stretched to the full range, so
+/// steps of one grey level in a shadow show as clear bands.
+fn save_zoom(
+    wic: &IWICImagingFactory,
+    bitmap: &IWICBitmap,
+    r: Rect,
+    scale: f32,
+    levels: bool,
+    path: &Path,
+) -> windows::core::Result<()> {
     let (mut bw, mut bh) = (0u32, 0u32);
     unsafe { bitmap.GetSize(&mut bw, &mut bh)? };
     let margin = 40.0;
@@ -245,11 +254,26 @@ fn save_zoom(wic: &IWICImagingFactory, bitmap: &IWICBitmap, r: Rect, scale: f32,
     let x1 = (((r.right() + margin) * scale).ceil() as i32).min(bw as i32);
     let y1 = (((r.bottom() + margin) * scale).ceil() as i32).min(bh as i32);
     let crop = WICRect { X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0 };
+    let (w, h) = (crop.Width as u32, crop.Height as u32);
+    let mut pixels = vec![0u8; (4 * w * h) as usize];
+    unsafe { bitmap.CopyPixels(&crop, 4 * w, &mut pixels)? };
+    if levels {
+        for px in pixels.chunks_mut(4) {
+            for c in &mut px[..3] {
+                *c = ((*c as f32 - 24.0) * 255.0 / 36.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
     unsafe {
-        let clipper = wic.CreateBitmapClipper()?;
-        clipper.Initialize(bitmap, &crop)?;
+        let copy = wic.CreateBitmapFromMemory(
+            w,
+            h,
+            &windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA,
+            4 * w,
+            &pixels,
+        )?;
         let scaler = wic.CreateBitmapScaler()?;
-        scaler.Initialize(&clipper, crop.Width as u32 * 3, crop.Height as u32 * 3, WICBitmapInterpolationModeNearestNeighbor)?;
+        scaler.Initialize(&copy, w * 3, h * 3, WICBitmapInterpolationModeNearestNeighbor)?;
         save_png(wic, &scaler.cast()?, path)
     }
 }
@@ -309,7 +333,8 @@ fn overlay_screenshots() {
             drop(target);
             save_png(&wic, &bitmap.cast().unwrap(), &dir.join(format!("{name}@{percent}.png"))).unwrap();
             if let Some(r) = floating(&panel) {
-                save_zoom(&wic, &bitmap, r, scale, &dir.join(format!("{name}@{percent}-zoom.png"))).unwrap();
+                save_zoom(&wic, &bitmap, r, scale, false, &dir.join(format!("{name}@{percent}-zoom.png"))).unwrap();
+                save_zoom(&wic, &bitmap, r, scale, true, &dir.join(format!("{name}@{percent}-levels.png"))).unwrap();
                 // The falloff below the surface's middle and beside its
                 // left edge, in device pixels from the edge outwards.
                 let s = |v: f32| (v * scale).round() as u32;

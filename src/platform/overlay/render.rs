@@ -6,17 +6,18 @@
 //! reports `D2DERR_RECREATE_TARGET`, which happens after a driver update,
 //! a GPU reset or a remote-desktop switch.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_BITMAP_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
@@ -246,7 +247,24 @@ pub struct Target {
     round: Option<ID2D1StrokeStyle>,
     /// Each `Icon`'s path, in its 24 x 24 box, indexed by the icon.
     icons: Vec<Option<ID2D1PathGeometry>>,
+    /// Shadow images by their caller's key (see `shadow_image`). Made
+    /// from this target, so they go with it on a device loss.
+    shadows: RefCell<HashMap<Vec<u32>, ID2D1Bitmap>>,
 }
+
+/// The device pixels a shadow image covers: `w` x `h`, the first one's
+/// top-left corner at (`x`, `y`) DIPs, each `px` DIPs wide.
+pub struct PixelGrid {
+    pub w: u32,
+    pub h: u32,
+    pub x: f32,
+    pub y: f32,
+    pub px: f32,
+}
+
+/// Shadow images kept at once; more is a sign of many tooltip sizes, and
+/// the cache starts over.
+const MAX_SHADOWS: usize = 16;
 
 pub struct Renderer {
     factory: ID2D1Factory,
@@ -360,7 +378,6 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<(Target, windows::Win32::Graphics::Imaging::IWICBitmap)> {
-        use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
         use windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_SOFTWARE;
         use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad};
         let bitmap = unsafe { wic.CreateBitmap(width, height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad) }?;
@@ -486,7 +503,7 @@ impl Target {
                     .ok()
             })
             .collect();
-        Ok(Target { rt, hwnd_rt, brush, fade, round, icons })
+        Ok(Target { rt, hwnd_rt, brush, fade, round, icons, shadows: RefCell::default() })
     }
 
     /// Starts a frame: the panel colour everywhere.
@@ -631,6 +648,52 @@ impl Target {
         brush_props.transform.m32 = dy;
         if let Ok(brush) = unsafe { self.rt.CreateBitmapBrush(bitmap, Some(&bitmap_props), Some(&brush_props)) } {
             unsafe { self.rt.FillRoundedRectangle(&rounded(r, radius), &brush) };
+        }
+    }
+
+    /// Draws a black image over `area`, made once by `make` and then
+    /// cached by `key` (with the scale added): `make` gets the device pixels
+    /// of `area` (widened to whole pixels, so the image is drawn without
+    /// resampling) and returns each one's alpha, row by row.
+    pub fn shadow_image(&self, key: &[u32], area: Rect, make: impl FnOnce(&PixelGrid) -> Vec<u8>) {
+        let (mut dpi, mut dpi_y) = (0.0, 0.0);
+        unsafe { self.rt.GetDpi(&mut dpi, &mut dpi_y) };
+        let scale = dpi / 96.0;
+        if !(scale > 0.0) || area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let (x0, y0) = ((area.x * scale).floor(), (area.y * scale).floor());
+        let (x1, y1) = ((area.right() * scale).ceil(), (area.bottom() * scale).ceil());
+        let grid = PixelGrid { w: (x1 - x0) as u32, h: (y1 - y0) as u32, x: x0 / scale, y: y0 / scale, px: 1.0 / scale };
+        let mut key = key.to_vec();
+        key.push(dpi.to_bits());
+        let mut cache = self.shadows.borrow_mut();
+        if !cache.contains_key(&key) {
+            let alpha = make(&grid);
+            if alpha.len() != (grid.w * grid.h) as usize {
+                return;
+            }
+            // Premultiplied black: only the alpha byte is set.
+            let pixels: Vec<u8> = alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dpi,
+                dpiY: dpi,
+            };
+            let size = D2D_SIZE_U { width: grid.w, height: grid.h };
+            let Ok(bitmap) = (unsafe { self.rt.CreateBitmap(size, Some(pixels.as_ptr().cast()), 4 * grid.w, &props) })
+            else {
+                return;
+            };
+            if cache.len() >= MAX_SHADOWS {
+                cache.clear();
+            }
+            cache.insert(key.clone(), bitmap);
+        }
+        let Some(bitmap) = cache.get(&key) else { return };
+        let dest = rect_f(Rect::new(grid.x, grid.y, grid.w as f32 * grid.px, grid.h as f32 * grid.px));
+        unsafe {
+            self.rt.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
         }
     }
 

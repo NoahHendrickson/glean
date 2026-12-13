@@ -1102,10 +1102,7 @@ impl Panel {
                 t.text(text, value, inner, Font::Control, Align::Leading, TEXT.fade(k));
             }
             Kind::Tooltip { lines } => {
-                for i in 1..=3 {
-                    let d = 2.0 * i as f32;
-                    t.fill_round(r.outset(d).offset_y(3.0), RADIUS + d, Color::black(0.05));
-                }
+                drop_shadow(t, r, RADIUS, &TOOLTIP_SHADOW);
                 t.halo(r, RADIUS);
                 t.fill_round(r, RADIUS, FLOAT);
                 t.border(r, RADIUS, HAIRLINE);
@@ -1236,13 +1233,9 @@ impl Panel {
                 paint_icon(t, Icon::Chevron, chevron, if *open || s.hover { TEXT } else { TEXT_SECONDARY });
             }
             Kind::Popover { scroll: (first, rows, total) } => {
-                // A soft shadow (Clipster's `--shadow`), stepped since
-                // Direct2D has no cheap blur, then the halo, the float
-                // surface and its hairline.
-                for i in 1..=4 {
-                    let d = 2.0 * i as f32;
-                    t.fill_round(r.outset(d).offset_y(4.0), RADIUS + d, Color::black(0.05));
-                }
+                // A soft shadow and a tight contact shadow under it, then
+                // the halo, the float surface and its hairline.
+                drop_shadow(t, r, RADIUS, &LIST_SHADOW);
                 t.halo(r, RADIUS);
                 t.fill_round(r, RADIUS, FLOAT);
                 t.border(r, RADIUS, HAIRLINE);
@@ -1332,6 +1325,99 @@ fn raised(t: &Target, r: Rect, radius: f32, fill: Color, border: Color, k: f32) 
     }
     t.fill_round(r, radius, fill);
     t.border(r, radius, border);
+}
+
+/// A drop shadow as CSS `box-shadow: 0 <dy> <blur> rgba(0,0,0,<alpha>)`
+/// draws it: the surface's shape moved down `dy`, blurred with a Gaussian
+/// of standard deviation `blur / 2`.
+#[derive(Clone, Copy)]
+struct Shadow {
+    dy: f32,
+    blur: f32,
+    alpha: f32,
+}
+
+/// Under a dropdown list: a wide, soft shadow and a tight one where it
+/// meets the panel (`0 8px 24px rgba(0,0,0,.35), 0 1px 2px rgba(0,0,0,.3)`).
+const LIST_SHADOW: [Shadow; 2] = [
+    Shadow { dy: 8.0, blur: 24.0, alpha: 0.35 },
+    Shadow { dy: 1.0, blur: 2.0, alpha: 0.3 },
+];
+/// Tooltips float lower over the panel than lists do: the same shadow,
+/// smaller.
+const TOOLTIP_SHADOW: [Shadow; 2] = [
+    Shadow { dy: 4.0, blur: 12.0, alpha: 0.3 },
+    Shadow { dy: 1.0, blur: 2.0, alpha: 0.3 },
+];
+
+/// Draws `shadows` under the rounded rectangle `r`. No blur effect: the
+/// blurred shape is worked out per device pixel (`shadow_alpha`) into an
+/// image the target caches, so a list's shadow is computed once when it
+/// opens and then costs one bitmap draw per frame. Computed exactly, it
+/// falls off evenly to nothing, with no steps and no outer edge.
+fn drop_shadow(t: &Target, r: Rect, radius: f32, shadows: &[Shadow]) {
+    // Out to three standard deviations; past that it is under 0.2% of
+    // its alpha, less than a grey level.
+    let reach = shadows.iter().map(|s| 1.5 * s.blur + s.dy.abs()).fold(0.0, f32::max);
+    let area = r.outset(reach);
+    let mut key = vec![r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits(), radius.to_bits()];
+    key.extend(shadows.iter().flat_map(|s| [s.dy.to_bits(), s.blur.to_bits(), s.alpha.to_bits()]));
+    t.shadow_image(&key, area, |grid| {
+        let (w, h) = (grid.w as usize, grid.h as usize);
+        let center = |i: usize, origin: f32| origin + (i as f32 + 0.5) * grid.px;
+        let mut clear = vec![1.0f32; w * h];
+        for s in shadows {
+            let sigma = (s.blur / 2.0).max(0.01);
+            let moved = r.offset_y(s.dy);
+            if sigma >= radius {
+                // Much wider than the corners: blur the shape as a plain
+                // rectangle, which separates into a column factor times a
+                // row factor.
+                let cover = |p: f32, lo: f32, hi: f32| phi((p - lo) / sigma) - phi((p - hi) / sigma);
+                let xs: Vec<f32> = (0..w).map(|i| cover(center(i, grid.x), moved.x, moved.right())).collect();
+                let ys: Vec<f32> = (0..h).map(|j| cover(center(j, grid.y), moved.y, moved.bottom())).collect();
+                for (j, fy) in ys.iter().enumerate() {
+                    for (i, fx) in xs.iter().enumerate() {
+                        clear[j * w + i] *= 1.0 - s.alpha * fx * fy;
+                    }
+                }
+            } else {
+                // Tighter than the corners: the falloff across the rounded
+                // edge, by distance from it.
+                for j in 0..h {
+                    for i in 0..w {
+                        let d = rounded_distance(moved, radius, center(i, grid.x), center(j, grid.y));
+                        clear[j * w + i] *= 1.0 - s.alpha * phi(-d / sigma);
+                    }
+                }
+            }
+        }
+        clear.iter().map(|c| ((1.0 - c) * 255.0).round().clamp(0.0, 255.0) as u8).collect()
+    });
+}
+
+/// Signed distance from (x, y) to the edge of the rounded rectangle `r`:
+/// negative inside.
+fn rounded_distance(r: Rect, radius: f32, x: f32, y: f32) -> f32 {
+    let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    let qx = (x - (r.x + r.w / 2.0)).abs() - (r.w / 2.0 - radius);
+    let qy = (y - r.center_y()).abs() - (r.h / 2.0 - radius);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+/// The standard normal distribution's cumulative function.
+fn phi(x: f32) -> f32 {
+    0.5 * erfc(-x / std::f32::consts::SQRT_2)
+}
+
+/// The complementary error function (Abramowitz and Stegun 7.1.26,
+/// accurate to about 1e-7: far below one grey level).
+fn erfc(x: f32) -> f32 {
+    let z = x.abs() as f64;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z);
+    let poly = t * (0.254_829_592 + t * (-0.284_496_736 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let tail = (poly * (-z * z).exp()) as f32;
+    if x >= 0.0 { tail } else { 2.0 - tail }
 }
 
 /// The sunken-looking (but flat) background of an input field.
