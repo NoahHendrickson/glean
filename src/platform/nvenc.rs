@@ -139,10 +139,11 @@ struct RateParams {
 ///
 /// The bitrate the user sets is a ceiling in every mode, not a target to
 /// overshoot. With `maxBitRate` and a one-second VBV buffer at that rate,
-/// no second of video is much bigger than the setting allows (measured on
-/// an RTX 5090: at most 3% over with AV1, 15% with HEVC on a cut from a
-/// still picture to full-screen detail), so the replay buffer, sized for
-/// the ceiling plus 25%, holds in every mode.
+/// a second of video stays close to the setting: on one RTX 5090 and one
+/// synthetic scene, at most 3% over with AV1 and 15% with HEVC, on a cut
+/// from a still picture to full-screen detail. That fits the replay
+/// buffer's 25% margin; a burst past it would only evict the oldest
+/// history early.
 fn rate_params(settings: &EncoderSettings, rate: RateControl) -> RateParams {
     let ceiling = settings.bitrate_bps;
     let flat = RateParams {
@@ -167,13 +168,46 @@ fn rate_params(settings: &EncoderSettings, rate: RateControl) -> RateParams {
         // average: only the target and the max apply. (An average at the
         // ceiling, or an automatic VBV size, measured identical.)
         RateControl::Quality { level } => {
-            let max = if settings.codec == VideoCodec::Hevc { 51 } else { 63 };
+            let max = RateControl::max_quality(settings.codec);
             RateParams { average_bps: 0, target_quality: Some(level.clamp(1, max) as u8), ..flat }
         }
     }
 }
 
+/// Puts `params` into the preset's rate control, leaving the rest of it as
+/// the preset set it.
+fn configure_rate_control(rc: &mut NV_ENC_RC_PARAMS, params: RateParams) {
+    rc.version = RC_PARAMS_VER;
+    rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+    rc.averageBitRate = params.average_bps;
+    rc.maxBitRate = params.max_bps;
+    rc.vbvBufferSize = params.vbv_bits;
+    rc.vbvInitialDelay = params.vbv_initial_bits;
+    if let Some(quality) = params.target_quality {
+        rc.targetQuality = quality;
+        rc.targetQualityLSB = 0;
+    }
+    rc.multiPass = NV_ENC_MULTI_PASS_DISABLED; // no extra GPU passes
+    rc.set_enableLookahead(0);
+    rc.set_enableAQ(1);
+    rc.set_enableTemporalAQ(0);
+}
+
+/// Where NVENC turned a configuration down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The preset itself (`nvEncGetEncodePresetConfigEx`), before NVENC has
+    /// seen any rate control.
+    Preset,
+    /// The whole configuration (`nvEncInitializeEncoder`): the preset or
+    /// the rate control, NVENC doesn't say which.
+    Initialize,
+}
+
 impl Tuning {
+    /// The fast path is chosen from the ceiling in every mode. For peak,
+    /// whose average is lower, that is a deliberate choice, to revisit with
+    /// the benchmark.
     fn select(settings: &EncoderSettings, caps: Caps) -> Self {
         let pixel_rate = u64::from(settings.width) * u64::from(settings.height) * u64::from(settings.fps);
         if caps.engines <= 1 && pixel_rate > 3840 * 2160 * 100 {
@@ -193,14 +227,19 @@ impl Tuning {
         Self { preset, b_frames, b_ref_middle: b_frames > 0 && caps.b_ref_middle, keep: 0, rate }
     }
 
-    /// What to try when NVENC refuses this: first flat rate control with
-    /// the same preset (so a refused variable mode doesn't also cost the
-    /// fast path), then P5 in place of P3.
-    fn fallback(self, caps: Caps) -> Option<Self> {
-        if self.rate != RateControl::Flat {
-            return Some(Self { rate: RateControl::Flat, ..self });
+    /// What to try when NVENC refuses this, `requested` being the rate
+    /// control asked for:
+    /// - the preset itself: P5 in place of P3, with the same rate control;
+    /// - the configuration, with a variable mode: flat with the same preset,
+    ///   so a refused mode doesn't also cost the fast path;
+    /// - the configuration, with flat at P3: P3 is what failed, so P5 with
+    ///   the requested mode (and then, if that is refused, P5 flat).
+    fn fallback(self, caps: Caps, requested: RateControl, refusal: Refusal) -> Option<Self> {
+        match refusal {
+            Refusal::Preset => (self.preset == Preset::P3).then(|| Self::with_reordering(Preset::P5, caps, self.rate)),
+            Refusal::Initialize if self.rate != RateControl::Flat => Some(Self { rate: RateControl::Flat, ..self }),
+            Refusal::Initialize => (self.preset == Preset::P3).then(|| Self::with_reordering(Preset::P5, caps, requested)),
         }
-        (self.preset == Preset::P3).then(|| Self::with_reordering(Preset::P5, caps, RateControl::Flat))
     }
 }
 
@@ -382,22 +421,36 @@ impl Encoder {
             max_b > 0 && self.cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE)? & NV_ENC_BFRAME_REF_MODE_MIDDLE != 0;
         let engines = self.cap(NV_ENC_CAPS_NUM_ENCODER_ENGINES).unwrap_or(1);
         let caps = Caps { engines, max_b, b_ref_middle };
+        let requested = self.settings.rate_control;
         let mut tuning = Tuning::select(&self.settings, caps);
-        while let Err(error) = self.initialize(tuning, caps) {
-            let Some(fallback) = tuning.fallback(caps) else { return Err(error) };
-            if fallback.rate != tuning.rate {
-                log::warn!(
-                    "NVENC refused {} rate control ({error:#}); using flat at {} Mbps instead",
-                    tuning.rate,
-                    self.settings.bitrate_bps / 1_000_000
-                );
-            } else {
-                log::warn!("AV1 P3 initialization failed ({error:#}); retrying with P5");
+        while let Err((refusal, error)) = self.initialize(tuning, caps) {
+            let Some(fallback) = tuning.fallback(caps, requested, refusal) else { return Err(error) };
+            let codec = self.codec().label();
+            match refusal {
+                Refusal::Preset => log::warn!("{codec} {:?} preset unavailable ({error:#}); retrying with P5", tuning.preset),
+                _ if fallback.rate != tuning.rate => log::warn!(
+                    "{codec} {:?} initialization with {} rate control failed ({error:#}); retrying with flat",
+                    tuning.preset,
+                    tuning.rate
+                ),
+                _ => log::warn!(
+                    "{codec} {:?} initialization failed ({error:#}); retrying with P5 and {} rate control",
+                    tuning.preset,
+                    fallback.rate
+                ),
             }
             let settings = self.settings.clone();
             drop(self);
             self = Self::open(device, settings)?;
             tuning = fallback;
+        }
+        // What actually runs, which `rate_control` reports.
+        self.settings.rate_control = tuning.rate;
+        if tuning.rate != requested {
+            log::warn!(
+                "NVENC refused {requested} rate control; recording with flat at {} Mbps instead",
+                self.settings.bitrate_bps / 1_000_000
+            );
         }
         self.queue = OutputQueue::new(tuning.keep);
         for _ in 0..POOL {
@@ -407,7 +460,32 @@ impl Encoder {
         Ok(self)
     }
 
-    fn initialize(&self, tuning: Tuning, caps: Caps) -> Result<()> {
+    /// Starts the session with `tuning`, or says where NVENC refused it.
+    fn initialize(&self, tuning: Tuning, caps: Caps) -> Result<(), (Refusal, anyhow::Error)> {
+        let preset = self.preset_config(tuning.preset).map_err(|e| (Refusal::Preset, e))?;
+        self.configure(preset, tuning, caps).map_err(|e| (Refusal::Initialize, e))
+    }
+
+    fn preset_config(&self, preset: Preset) -> Result<NV_ENC_CONFIG> {
+        let mut preset_cfg = NV_ENC_PRESET_CONFIG {
+            version: PRESET_CONFIG_VER,
+            presetCfg: NV_ENC_CONFIG { version: CONFIG_VER, ..unsafe { std::mem::zeroed() } },
+            ..unsafe { std::mem::zeroed() }
+        };
+        check(
+            call!(self.nvEncGetEncodePresetConfigEx(
+                self.session,
+                self.codec_guid,
+                preset.guid(),
+                NV_ENC_TUNING_INFO_HIGH_QUALITY,
+                &mut preset_cfg
+            )),
+            "get preset config",
+        )?;
+        Ok(preset_cfg.presetCfg)
+    }
+
+    fn configure(&self, mut cfg: NV_ENC_CONFIG, tuning: Tuning, caps: Caps) -> Result<()> {
         let settings = &self.settings;
         let Caps { engines, max_b, .. } = caps;
         let Tuning { preset, b_frames, b_ref_middle, rate, .. } = tuning;
@@ -425,22 +503,6 @@ impl Encoder {
             params.target_quality.map(|q| format!(", target quality {q}")).unwrap_or_default(),
         );
 
-        let mut preset_cfg = NV_ENC_PRESET_CONFIG {
-            version: PRESET_CONFIG_VER,
-            presetCfg: NV_ENC_CONFIG { version: CONFIG_VER, ..unsafe { std::mem::zeroed() } },
-            ..unsafe { std::mem::zeroed() }
-        };
-        check(
-            call!(self.nvEncGetEncodePresetConfigEx(
-                self.session,
-                self.codec_guid,
-                preset.guid(),
-                NV_ENC_TUNING_INFO_HIGH_QUALITY,
-                &mut preset_cfg
-            )),
-            "get preset config",
-        )?;
-        let mut cfg = preset_cfg.presetCfg;
         cfg.version = CONFIG_VER;
         cfg.profileGUID = match self.codec() {
             VideoCodec::Av1 => AV1_PROFILE_MAIN,
@@ -449,21 +511,7 @@ impl Encoder {
         cfg.gopLength = settings.gop;
         cfg.frameIntervalP = b_frames as i32 + 1;
 
-        let rc = &mut cfg.rcParams;
-        rc.version = RC_PARAMS_VER;
-        rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-        rc.averageBitRate = params.average_bps;
-        rc.maxBitRate = params.max_bps;
-        rc.vbvBufferSize = params.vbv_bits;
-        rc.vbvInitialDelay = params.vbv_initial_bits;
-        if let Some(quality) = params.target_quality {
-            rc.targetQuality = quality;
-            rc.targetQualityLSB = 0;
-        }
-        rc.multiPass = NV_ENC_MULTI_PASS_DISABLED; // no extra GPU passes
-        rc.set_enableLookahead(0);
-        rc.set_enableAQ(1);
-        rc.set_enableTemporalAQ(0);
+        configure_rate_control(&mut cfg.rcParams, params);
 
         if self.codec() == VideoCodec::Av1 {
             unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle) };
@@ -516,6 +564,12 @@ impl Encoder {
     /// The codec actually in use (AV1 may have fallen back to HEVC).
     pub fn codec(&self) -> VideoCodec {
         self.settings.codec
+    }
+
+    /// The rate control in use: the one asked for, or flat if NVENC refused
+    /// it (an AV1 quality level is on HEVC's scale after a fallback).
+    pub fn rate_control(&self) -> RateControl {
+        self.settings.rate_control
     }
 
     /// Obtain new codec configuration before publishing the packets that provided it.
@@ -934,12 +988,16 @@ mod tests {
     /// followed by a hard one (a full-screen zone plate whose rings and
     /// centre move every frame: fine detail no motion search can predict).
     struct SceneRun {
-        /// Mbps over the easy and hard stretches, each without its first
-        /// second (start-up and the cut).
+        /// Mbps over the easy stretch without its first second, and over
+        /// the three seconds after the cut's.
         easy_mbps: f64,
         hard_mbps: f64,
+        /// Mbps over the hard stretch's last four seconds.
+        settled_mbps: f64,
         /// The largest one-second (fps-frame) window anywhere in the run.
         worst_second_mbps: f64,
+        /// The rate control the encoder actually started with.
+        applied: RateControl,
     }
 
     const SCENE_SECONDS: usize = 4;
@@ -948,6 +1006,7 @@ mod tests {
         device: &ID3D11Device,
         context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
         settings: EncoderSettings,
+        hard_seconds: usize,
     ) -> Result<SceneRun> {
         use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
         use crate::mux::{Clip, write_mp4};
@@ -958,12 +1017,13 @@ mod tests {
         let codec = settings.codec;
         let duration = HNS_PER_SECOND / settings.fps as i64;
         let easy_frames = SCENE_SECONDS * fps;
-        let frames = 2 * easy_frames;
+        let frames = easy_frames + hard_seconds * fps;
         let wave: Vec<u32> =
             (0..256).map(|i| (127.5 + 127.5 * (i as f64 * std::f64::consts::TAU / 256.0).sin()) as u32).collect();
         let mut pixels = vec![0xff505050u32; w * h];
         let mut enc = Encoder::new(device, settings)?;
         assert_eq!(enc.codec(), codec);
+        let applied = enc.rate_control();
         let mut outputs = Vec::new();
         for tick in 0..frames {
             outputs.extend(enc.readback()?);
@@ -1005,8 +1065,10 @@ mod tests {
         let half = easy_frames;
         let run = SceneRun {
             easy_mbps: mbps(fps..half),
-            hard_mbps: mbps(half + fps..frames),
+            hard_mbps: mbps(half + fps..half + 4 * fps),
+            settled_mbps: mbps(frames - 4 * fps..frames),
             worst_second_mbps: (0..=frames - fps).map(|start| mbps(start..start + fps)).fold(0.0, f64::max),
+            applied,
         };
 
         let video = VideoParams {
@@ -1055,30 +1117,38 @@ mod tests {
         let ceiling_mbps = 300;
         let base = EncoderSettings { bitrate_bps: ceiling_mbps * 1_000_000, ..SETTINGS };
         let ceiling = f64::from(ceiling_mbps);
-        let mut quality_hard = Vec::new();
+        let peak = RateControl::Peak { average_mbps: ceiling_mbps / 2 };
+        let quality = |level| RateControl::Quality { level };
+        // Peak gets a long hard stretch, to see it settle to its average.
         let modes = [
-            (VideoCodec::Av1, RateControl::Flat),
-            (VideoCodec::Av1, RateControl::Peak { average_mbps: ceiling_mbps / 2 }),
-            (VideoCodec::Av1, RateControl::Quality { level: 15 }),
-            (VideoCodec::Av1, RateControl::Quality { level: 20 }),
-            (VideoCodec::Av1, RateControl::Quality { level: RateControl::default_quality(VideoCodec::Av1) }),
-            (VideoCodec::Av1, RateControl::Quality { level: 30 }),
-            (VideoCodec::Av1, RateControl::Quality { level: 40 }),
-            (VideoCodec::Hevc, RateControl::Flat),
-            (VideoCodec::Hevc, RateControl::Peak { average_mbps: ceiling_mbps / 2 }),
-            (VideoCodec::Hevc, RateControl::Quality { level: RateControl::default_quality(VideoCodec::Hevc) }),
+            (VideoCodec::Av1, RateControl::Flat, 4),
+            (VideoCodec::Av1, peak, 16),
+            (VideoCodec::Av1, quality(15), 4),
+            (VideoCodec::Av1, quality(20), 4),
+            (VideoCodec::Av1, quality(RateControl::default_quality(VideoCodec::Av1)), 4),
+            (VideoCodec::Av1, quality(30), 4),
+            (VideoCodec::Av1, quality(40), 4),
+            (VideoCodec::Hevc, RateControl::Flat, 4),
+            (VideoCodec::Hevc, peak, 16),
+            (VideoCodec::Hevc, quality(15), 4),
+            (VideoCodec::Hevc, quality(RateControl::default_quality(VideoCodec::Hevc)), 4),
+            (VideoCodec::Hevc, quality(30), 4),
         ];
-        println!("codec | mode | easy Mbps | hard Mbps | worst second Mbps");
-        for (codec, rate_control) in modes {
-            let run = encode_scenes(&device, &context, EncoderSettings { codec, rate_control, ..base.clone() })?;
+        let mut quality_hard: Vec<(VideoCodec, f64)> = Vec::new();
+        println!("codec | mode | hard s | easy Mbps | hard Mbps | last 4 s Mbps | worst second Mbps");
+        for (codec, rate_control, hard_seconds) in modes {
+            let run = encode_scenes(&device, &context, EncoderSettings { codec, rate_control, ..base.clone() }, hard_seconds)?;
             println!(
-                "{} | {rate_control} | {:.1} | {:.1} | {:.1}",
+                "{} | {rate_control} | {hard_seconds} | {:.1} | {:.1} | {:.1} | {:.1}",
                 codec.label(),
                 run.easy_mbps,
                 run.hard_mbps,
+                run.settled_mbps,
                 run.worst_second_mbps
             );
             let what = format!("{codec:?} {rate_control}");
+            // What ran is what was asked for, not a silent fallback to flat.
+            assert_eq!(run.applied, rate_control, "{what}");
             // The easy stretch costs far less than the hard one...
             assert!(run.easy_mbps * 5.0 < run.hard_mbps, "{what}: easy {:.1}, hard {:.1}", run.easy_mbps, run.hard_mbps);
             // ...and no second goes past the ceiling by more than the replay
@@ -1087,19 +1157,69 @@ mod tests {
             match rate_control {
                 // The hard stretch is hard enough to need the whole ceiling.
                 RateControl::Flat => assert!(run.hard_mbps >= ceiling * 0.9, "{what}: hard {:.1}", run.hard_mbps),
-                // Peak climbs above its average in the hard stretch.
-                RateControl::Peak { average_mbps } => assert!(run.hard_mbps > f64::from(average_mbps), "{what}"),
-                RateControl::Quality { .. } if codec == VideoCodec::Av1 => quality_hard.push(run.hard_mbps),
-                RateControl::Quality { .. } => {}
+                // Peak climbs well above its average after the cut, then
+                // settles back to it.
+                RateControl::Peak { average_mbps } => {
+                    let average = f64::from(average_mbps);
+                    assert!(run.hard_mbps >= average * 1.5, "{what}: hard {:.1}", run.hard_mbps);
+                    assert!((average * 0.8..=average * 1.25).contains(&run.settled_mbps), "{what}: settled {:.1}", run.settled_mbps);
+                }
+                RateControl::Quality { .. } => quality_hard.push((codec, run.hard_mbps)),
             }
         }
-        // A coarser quality level never costs more.
-        assert!(quality_hard.windows(2).all(|pair| pair[1] <= pair[0] * 1.05), "{quality_hard:?}");
+        // Per codec, finest level first: a coarser level never costs more,
+        // and the finest costs far more than the coarsest.
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            let hard: Vec<f64> = quality_hard.iter().filter(|q| q.0 == codec).map(|q| q.1).collect();
+            assert!(hard.windows(2).all(|pair| pair[1] <= pair[0] * 1.05), "{codec:?} {hard:?}");
+            assert!(hard[0] >= hard[hard.len() - 1] * 2.0, "{codec:?} {hard:?}");
+        }
         Ok(())
     }
 
     #[test]
-    fn flat_rate_control_is_unchanged() {
+    fn flat_rate_control_writes_what_0_4_3_wrote() {
+        // A preset's rate control with every byte set, its own quality
+        // target included.
+        let mut seed: NV_ENC_RC_PARAMS = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<NV_ENC_RC_PARAMS>();
+        unsafe { ptr::write_bytes(&mut seed as *mut NV_ENC_RC_PARAMS as *mut u8, 0x5a, size) };
+        seed.targetQuality = 33;
+        seed.targetQualityLSB = 7;
+        let bytes = |rc: &NV_ENC_RC_PARAMS| unsafe { std::slice::from_raw_parts(rc as *const _ as *const u8, size) }.to_vec();
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            for bitrate_bps in [1_000_000, 150_000_000, 1_000_000_000] {
+                // 0.4.3's assignments, frozen.
+                let mut expected = seed;
+                let rc = &mut expected;
+                rc.version = RC_PARAMS_VER;
+                rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+                rc.averageBitRate = bitrate_bps;
+                rc.maxBitRate = bitrate_bps;
+                rc.vbvBufferSize = bitrate_bps;
+                rc.vbvInitialDelay = bitrate_bps;
+                rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+                rc.set_enableLookahead(0);
+                rc.set_enableAQ(1);
+                rc.set_enableTemporalAQ(0);
+
+                let settings = EncoderSettings { codec, bitrate_bps, ..SETTINGS };
+                let mut flat = seed;
+                configure_rate_control(&mut flat, rate_params(&settings, RateControl::Flat));
+                assert_eq!(bytes(&flat), bytes(&expected), "{codec:?} {bitrate_bps}");
+                assert_eq!((flat.targetQuality, flat.targetQualityLSB), (33, 7));
+
+                // Quality mode sets its own target, and no average.
+                let mut quality = seed;
+                configure_rate_control(&mut quality, rate_params(&settings, RateControl::Quality { level: 25 }));
+                assert_eq!((quality.targetQuality, quality.targetQualityLSB, quality.averageBitRate), (25, 0, 0));
+                assert_eq!((quality.maxBitRate, quality.rateControlMode), (bitrate_bps, NV_ENC_PARAMS_RC_VBR));
+            }
+        }
+    }
+
+    #[test]
+    fn flat_rate_params_are_unchanged() {
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
             for bitrate_bps in [1_000_000, 150_000_000, 1_000_000_000] {
                 let settings = EncoderSettings { codec, bitrate_bps, ..SETTINGS };
@@ -1140,17 +1260,29 @@ mod tests {
         let settings = EncoderSettings { rate_control: quality, ..SETTINGS };
         let first = Tuning::select(&settings, CAPS);
         assert_eq!(first, Tuning { rate: quality, ..FAST });
-        // The fast path survives a refused mode...
-        let second = first.fallback(CAPS).unwrap();
-        assert_eq!(second, FAST);
-        // ...and only then is P3 itself given up.
-        assert_eq!(second.fallback(CAPS), Some(STANDARD));
-        assert_eq!(STANDARD.fallback(CAPS), None);
+        let next = |tuning: Tuning, refusal| tuning.fallback(CAPS, quality, refusal);
+        // A refused configuration: the fast path survives a refused mode...
+        assert_eq!(next(first, Refusal::Initialize), Some(FAST));
+        // ...if P3 is refused even with flat, it was the preset: P5 with
+        // the mode, then P5 flat.
+        assert_eq!(next(FAST, Refusal::Initialize), Some(Tuning { rate: quality, ..STANDARD }));
+        assert_eq!(next(Tuning { rate: quality, ..STANDARD }, Refusal::Initialize), Some(STANDARD));
+        assert_eq!(next(STANDARD, Refusal::Initialize), None);
+        // A preset NVENC won't even describe changes preset, not mode.
+        assert_eq!(next(first, Refusal::Preset), Some(Tuning { rate: quality, ..STANDARD }));
+        assert_eq!(next(Tuning { rate: quality, ..STANDARD }, Refusal::Preset), None);
+        // HEVC (P5 from the start) only drops the mode.
         let peak = RateControl::Peak { average_mbps: 75 };
         let hevc = EncoderSettings { codec: VideoCodec::Hevc, rate_control: peak, ..SETTINGS };
         let first = Tuning::select(&hevc, CAPS);
         assert_eq!(first, Tuning { rate: peak, ..STANDARD });
-        assert_eq!(first.fallback(CAPS), Some(STANDARD));
+        assert_eq!(first.fallback(CAPS, peak, Refusal::Initialize), Some(STANDARD));
+        assert_eq!(STANDARD.fallback(CAPS, peak, Refusal::Initialize), None);
+        // Flat, as asked for, retries P3 as P5 either way.
+        for refusal in [Refusal::Preset, Refusal::Initialize] {
+            assert_eq!(FAST.fallback(CAPS, RateControl::Flat, refusal), Some(STANDARD));
+            assert_eq!(STANDARD.fallback(CAPS, RateControl::Flat, refusal), None);
+        }
     }
 
     #[test]
@@ -1170,7 +1302,7 @@ mod tests {
         for max_b in 0..=3 {
             let caps = Caps { max_b, b_ref_middle: false, ..CAPS };
             assert_eq!(Tuning::select(&SETTINGS, caps), FAST);
-            let retry = FAST.fallback(caps).unwrap();
+            let retry = FAST.fallback(caps, RateControl::Flat, Refusal::Initialize).unwrap();
             assert_eq!(retry, Tuning { b_frames: max_b.min(2), b_ref_middle: false, ..STANDARD });
         }
     }
@@ -1181,8 +1313,9 @@ mod tests {
         let uhd = EncoderSettings { width: 3840, height: 2160, bitrate_bps: 400_000_000, ..SETTINGS };
         let tuning = Tuning::select(&uhd, single);
         assert_eq!(tuning, Tuning { preset: Preset::P4, ..STANDARD });
-        assert_eq!(tuning.fallback(single), None);
-        assert_eq!(STANDARD.fallback(CAPS), None);
-        assert_eq!(FAST.fallback(CAPS), Some(STANDARD));
+        let flat = |tuning: Tuning, caps| tuning.fallback(caps, RateControl::Flat, Refusal::Initialize);
+        assert_eq!(flat(tuning, single), None);
+        assert_eq!(flat(STANDARD, CAPS), None);
+        assert_eq!(flat(FAST, CAPS), Some(STANDARD));
     }
 }

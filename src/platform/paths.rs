@@ -67,6 +67,9 @@ const HEADER: &str = "\
 #                      \"peak\" (averages video.average_mbps, half the ceiling unless set, and climbs in
 #                      hard scenes) or \"quality\" (holds video.quality, AV1 1-63 / HEVC 1-51, lower is
 #                      finer; unset = 25 for AV1, 20 for HEVC, provisional)
+#                      These three keys are experimental: a glean older than the one that added them
+#                      refuses a file containing any of them and starts from defaults (keeping the
+#                      old file as glean.toml.bad). glean doesn't write them while they're defaults.
 # video.monitor        0 = primary, 1.. = other monitors
 # replay.seconds       how much history the buffer keeps
 # replay.storage       \"disk\" (default): a fixed-size file on the SSD, few MB of RAM; \"memory\": all in RAM

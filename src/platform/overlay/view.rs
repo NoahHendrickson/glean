@@ -24,7 +24,7 @@ use super::panel::{DeviceKind, HotkeyField, Id, Panel, Select, Status, Tab};
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
-use crate::config::ReplayStorage;
+use crate::config::{RateControl, ReplayStorage};
 
 pub struct Item {
     pub rect: Rect,
@@ -975,7 +975,15 @@ impl Panel {
         };
         vec![
             (why, AMBER),
-            (format!("It will hold about {}; lower the bitrate or the length.", format::short_length(fits as u64)), AMBER),
+            // Sized at the ceiling: a variable mode that runs under it holds more.
+            (
+                format!(
+                    "It will hold {} {}; lower the bitrate or the length.",
+                    if cfg.rate_control().is_ok_and(|r| r != RateControl::Flat) { "at least" } else { "about" },
+                    format::short_length(fits as u64)
+                ),
+                AMBER,
+            ),
         ]
     }
 

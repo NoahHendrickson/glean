@@ -173,6 +173,11 @@ impl Shared {
     /// streams go only where their layouts put them: the clip layout's to
     /// the ring, the recording layout's to the recording.
     pub fn push_to(&self, packet: Packet, to_ring: bool, to_tap: bool) {
+        // Every encoded video packet passes here once (to the ring, a
+        // recording, or both), so this is the encoded bitrate.
+        if packet.stream == StreamId::Video {
+            self.health.add(Counter::VideoBytes, packet.data.len() as u64);
+        }
         if to_tap {
             let mut tap = self.tap();
             let end = tap.as_ref().and_then(|target| target.end);
@@ -402,16 +407,23 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     rate_control: cfg.rate_control()?,
                     gop: fps, // a keyframe every second
                 };
+                let enc = Encoder::new(&device, settings.clone())?;
+                // What runs, which may not be what was asked for: HEVC for
+                // AV1, or flat for a refused variable mode.
                 log::info!(
-                    "starting encoder {}x{} @ {} fps, {} Mbps ceiling, {} rate control, {}",
+                    "started encoder {}x{} @ {} fps, {} Mbps ceiling, {} rate control{}, {}",
                     settings.width,
                     settings.height,
                     fps,
                     cfg.video.bitrate_mbps,
-                    settings.rate_control,
-                    settings.codec.label()
+                    enc.rate_control(),
+                    if enc.rate_control() == settings.rate_control || enc.codec() != settings.codec {
+                        String::new()
+                    } else {
+                        format!(" (asked for {})", settings.rate_control)
+                    },
+                    enc.codec().label()
                 );
-                let enc = Encoder::new(&device, settings.clone())?;
                 health.bump(Counter::EncoderStarts);
                 encoder = Some(enc);
             }
@@ -562,7 +574,6 @@ impl<'shared> VideoSink<'shared> {
             *video = Some(VideoParams { codec: enc.codec(), width, height, fps: self.fps, config });
         }
         for packet in packets {
-            self.shared.health.add(Counter::VideoBytes, packet.data.len() as u64);
             self.shared.push(self.packet(packet));
         }
     }
@@ -644,6 +655,19 @@ mod tests {
         assert!(!shared.active());
         assert!(receiver.try_iter().map(|packet| packet.pts).eq([5, 9]));
         assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn encoded_video_bytes_count_once_on_every_route() {
+        use crate::health::Counter;
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let packet = |stream, pts, len: usize| Packet { stream, pts, duration: 1, keyframe: true, data: Arc::from(vec![0u8; len]) };
+        shared.push(packet(StreamId::Video, 0, 100));
+        // Only to a recording, as a flush on a resolution change sends it.
+        shared.push_to(packet(StreamId::Video, 1, 20), false, true);
+        shared.push_to(packet(StreamId::Video, 2, 3), true, false);
+        shared.push(packet(StreamId::Audio(0), 0, 1000));
+        assert_eq!(shared.health.counts().get(Counter::VideoBytes), 123);
     }
 
     #[test]

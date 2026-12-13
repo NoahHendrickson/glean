@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
+use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, RateControl, ReplayStorage, TrackLayout};
 use crate::media::VideoCodec;
 use crate::update::Tone;
 
@@ -620,7 +620,15 @@ impl Panel {
             }
             Select::Codec => {
                 if let Some(&(codec, ..)) = CODEC_CHOICES.get(index) {
-                    self.edit(|c| c.video.codec = codec.config_name().into());
+                    self.edit(|c| {
+                        // A quality level set for one codec's scale moves
+                        // to the other's, so it stays valid (and about as
+                        // fine) after the switch.
+                        if let (Ok(from), Some(level)) = (c.codec(), c.video.quality) {
+                            c.video.quality = Some(RateControl::convert_quality(level, from, codec));
+                        }
+                        c.video.codec = codec.config_name().into();
+                    });
                 }
             }
             Select::Storage => {
@@ -1637,6 +1645,36 @@ average_mbps = 155
         assert_eq!(p.select_label(Select::Codec), "HEVC");
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings().codec().unwrap(), VideoCodec::Av1);
+    }
+
+    #[test]
+    fn codec_change_moves_a_quality_level_to_the_new_scale() {
+        // AV1 60 is past HEVC's 51: kept as is, the settings couldn't save.
+        let cfg = Config::from_toml("[video]\nrate_control = \"quality\"\nquality = 60\n").unwrap();
+        let mut p = panel(cfg);
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.quality, Some(49));
+        assert!(p.settings().validate().is_ok());
+        p.activate(Id::Choice(Select::Codec, 0));
+        // Each move rounds to the nearest level, so a round trip can land
+        // one off.
+        assert_eq!(p.settings().video.quality, Some(61));
+        assert!(p.settings().validate().is_ok());
+        // HEVC to AV1 and back, from the defaults' pairing.
+        let cfg = Config::from_toml("[video]\ncodec = \"hevc\"\nrate_control = \"quality\"\nquality = 20\n").unwrap();
+        let mut p = panel(cfg);
+        p.activate(Id::Choice(Select::Codec, 0));
+        assert_eq!(p.settings().video.quality, Some(25));
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.quality, Some(20));
+        // Unset stays unset (each codec has its own default), and choosing
+        // the codec already in use changes nothing.
+        let mut p = panel(Config::default());
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.quality, None);
+        let mut p = panel(Config::from_toml("[video]\nquality = 33\n").unwrap());
+        p.activate(Id::Choice(Select::Codec, 0));
+        assert_eq!(p.settings().video.quality, Some(33));
     }
 
     #[test]

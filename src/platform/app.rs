@@ -80,8 +80,10 @@ struct Engine {
     /// The SSD buffer file to (re)create, when the SSD was chosen.
     disk: Option<DiskTarget>,
     started: Instant,
-    /// The health counters at the last health line.
-    last_counts: Counts,
+    /// The health counters at the last health line (or the engine's start)
+    /// and when they were read: a restart brings new counters and a new
+    /// time together, so the line's bitrate is always over its own span.
+    last_counts: (Counts, Instant),
     /// The video loop's tick count at the last `tick`, and when it last
     /// moved: a loop that stops ticking is stuck.
     ticks_seen: (u64, Instant),
@@ -163,7 +165,7 @@ impl Engine {
             threads,
             disk,
             started: now,
-            last_counts: Counts::default(),
+            last_counts: (Counts::default(), now),
             ticks_seen: (0, now),
         })
     }
@@ -396,14 +398,14 @@ impl App {
         if let Some(engine) = &self.engine {
             engine.retry_disk(&self.write_stats);
         }
-        let interval = self.last_health.elapsed();
-        if interval >= HEALTH_EVERY {
+        if self.last_health.elapsed() >= HEALTH_EVERY {
             self.last_health = Instant::now();
             let buffer = self.buffer_mode();
             if let Some(engine) = &mut self.engine {
-                let counts = engine.shared.health.counts();
-                log::info!("{}", counts.since(&engine.last_counts).summary(&buffer, interval.as_secs_f64()));
-                engine.last_counts = counts;
+                let (counts, now) = (engine.shared.health.counts(), Instant::now());
+                let (last, since) = engine.last_counts;
+                log::info!("{}", counts.since(&last).summary(&buffer, now.duration_since(since).as_secs_f64()));
+                engine.last_counts = (counts, now);
             }
         }
         if self.last_summary.elapsed() >= SUMMARY_EVERY {
