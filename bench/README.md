@@ -103,7 +103,7 @@ Every metric is named `<scenario>.<group>.<name>`, for example
 | `replay` | The saved replay as a file | Decodes without errors, length, how much of the newest footage is missing at the end, sound end against picture end. |
 | `recording` | A recording started and stopped at known frames | Decodes, first frame after the start command, footage missing before the stop command, length error, delay, unique frames. |
 | `cost` | 20 s with only the replay buffer running | GPU use and power over recording off, NVENC use, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, the source's own frame rate, 1% low and late frames against recording off, the seconds in which the source missed its rate, and how many encoder sessions were open. |
-| `health` | glean's own log | Pipeline restarts, tick skips, late ticks, lost audio captures, errors and warnings. |
+| `health` | glean's own log | Errors and warnings (a pipeline restart is an error, a lost audio capture a warning). glean's own counters (tick skips, late ticks) are written once a minute, so they appear only in a log that covers a minute or more, which a pass does not. |
 | `off` | The run with nothing recording | For reference; never judged. |
 
 `lib/metrics.cjs` lists every metric with its unit, which direction is
@@ -164,8 +164,8 @@ and how far the passes disagreed. A later run is judged against it:
 - **hard limits** hold whatever the baseline says: every clip that was
   asked for must exist and decode, sound must stay within 80 ms of picture,
   a replay may miss at most 500 ms at its end, a recording 250 ms at its
-  start and 400 ms at its end, no frame out of order, no pipeline restart,
-  no error in glean's log, exactly one encoder session open, and the source
+  start and 400 ms at its end, no frame out of order, no error in glean's
+  log (a pipeline restart is one), exactly one encoder session open, and the source
   off its frame rate in at most 3 of the 20 measured seconds.
 
 What the recorder did wrong fails the pass (**FAIL**, exit code 1): a clip
@@ -195,11 +195,39 @@ comparable rather than judged.
 
 ### Measured noise
 
-Not measured yet. No pass of the current scene has run on this PC without
-something else using the encoder, so there is no baseline in
-`bench/baselines/` and `run` reports "NOT COMPARED" until one is taken with
-the commands above. The noise table is written next to the baseline when it
-is.
+Three passes of glean 0.4.3 on Dolores-2 (RTX 5090, driver 621.47), one
+after another on 2026-12-13, are the baseline in
+`bench/baselines/dolores-2.json`. Every metric's spread is in
+`bench/baselines/dolores-2.noise.md`. In short:
+
+| | Median | Lowest to highest of the three | A later run is flagged beyond |
+|---|---:|---:|---:|
+| PSNR, whole replay | 34.71 dB | 34.69 to 34.74 | 0.25 dB |
+| PSNR, easy stretch | 50.10 dB | 49.94 to 50.27 | 0.48 dB |
+| PSNR, hard stretch | 31.76 dB | 31.75 to 31.80 | 0.30 dB |
+| Bit rate, easy / hard stretch | 148.5 / 149.3 Mbps | 147.4 to 149.9 | 6 Mbps |
+| Busiest second | 159.9 Mbps | 156.5 to 164.2 | 11.5 Mbps |
+| GPU use over recording off | 6.85 points | 6.70 to 6.93 | 1.5 points |
+| GPU power over recording off | 19.8 W | 19.4 to 20.2 | 6 W |
+| NVENC use | 8.05 % | 8.00 to 8.21 | 1.5 points |
+| Source frame rate lost to recording | 0 % | 0 to 0 | 1 point |
+| Source 1% low lost to recording | 3.18 % | 3.11 to 3.66 | 2.5 points |
+| Sound against picture | -12.1 ms | -13.6 to -10.0 | 5.5 ms |
+| Unique frames a second, replay | 118.4 | 113.6 to 119.3 | 9.1 |
+| Repeated frames, replay | 1.33 % | 0.53 to 5.25 | 7.6 points |
+
+Quality and cost repeat closely: a change of a quarter of a decibel or a
+point and a half of GPU is visible. **Smoothness does not repeat**, and
+that is glean 0.4.3, not the measuring: the three replays held 13, 33 and
+130 repeated frames out of about 2,475. glean's log shows why. Recording a
+source locked to 240 Hz at 120 fps, its capture clock drifts into step with
+the frames' arrival, and it logs "ticks lined up with frame arrivals;
+moving them half a frame" once, twice and three times in the three passes;
+in the third it also logged "frame interval was skipping frames (variable
+refresh?); taking every frame". So the smoothness tolerances are wide, and
+a run is flagged for smoothness only when it is clearly worse than the worst of
+these. A build that fixes the pacing should get a new baseline, which will
+tighten them.
 
 ## Comparing recorder settings: flat against variable bit rate
 

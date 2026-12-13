@@ -38,10 +38,13 @@ function parse(text) {
         }
         return null;
     };
-    const health = { ticks: 0, newFrames: 0, repeats: 0, lateTicks: 0, skips: 0, encoderStarts: 0, pipelineRestarts: 0, audioLate: 0, audioDrift: 0, audioLost: 0 };
+    // glean writes its counters once a minute, and not when it exits: a
+    // log from a shorter run has none, which is not the same as zeros.
+    let health = null;
     for (const line of lines) {
         const match = HEALTH.exec(line);
         if (!match) continue;
+        health = health || { ticks: 0, newFrames: 0, repeats: 0, lateTicks: 0, skips: 0, encoderStarts: 0, pipelineRestarts: 0, audioLate: 0, audioDrift: 0, audioLost: 0 };
         Object.keys(health).forEach((key, i) => { health[key] += Number(match[i + 1]); });
     }
     const version = find(STARTING);
@@ -68,6 +71,7 @@ function parse(text) {
         // glean gave up starting: its own words, or null.
         failed: failed ? message(failed[0]) : null,
         capture: lines.filter(line => / capture: /.test(line)).map(line => line.replace(/^.*? capture: /, '')),
+        // The counters summed over the log's health lines, or null with none.
         health,
         drainMaxMs: lockWaits.length ? Math.max(...lockWaits.map(match => Number(match[2]))) : null,
         errors: lines.filter(line => /^\S+ \S+ ERROR /.test(line)),

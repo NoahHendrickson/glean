@@ -124,7 +124,9 @@ const METRICS = {
     'off.sourceLow1Fps': { unit: 'fps', better: null, label: 'Recording off: workload 1% low' },
     'off.sourceP99Ms': { unit: 'ms', better: null, label: 'Recording off: frame time, 99th percentile' },
 
-    // The recorder's own account, from its log.
+    // The recorder's own account, from its log. glean logs its counters once
+    // a minute, so a pass, which is shorter, has only the last two: a
+    // pipeline restart is an error in the log and a lost capture a warning.
     'health.pipelineRestarts': { unit: '', better: 'lower', floor: 0, gate: { max: 0 }, label: 'Video pipeline restarts' },
     'health.encoderStarts': { unit: '', better: null, label: 'Encoder starts' },
     'health.skips': { unit: '', better: 'lower', floor: 0, label: 'Tick skips' },
