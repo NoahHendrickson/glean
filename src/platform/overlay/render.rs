@@ -659,7 +659,7 @@ impl Target {
         let (mut dpi, mut dpi_y) = (0.0, 0.0);
         unsafe { self.rt.GetDpi(&mut dpi, &mut dpi_y) };
         let scale = dpi / 96.0;
-        if !(scale > 0.0) || area.w <= 0.0 || area.h <= 0.0 {
+        if !scale.is_finite() || scale <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
             return;
         }
         let (x0, y0) = ((area.x * scale).floor(), (area.y * scale).floor());

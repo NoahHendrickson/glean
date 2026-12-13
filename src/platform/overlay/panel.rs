@@ -29,6 +29,10 @@ const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
 /// How long "Up to date" shows after a check.
 const UP_TO_DATE_FOR: Duration = Duration::from_secs(4);
+/// Clicks on "Update to X.Y.Z" are ignored for this long after it appears.
+/// The menu's updates row turns from "Check for updates" into it under
+/// the pointer, so a double-click on the check must not install.
+const INSTALL_ARM_DELAY: Duration = Duration::from_millis(500);
 /// Settings save this long after the last change, so a few clicks on the
 /// bitrate stepper restart capture once, not once per click.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
@@ -248,16 +252,21 @@ impl Choice {
     }
 }
 
-/// The rows of the settings menu (`Select::Menu`), in order.
+/// The rows of the settings menu (`Select::Menu`), in order. They are
+/// the same in every state, so no row ever moves under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuItem {
-    /// Checked when on. Changes the Run entry at once.
+    /// A checkbox. Changes the Run entry at once and keeps the menu open.
     Autostart,
     /// Opens the folder picker; the choice saves like any setting.
     ChangeFolder,
-    /// Only while an update is offered.
-    InstallUpdate,
-    CheckUpdates,
+    /// "Check for updates", or "Update to X.Y.Z" once one is known: one
+    /// row that changes in place. Keeps the menu open, so its status shows.
+    Updates,
+}
+
+impl MenuItem {
+    pub const ALL: [MenuItem; 3] = [MenuItem::Autostart, MenuItem::ChangeFolder, MenuItem::Updates];
 }
 
 /// An open dropdown.
@@ -305,8 +314,8 @@ pub enum Id {
     Choice(Select, usize),
     Hotkey(HotkeyField),
     HotkeyReset(HotkeyField),
-    /// "Update available" in the header: opens the settings menu, where
-    /// the update is installed.
+    /// "Update to X.Y.Z" in the header, once an update is known: installs
+    /// it, like the menu's updates row.
     UpdateLink,
 }
 
@@ -376,9 +385,9 @@ pub struct Panel {
     save_at: Option<Instant>,
     /// The last settings sent and when, until the app reports them back.
     sent: Option<Sent>,
-    /// The settings menu's rows, fixed while it is open: an update check
-    /// finishing then can't move a row under the pointer or the highlight.
-    open_menu: Vec<MenuItem>,
+    /// Until then, a click on "Update to X.Y.Z" does nothing (see
+    /// `INSTALL_ARM_DELAY`).
+    install_armed_at: Option<Instant>,
     /// The open dropdown, if any.
     pub dropdown: Option<Dropdown>,
     /// Rows the open dropdown shows at once; set by layout.
@@ -416,7 +425,7 @@ impl Panel {
             status_at: None,
             save_at: None,
             sent: None,
-            open_menu: Vec::new(),
+            install_armed_at: None,
         }
     }
 
@@ -471,21 +480,37 @@ impl Panel {
         choices
     }
 
-    /// The settings menu's rows: as they were when it opened, while open.
-    pub fn menu_items(&self) -> Vec<MenuItem> {
-        match self.dropdown {
-            Some(d) if d.select == Select::Menu => self.open_menu.clone(),
-            _ => self.live_menu_items(),
-        }
+    /// A dropdown's list has a divider after this row: in the settings
+    /// menu, between the checkbox and the actions. The divider is not a
+    /// row: it can't be highlighted or chosen, and arrow keys pass it.
+    pub fn divider_after(&self, select: Select) -> Option<usize> {
+        (select == Select::Menu).then(|| MenuItem::ALL.iter().position(|&i| i == MenuItem::Autostart)).flatten()
     }
 
-    fn live_menu_items(&self) -> Vec<MenuItem> {
-        let mut items = vec![MenuItem::Autostart, MenuItem::ChangeFolder];
-        if self.model.update.available.is_some() {
-            items.push(MenuItem::InstallUpdate);
+    /// An update is known and can be installed now: none is being checked
+    /// for or downloaded, and no recording is running (glean never
+    /// updates during one).
+    fn can_install(model: &Model) -> bool {
+        model.update.available.is_some() && !model.update.busy() && model.recording.is_none()
+    }
+
+    /// Why "Update to X.Y.Z" can't be clicked right now, if it can't: the
+    /// check or download under way, or a recording.
+    pub fn install_blocked(&self) -> Option<String> {
+        let update = &self.model.update;
+        if update.busy() {
+            return update.status_line().map(|(s, _)| s);
         }
-        items.push(MenuItem::CheckUpdates);
-        items
+        self.model.recording.is_some().then(|| "stop recording first".to_string())
+    }
+
+    /// Sends the install, unless it can't happen now or "Update to X.Y.Z"
+    /// only just appeared.
+    fn install(&mut self, out: &mut Vec<Effect>) {
+        let armed = self.install_armed_at.is_none_or(|at| Instant::now() >= at);
+        if Self::can_install(&self.model) && armed {
+            out.push(Effect::Send(Action::InstallUpdate));
+        }
     }
 
     /// The update check's status worth showing: work in progress, an
@@ -498,27 +523,31 @@ impl Panel {
 
     fn menu_choice(&self, item: MenuItem) -> Choice {
         let update = &self.model.update;
-        let recording = self.model.recording.is_some();
         let (label, detail, enabled) = match item {
             MenuItem::Autostart => ("Start with Windows".to_string(), Some("replay on from sign-in".to_string()), true),
             MenuItem::ChangeFolder => {
                 let folder = super::view::short_folder(&crate::platform::paths::expand(&self.settings().output.folder));
                 ("Change clips folder\u{2026}".to_string(), Some(folder), true)
             }
-            MenuItem::InstallUpdate => {
-                let version = update.available.as_ref().map(|r| r.version.clone()).unwrap_or_default();
-                // glean never updates during a recording.
-                let detail = if recording { "stop recording first" } else { "restarts glean" };
-                let enabled = update.available.is_some() && !recording && !update.busy();
-                (format!("Update to {version}"), Some(detail.to_string()), enabled)
-            }
-            MenuItem::CheckUpdates => {
-                let detail = match self.update_status() {
-                    Some((s, _)) => s,
-                    None => format!("glean {}", crate::update::CURRENT_VERSION),
-                };
-                ("Check for updates".to_string(), Some(detail), !update.busy())
-            }
+            MenuItem::Updates => match &update.available {
+                // "Update to X.Y.Z", in place of "Check for updates".
+                Some(release) => {
+                    let detail = match (self.install_blocked(), &update.install_error) {
+                        (Some(why), _) => why,
+                        // The last try failed: say why; a click tries again.
+                        (None, Some(e)) => format!("Not updated: {}", e.lines().next().unwrap_or_default()),
+                        (None, None) => "restarts glean".to_string(),
+                    };
+                    (format!("Update to {}", release.version), Some(detail), Self::can_install(&self.model))
+                }
+                None => {
+                    let detail = match self.update_status() {
+                        Some((s, _)) => s,
+                        None => format!("glean {}", crate::update::CURRENT_VERSION),
+                    };
+                    ("Check for updates".to_string(), Some(detail), !update.busy())
+                }
+            },
         };
         Choice { label, detail, enabled }
     }
@@ -526,7 +555,7 @@ impl Panel {
     /// The rows of a dropdown's list.
     pub fn choices(&self, select: Select) -> Vec<Choice> {
         match select {
-            Select::Menu => self.menu_items().into_iter().map(|i| self.menu_choice(i)).collect(),
+            Select::Menu => MenuItem::ALL.into_iter().map(|i| self.menu_choice(i)).collect(),
             Select::Quality => QUALITY_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Fps => self.fps_choices().into_iter().map(|f| Choice::new(format!("{f} fps"))).collect(),
             Select::Codec => CODEC_CHOICES.iter().map(Choice::detailed).collect(),
@@ -546,8 +575,8 @@ impl Panel {
             TRACK_CHOICES.iter().position(|c| c.0 == l)
         };
         match select {
-            // The only row with a check mark.
-            Select::Menu => self.model.autostart.then(|| self.menu_items().iter().position(|&i| i == MenuItem::Autostart)).flatten(),
+            // Nothing is chosen: "Start with Windows" is a checkbox.
+            Select::Menu => None,
             Select::Quality => {
                 let option = QualityOption::of(cfg.rate_control().ok()?, cfg.codec().ok()?)?;
                 QUALITY_CHOICES.iter().position(|c| c.0 == option)
@@ -591,9 +620,6 @@ impl Panel {
     }
 
     fn open_dropdown(&mut self, select: Select) {
-        if select == Select::Menu {
-            self.open_menu = self.live_menu_items();
-        }
         let highlight = self.chosen(select).unwrap_or(0);
         self.dropdown = Some(Dropdown { select, highlight, first: 0 });
         self.focus = Some(Id::Select(select));
@@ -618,23 +644,29 @@ impl Panel {
         }
     }
 
-    /// Pick row `index` of a dropdown's list and close it. A disabled row
-    /// does nothing.
+    /// Pick row `index` of a dropdown's list and close it (the settings
+    /// menu's checkbox and updates row leave it open, so the change shows).
+    /// A disabled row does nothing.
     fn choose(&mut self, select: Select, index: usize, out: &mut Vec<Effect>) {
         if self.choices(select).get(index).is_some_and(|c| !c.enabled) {
             return;
         }
-        // Read before closing: an open menu's rows are fixed.
-        let item = self.menu_items().get(index).copied();
+        if select == Select::Menu {
+            match MenuItem::ALL.get(index) {
+                Some(MenuItem::Autostart) => out.push(Effect::Send(Action::SetAutostart(!self.model.autostart))),
+                Some(MenuItem::ChangeFolder) => {
+                    self.close_dropdown();
+                    out.push(Effect::PickFolder);
+                }
+                Some(MenuItem::Updates) if self.model.update.available.is_some() => self.install(out),
+                Some(MenuItem::Updates) => out.push(Effect::Send(Action::CheckForUpdates)),
+                None => {}
+            }
+            return;
+        }
         self.close_dropdown();
         match select {
-            Select::Menu => match item {
-                Some(MenuItem::Autostart) => out.push(Effect::Send(Action::SetAutostart(!self.model.autostart))),
-                Some(MenuItem::ChangeFolder) => out.push(Effect::PickFolder),
-                Some(MenuItem::InstallUpdate) => out.push(Effect::Send(Action::InstallUpdate)),
-                Some(MenuItem::CheckUpdates) => out.push(Effect::Send(Action::CheckForUpdates)),
-                None => {}
-            },
+            Select::Menu => {}
             Select::Quality => {
                 if let Some(&(option, ..)) = QUALITY_CHOICES.get(index) {
                     let codec = self.settings().codec().unwrap_or(VideoCodec::Av1);
@@ -754,6 +786,9 @@ impl Panel {
     pub fn set_model(&mut self, model: Model) {
         if self.model.update.checking && !model.update.checking {
             self.check_finished = Some(Instant::now());
+        }
+        if !Self::can_install(&self.model) && Self::can_install(&model) {
+            self.install_armed_at = Some(Instant::now() + INSTALL_ARM_DELAY);
         }
         self.model = model;
         // The device list can change while a picker is open.
@@ -1261,10 +1296,7 @@ impl Panel {
                 self.edit(|c| *field.get_mut(c) = field.default_value());
                 self.hotkey_error = duplicate_hotkeys(self.settings());
             }
-            // "Update to X.Y.Z" is in the menu. The highlight starts on
-            // the first row, never on it, so a stray Enter can't start an
-            // install.
-            Id::UpdateLink => self.open_dropdown(Select::Menu),
+            Id::UpdateLink => self.install(&mut out),
         }
         out
     }
@@ -1376,6 +1408,7 @@ fn sentence(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::view::MENU_DIVIDER_H as MENU_DIVIDER_H_FOR_TESTS;
     use super::super::{AudioDevices, StorageInfo};
 
     fn panel(cfg: Config) -> Panel {
@@ -1555,53 +1588,215 @@ mod tests {
         assert!(matches!(p.status, Some(Status::Error(_))));
     }
 
-    #[test]
-    fn settings_menu() {
-        let mut p = panel(Config::default());
-        assert_eq!(p.menu_items(), vec![MenuItem::Autostart, MenuItem::ChangeFolder, MenuItem::CheckUpdates]);
-        assert_eq!(p.chosen(Select::Menu), None);
-        p.model.autostart = true;
-        assert_eq!(p.chosen(Select::Menu), Some(0));
-
-        p.activate(Id::Select(Select::Menu));
-        let out = p.activate(Id::Choice(Select::Menu, 0));
-        assert!(out.iter().any(|e| matches!(e, Effect::Send(Action::SetAutostart(false)))));
-        assert!(p.dropdown.is_none());
-
-        let out = p.activate(Id::Choice(Select::Menu, 1));
-        assert!(out.iter().any(|e| matches!(e, Effect::PickFolder)));
-        let out = p.activate(Id::Choice(Select::Menu, 2));
-        assert!(out.iter().any(|e| matches!(e, Effect::Send(Action::CheckForUpdates))));
-
-        // A check in progress greys out "Check for updates".
-        p.model.update.checking = true;
-        assert!(!p.choices(Select::Menu)[2].enabled);
-        assert!(p.activate(Id::Choice(Select::Menu, 2)).is_empty());
-    }
-
-    #[test]
-    fn the_open_menu_keeps_its_rows() {
-        let mut p = panel(Config::default());
-        p.activate(Id::Select(Select::Menu));
-        // An update check finishes while the menu is open.
-        let mut m = p.model.clone();
-        m.update.available = Some(crate::update::Release {
-            version: "9.9.9".into(),
+    fn release(version: &str) -> crate::update::Release {
+        crate::update::Release {
+            version: version.into(),
             notes: String::new(),
             pub_date: String::new(),
             url: String::new(),
             signature: String::new(),
             sha256: String::new(),
-        });
-        p.set_model(m);
-        // Row 2 is still "Check for updates", not "Update to 9.9.9".
-        assert_eq!(p.menu_items(), vec![MenuItem::Autostart, MenuItem::ChangeFolder, MenuItem::CheckUpdates]);
-        let out = p.activate(Id::Choice(Select::Menu, 2));
-        assert!(out.iter().any(|e| matches!(e, Effect::Send(Action::CheckForUpdates))));
-        assert!(!out.iter().any(|e| matches!(e, Effect::Send(Action::InstallUpdate))));
-        // Reopened, it offers the update.
+        }
+    }
+
+    fn sends(effects: &[Effect], f: impl Fn(&Action) -> bool) -> bool {
+        effects.iter().any(|e| matches!(e, Effect::Send(a) if f(a)))
+    }
+
+    fn installs(effects: &[Effect]) -> bool {
+        sends(effects, |a| matches!(a, Action::InstallUpdate))
+    }
+
+    /// Row `i` of the settings menu as (label, detail, enabled).
+    fn menu_row(p: &Panel, i: usize) -> (String, String, bool) {
+        let c = &p.choices(Select::Menu)[i];
+        (c.label.clone(), c.detail.clone().unwrap_or_default(), c.enabled)
+    }
+
+    #[test]
+    fn settings_menu() {
+        let mut p = panel(Config::default());
+        assert_eq!(p.choices(Select::Menu).len(), 3);
+        assert_eq!(menu_row(&p, 0).0, "Start with Windows");
+        assert_eq!(menu_row(&p, 1).0, "Change clips folder\u{2026}");
+        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), format!("glean {}", crate::update::CURRENT_VERSION), true));
+        // A checkbox, not a chosen value; the divider follows it.
+        assert_eq!(p.chosen(Select::Menu), None);
+        assert_eq!(p.divider_after(Select::Menu), Some(0));
+        assert_eq!(p.divider_after(Select::Quality), None);
+
+        // The checkbox toggles and the menu stays open, both ways.
         p.activate(Id::Select(Select::Menu));
-        assert_eq!(p.menu_items()[2], MenuItem::InstallUpdate);
+        let out = p.activate(Id::Choice(Select::Menu, 0));
+        assert!(sends(&out, |a| matches!(a, Action::SetAutostart(true))));
+        assert!(p.dropdown.is_some());
+        p.model.autostart = true;
+        let out = p.key_down(VK_SPACE, Mods::default()).unwrap();
+        assert!(sends(&out, |a| matches!(a, Action::SetAutostart(false))));
+        assert!(p.dropdown.is_some());
+
+        // A check keeps the menu open too; the folder picker closes it.
+        let out = p.activate(Id::Choice(Select::Menu, 2));
+        assert!(sends(&out, |a| matches!(a, Action::CheckForUpdates)));
+        assert!(p.dropdown.is_some());
+        let out = p.activate(Id::Choice(Select::Menu, 1));
+        assert!(out.iter().any(|e| matches!(e, Effect::PickFolder)));
+        assert!(p.dropdown.is_none());
+    }
+
+    #[test]
+    fn the_updates_row_changes_in_place() {
+        let mut p = panel(Config::default());
+        p.activate(Id::Select(Select::Menu));
+        p.activate(Id::Choice(Select::Menu, 2));
+        let mut m = p.model.clone();
+        m.update.checking = true;
+        p.set_model(m.clone());
+        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), "Checking...".into(), false));
+        assert!(p.activate(Id::Choice(Select::Menu, 2)).is_empty());
+
+        // Found: the same row, three rows still, the menu still open.
+        m.update.checking = false;
+        m.update.available = Some(release("9.9.9"));
+        p.set_model(m.clone());
+        assert!(p.dropdown.is_some());
+        assert_eq!(p.choices(Select::Menu).len(), 3);
+        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "restarts glean".into(), true));
+
+        // During a recording, and while it downloads: faded, with why.
+        m.recording = Some(Duration::from_secs(5));
+        p.set_model(m.clone());
+        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "stop recording first".into(), false));
+        m.recording = None;
+        m.update.downloading = true;
+        p.set_model(m.clone());
+        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "Downloading...".into(), false));
+        // A failed install says why, and can be tried again.
+        m.update.downloading = false;
+        m.update.install_error = Some("the folder can't be written to\nmore".into());
+        p.set_model(m.clone());
+        assert_eq!(
+            menu_row(&p, 2),
+            ("Update to 9.9.9".into(), "Not updated: the folder can't be written to".into(), true)
+        );
+
+        // Up to date, then a failed check: back to the check, with the status.
+        let mut p = panel(Config::default());
+        let mut m = p.model.clone();
+        m.update.checking = true;
+        p.set_model(m.clone());
+        m.update.finish_check(Ok(None));
+        p.set_model(m.clone());
+        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), "Up to date".into(), true));
+        m.update.finish_check(Err("offline".into()));
+        p.set_model(m);
+        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), "Couldn't check: offline".into(), true));
+    }
+
+    #[test]
+    fn a_double_click_on_check_for_updates_never_installs() {
+        let mut p = panel(Config::default());
+        p.activate(Id::Select(Select::Menu));
+        // First click: the check, which finds an update before the second.
+        assert!(sends(&p.activate(Id::Choice(Select::Menu, 2)), |a| matches!(a, Action::CheckForUpdates)));
+        let mut m = p.model.clone();
+        m.update.available = Some(release("9.9.9"));
+        p.set_model(m.clone());
+        // Second click, on what is now "Update to 9.9.9": ignored, and so
+        // is Enter, and the header's button.
+        assert!(!installs(&p.activate(Id::Choice(Select::Menu, 2))));
+        if let Some(d) = &mut p.dropdown {
+            d.highlight = 2;
+        }
+        let out = p.key_down(VK_RETURN, Mods::default()).unwrap();
+        assert!(!installs(&out) && !sends(&out, |a| matches!(a, Action::SetAutostart(_))));
+        assert!(!installs(&p.activate(Id::UpdateLink)));
+        // Half a second on, a click installs.
+        p.install_armed_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(installs(&p.activate(Id::Choice(Select::Menu, 2))));
+
+        // A recording ending re-arms it the same way.
+        m.recording = Some(Duration::from_secs(5));
+        p.set_model(m.clone());
+        assert!(!installs(&p.activate(Id::Choice(Select::Menu, 2))));
+        m.recording = None;
+        p.set_model(m);
+        assert!(!installs(&p.activate(Id::Choice(Select::Menu, 2))));
+
+        // An update already known when the panel opens can be installed
+        // straight away.
+        let mut cfg_panel = panel(Config::default());
+        cfg_panel.model.update.available = Some(release("9.9.9"));
+        assert!(installs(&cfg_panel.activate(Id::UpdateLink)));
+    }
+
+    #[test]
+    fn the_header_button_installs_without_the_menu() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.model.update.available = Some(release("9.9.9"));
+        p.relayout(&text);
+        let header = p.items.iter().find(|i| i.id == Some(Id::UpdateLink)).expect("the header button");
+        assert!(header.enabled);
+        assert!(matches!(&header.kind, Kind::Button { label, .. } if label == "Update to 9.9.9"));
+        assert_eq!(p.tooltip(Id::UpdateLink).unwrap()[0], "Downloads the update and restarts glean.");
+        let out = p.activate(Id::UpdateLink);
+        assert!(installs(&out));
+        assert!(p.dropdown.is_none(), "it opened the menu");
+
+        // During a recording: there, but faded and not clickable.
+        p.model.recording = Some(Duration::from_secs(5));
+        p.relayout(&text);
+        let header = p.items.iter().find(|i| i.id == Some(Id::UpdateLink)).unwrap();
+        assert!(!header.enabled);
+        assert!(p.items.iter().any(|i| matches!(&i.kind, Kind::Label { text, .. } if text == "stop recording first")));
+        assert!(!installs(&p.activate(Id::UpdateLink)));
+
+        // Downloading: the status in its place.
+        p.model.recording = None;
+        p.model.update.downloading = true;
+        p.relayout(&text);
+        assert!(!p.items.iter().any(|i| i.id == Some(Id::UpdateLink)));
+        assert!(p.items.iter().any(|i| matches!(&i.kind, Kind::Label { text, .. } if text == "Downloading...")));
+    }
+
+    #[test]
+    fn the_menu_divider_is_not_a_row() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.tab = Tab::Clips;
+        p.focus = Some(Id::Select(Select::Menu));
+        p.key_down(VK_DOWN, Mods::default());
+        p.relayout(&text);
+        let row = |p: &Panel, i: usize| p.items.iter().find(|it| it.id == Some(Id::Choice(Select::Menu, i))).unwrap().rect;
+        let (first, second, third) = (row(&p, 0), row(&p, 1), row(&p, 2));
+        // The divider sits in a gap between the first two rows only; the
+        // labels of all three line up.
+        assert_eq!(second.y - first.bottom(), MENU_DIVIDER_H_FOR_TESTS);
+        assert_eq!(third.y, second.bottom());
+        assert_eq!((first.x, second.x), (third.x, third.x));
+        let line = p
+            .items
+            .iter()
+            .find(|it| matches!(it.kind, Kind::Fill { .. }) && it.rect.h == 1.0 && it.rect.y > first.bottom() && it.rect.y < second.y)
+            .expect("the divider");
+        assert!(line.id.is_none());
+        // Pointing at it highlights nothing and clicking it changes nothing.
+        let (x, y) = (line.rect.x + line.rect.w / 2.0, line.rect.y);
+        assert_eq!(p.hit(x, y), None);
+        p.mouse_down(x, y);
+        assert!(p.mouse_up(x, y).is_empty());
+        assert!(p.dropdown.is_some());
+        // Arrow keys go from the checkbox straight to the next row.
+        assert_eq!(p.dropdown.unwrap().highlight, 0);
+        p.key_down(VK_DOWN, Mods::default());
+        assert_eq!(p.dropdown.unwrap().highlight, 1);
+        p.key_down(VK_UP, Mods::default());
+        assert_eq!(p.dropdown.unwrap().highlight, 0);
+        // Escape closes the menu, back on the gear.
+        p.key_down(VK_ESCAPE, Mods::default());
+        assert!(p.dropdown.is_none());
+        assert_eq!(p.focus, Some(Id::Select(Select::Menu)));
     }
 
     fn sent_settings(effects: Vec<Effect>) -> Option<Config> {

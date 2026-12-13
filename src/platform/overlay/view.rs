@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 
 use super::format;
-use super::panel::{DeviceKind, HotkeyField, Id, Panel, Select, Status, Tab};
+use super::panel::{DeviceKind, HotkeyField, Id, MenuItem, Panel, Select, Status, Tab};
 use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
@@ -152,8 +152,18 @@ pub enum Kind {
         label: String,
         label_w: f32,
         detail: Option<String>,
-        selected: bool,
+        mark: Mark,
     },
+}
+
+/// What a dropdown row shows in its 16 DIP column before the label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    /// The chosen value of a pick-one list.
+    Check,
+    /// An on/off setting in the settings menu, on or off.
+    Checkbox(bool),
 }
 
 /// Collects items, applying the current scroll offset and viewport.
@@ -277,6 +287,11 @@ const MENU_ROW_H: f32 = 28.0;
 const MENU_ROW_INSET: f32 = 8.0;
 const MENU_CHECK_GAP: f32 = 6.0;
 const MENU_MIN_W: f32 = 168.0;
+/// The hairline between groups of rows: 4 above and below, inset like the
+/// rows.
+pub(super) const MENU_DIVIDER_H: f32 = 9.0;
+/// A checkbox in a list row: as big as the check column, 4 DIP corners.
+const CHECKBOX_RADIUS: f32 = 4.0;
 const MENU_DETAIL_GAP: f32 = 24.0;
 /// Shown at the end of the replay buffer row while the length is typed
 /// into. Short, so it fits there at the panel width.
@@ -380,6 +395,13 @@ impl Panel {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
+            Id::UpdateLink => {
+                let mut lines = vec!["Downloads the update and restarts glean.".to_string()];
+                if let Some(e) = &self.model.update.install_error {
+                    lines.push(format!("Not updated last time: {}", e.lines().next().unwrap_or_default()));
+                }
+                Some(lines)
+            }
             Id::QualityInfo => {
                 let cfg = self.settings();
                 let v = &cfg.video;
@@ -426,10 +448,14 @@ impl Panel {
         let choices = self.choices(d.select);
         let selected = self.chosen(d.select);
         let n = choices.len();
-        let list_h = |rows: usize| 2.0 * MENU_PAD + rows as f32 * MENU_ROW_H;
+        // A divider adds its height under its row (lists with one are short
+        // and never scroll).
+        let divider = self.divider_after(d.select).filter(|&i| i + 1 < n);
+        let extra = if divider.is_some() { MENU_DIVIDER_H } else { 0.0 };
+        let list_h = |rows: usize| 2.0 * MENU_PAD + rows as f32 * MENU_ROW_H + extra;
         let below = h - GRID - (anchor.bottom() + MENU_GAP);
         let above = anchor.y - MENU_GAP - GRID;
-        let fits = |space: f32| (((space - 2.0 * MENU_PAD) / MENU_ROW_H).floor().max(1.0) as usize).min(n);
+        let fits = |space: f32| (((space - 2.0 * MENU_PAD - extra) / MENU_ROW_H).floor().max(1.0) as usize).min(n);
         let (rows, top) = if list_h(n) <= below || below >= above {
             let rows = fits(below);
             (rows, anchor.bottom() + MENU_GAP)
@@ -461,18 +487,22 @@ impl Panel {
         let r = Rect::new(x, top.max(GRID), list_w, list_h(rows));
         b.push(r, None, true, Kind::Popover { scroll: (first, rows, n) });
         for (i, (c, label_w)) in choices.into_iter().zip(measured).enumerate().skip(first).take(rows) {
-            let row = Rect::new(r.x + MENU_PAD, r.y + MENU_PAD + (i - first) as f32 * MENU_ROW_H, r.w - 2.0 * MENU_PAD, MENU_ROW_H);
-            b.push(
-                row,
-                Some(Id::Choice(d.select, i)),
-                c.enabled,
-                Kind::MenuRow {
-                    label: c.label,
-                    label_w,
-                    detail: c.detail,
-                    selected: Some(i) == selected,
-                },
-            );
+            let past_divider = if divider.is_some_and(|at| i > at) { MENU_DIVIDER_H } else { 0.0 };
+            let y = r.y + MENU_PAD + (i - first) as f32 * MENU_ROW_H + past_divider;
+            let row = Rect::new(r.x + MENU_PAD, y, r.w - 2.0 * MENU_PAD, MENU_ROW_H);
+            if divider == Some(i) {
+                // Not a row: no id, so it can't be hit, focused or chosen.
+                let line_y = row.bottom() + ((MENU_DIVIDER_H - 1.0) / 2.0).floor();
+                b.fill(Rect { y: line_y, h: 1.0, ..row }, 0.0, HAIRLINE);
+            }
+            let mark = if d.select == Select::Menu && MenuItem::ALL.get(i) == Some(&MenuItem::Autostart) {
+                Mark::Checkbox(self.model.autostart)
+            } else if Some(i) == selected {
+                Mark::Check
+            } else {
+                Mark::None
+            };
+            b.push(row, Some(Id::Choice(d.select, i)), c.enabled, Kind::MenuRow { label: c.label, label_w, detail: c.detail, mark });
         }
     }
 
@@ -498,14 +528,30 @@ impl Panel {
         }
         b.push(gear, Some(Id::Select(Select::Menu)), true, Kind::IconButton { icon: Icon::Settings, framed: false });
 
-        // A quiet link when a check found a new version; it opens the
-        // menu, where the update is installed.
+        // Once a new version is known: "Update to X.Y.Z", which installs
+        // it. During a recording it is faded, with the reason after it;
+        // while the update downloads, the status instead.
         let mut right = gear.x - 2.0 * GRID;
         if let Some(release) = &self.model.update.available {
-            let (bw, kind) = button(text, &format!("Update available: {}", release.version), None, ButtonStyle::Link, None, None);
-            let link = Rect::new(gear.x - GRID - bw, close.y, bw, CONTROL_H);
-            b.push(link, Some(Id::UpdateLink), true, kind);
-            right = link.x - 2.0 * GRID;
+            let blocked = self.install_blocked();
+            let mut x = gear.x - GRID;
+            if self.model.update.downloading {
+                let s = blocked.unwrap_or_default();
+                let sw = text.measure(&s, Font::ControlMedium) + 1.0;
+                x -= LINK_INSET + sw;
+                b.label(Rect::new(x, close.y, sw, CONTROL_H), s, Font::ControlMedium, Align::Leading, TEXT_SECONDARY);
+            } else {
+                let enabled = blocked.is_none();
+                if let Some(why) = blocked {
+                    let ww = text.measure(&why, Font::Caption) + 1.0;
+                    x -= LINK_INSET + ww;
+                    b.label(Rect::new(x, close.y, ww, CONTROL_H), why, Font::Caption, Align::Leading, TEXT_TERTIARY);
+                }
+                let (bw, kind) = button(text, &format!("Update to {}", release.version), None, ButtonStyle::Link, None, None);
+                x -= bw;
+                b.push(Rect::new(x, close.y, bw, CONTROL_H), Some(Id::UpdateLink), enabled, kind);
+            }
+            right = x - 2.0 * GRID;
         }
 
         // The pause button and the chips, centred in the panel. Chips that
@@ -537,7 +583,7 @@ impl Panel {
         while !chips.is_empty() && group_w(&chips) > right - left {
             chips.pop();
         }
-        let mut x = ((w - group_w(&chips)) / 2.0).round().max(left);
+        let mut x = ((w - group_w(&chips)) / 2.0).round().min(right - group_w(&chips)).max(left);
         let icon = if self.model.replay_on { Icon::Pause } else { Icon::Play };
         b.push(Rect::new(x, close.y, CONTROL_H, CONTROL_H), Some(Id::PauseReplay), true, Kind::IconButton { icon, framed: true });
         x += CONTROL_H + GRID;
@@ -1246,7 +1292,7 @@ impl Panel {
                     t.fill_round(Rect { y: track.y + (track.h - thumb_h) * k, h: thumb_h, ..track }, 1.5, Color::white(0.24));
                 }
             }
-            Kind::MenuRow { label, label_w, detail, selected } => {
+            Kind::MenuRow { label, label_w, detail, mark } => {
                 let k = if s.enabled { 1.0 } else { DISABLED };
                 let (fg, fg_detail) = (TEXT.fade(k), TEXT_TERTIARY.fade(k));
                 // Read now, not at layout: the pointer moves the highlight
@@ -1256,8 +1302,10 @@ impl Panel {
                     t.fill_round(r, RADIUS, Color::white(if s.pressed { 0.12 } else { 0.08 }));
                 }
                 let check = Rect::new(r.x + MENU_ROW_INSET, r.center_y() - ICON / 2.0, ICON, ICON);
-                if *selected {
-                    paint_icon(t, Icon::Check, check, ACCENT_TEXT);
+                match mark {
+                    Mark::None => {}
+                    Mark::Check => paint_icon(t, Icon::Check, check, ACCENT_TEXT),
+                    Mark::Checkbox(on) => checkbox(t, check, *on, highlighted, s),
                 }
                 let lx = check.right() + MENU_CHECK_GAP;
                 let end = r.right() - MENU_ROW_INSET;
@@ -1418,6 +1466,32 @@ fn erfc(x: f32) -> f32 {
     let poly = t * (0.254_829_592 + t * (-0.284_496_736 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
     let tail = (poly * (-z * z).exp()) as f32;
     if x >= 0.0 { tail } else { 2.0 - tail }
+}
+
+/// A 16 DIP checkbox: an empty box with a well and a border when off,
+/// accent-filled with a white check when on. Lighter while its row is
+/// highlighted (by the pointer or the keyboard), lighter again while
+/// pressed; faded whole when disabled.
+fn checkbox(t: &Target, r: Rect, on: bool, highlighted: bool, s: State) {
+    let k = if s.enabled { 1.0 } else { DISABLED };
+    let (pressed, lit) = (s.pressed && s.enabled, highlighted && s.enabled);
+    if on {
+        let fill = if pressed {
+            ACCENT_PRESSED
+        } else if lit {
+            ACCENT_HOVER
+        } else {
+            ACCENT
+        };
+        t.fill_round(r, CHECKBOX_RADIUS, fill.fade(k));
+        t.border(r, CHECKBOX_RADIUS, ACCENT_BORDER.fade(k));
+        t.icon(Icon::Check, r.x + 2.0, r.y + 2.0, r.w - 4.0, 3.0, TEXT.fade(k));
+    } else {
+        let well = Color::white(if pressed { 0.16 } else if lit { 0.1 } else { 0.06 });
+        let border = Color::white(if lit { 0.5 } else { 0.36 });
+        t.fill_round(r, CHECKBOX_RADIUS, well.fade(k));
+        t.border(r, CHECKBOX_RADIUS, border.fade(k));
+    }
 }
 
 /// The sunken-looking (but flat) background of an input field.

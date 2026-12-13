@@ -97,6 +97,20 @@ fn click(p: &mut Panel, text: &super::render::Text, id: Id) {
     p.relayout(text);
 }
 
+fn press(p: &mut Panel, text: &super::render::Text, id: Id) {
+    let (x, y) = center(rect_of(p, id));
+    p.mouse_move(x, y);
+    p.mouse_down(x, y);
+    p.relayout(text);
+}
+
+/// Opens the menu from the keyboard: focus on the gear, then Down.
+fn menu_by_keyboard(p: &mut Panel, text: &super::render::Text) {
+    p.focus = Some(Id::Select(Select::Menu));
+    p.key_down(0x28, Default::default());
+    p.relayout(text);
+}
+
 fn hover(p: &mut Panel, text: &super::render::Text, id: Id) {
     let (x, y) = center(rect_of(p, id));
     p.mouse_move(x, y);
@@ -126,6 +140,50 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("menu-autostart-hover", |p, t| {
             open_menu(p, t);
             hover(p, t, Id::Choice(Select::Menu, 0));
+        }),
+        ("menu-autostart-on-hover", |p, t| {
+            p.model.autostart = true;
+            open_menu(p, t);
+            hover(p, t, Id::Choice(Select::Menu, 0));
+        }),
+        ("menu-autostart-pressed", |p, t| {
+            open_menu(p, t);
+            press(p, t, Id::Choice(Select::Menu, 0));
+        }),
+        ("menu-autostart-on-pressed", |p, t| {
+            p.model.autostart = true;
+            open_menu(p, t);
+            press(p, t, Id::Choice(Select::Menu, 0));
+        }),
+        ("menu-keyboard-autostart-on", |p, t| {
+            p.model.autostart = true;
+            menu_by_keyboard(p, t);
+        }),
+        ("menu-keyboard-down", |p, t| {
+            menu_by_keyboard(p, t);
+            p.key_down(0x28, Default::default());
+            p.relayout(t);
+        }),
+        ("menu-check-hover", |p, t| {
+            open_menu(p, t);
+            hover(p, t, Id::Choice(Select::Menu, 2));
+        }),
+        ("menu-found-under-pointer", |p, t| {
+            // "Check for updates" clicked, then the check finds 0.4.5 while
+            // the pointer is still on the row.
+            open_menu(p, t);
+            click(p, t, Id::Choice(Select::Menu, 2));
+            p.set_model(with_update(|u| u.checking = true));
+            p.set_model(with_update(|u| u.available = Some(release())));
+            p.relayout(t);
+        }),
+        ("menu-install-error", |p, t| {
+            p.set_model(with_update(|u| {
+                u.available = Some(release());
+                u.install_error = Some("glean's folder can't be written to".into());
+            }));
+            p.relayout(t);
+            open_menu(p, t);
         }),
         ("menu-checking", |p, t| {
             open_menu(p, t);
@@ -170,6 +228,14 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         }),
         ("header-update-hover", |p, t| {
             p.set_model(with_update(|u| u.available = Some(release())));
+            p.relayout(t);
+            hover(p, t, Id::UpdateLink);
+        }),
+        ("header-install-error-hover", |p, t| {
+            p.set_model(with_update(|u| {
+                u.available = Some(release());
+                u.install_error = Some("glean's folder can't be written to".into());
+            }));
             p.relayout(t);
             hover(p, t, Id::UpdateLink);
         }),
