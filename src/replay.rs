@@ -306,7 +306,10 @@ impl ClipSource {
     }
 
     /// Where the clip's video lies in tick time: its earliest frame's pts,
-    /// which is the MP4's time 0, and the end of its last frame.
+    /// which is the MP4's time 0, and the end of its last frame. The saved
+    /// file can stop showing video a little before that end: it ends with
+    /// the audio, which runs about 150-250 ms behind (at most 1 s is cut;
+    /// see `mux::movie`). The start is not affected.
     pub fn video_span(&self) -> Option<(i64, i64)> {
         fn span(frames: impl Iterator<Item = (i64, i64)>) -> Option<(i64, i64)> {
             frames.fold(None, |acc, (pts, duration)| {
