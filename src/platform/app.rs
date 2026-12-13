@@ -427,7 +427,7 @@ impl App {
     /// Where the buffer is, for the log.
     fn buffer_mode(&self) -> String {
         let Some(shared) = self.shared() else { return "stopped".into() };
-        if shared.paused.load(Ordering::Relaxed) {
+        if shared.paused() {
             return "paused".into();
         }
         match shared.ring.lock().unwrap_or_else(PoisonError::into_inner).status() {
@@ -719,10 +719,7 @@ impl App {
         let (tx, rx) = sync_channel(video::TAP_QUEUE);
         let writer = recording::start_writer(path, video, audio, rx)?;
         *shared.thumbnail.lock().unwrap_or_else(PoisonError::into_inner) = Some(thumb);
-        // Tap first, then the keyframe request, so the forced keyframe can't
-        // be encoded before the recording receives packets.
         shared.set_tap(tx);
-        shared.force_keyframe.store(true, Ordering::Release);
         self.recording = Some(Recording { started: Instant::now(), writer });
         self.clip_cache = None;
         log::info!("recording started");
@@ -731,11 +728,10 @@ impl App {
 
     /// Returns the writer's result, or None if nothing was recording.
     fn stop_recording(&mut self) -> Option<Result<Saved>> {
-        if let Some(e) = &self.engine {
-            // Dropping the sender ends the writer's loop; it finishes the file.
-            e.shared.take_tap();
-        }
         let r = self.recording.take()?;
+        if let Some(engine) = &self.engine {
+            engine.shared.finish_tap();
+        }
         // Finishing writes the moov table; this takes well under a second
         // even for long recordings, so joining here is fine.
         self.clip_cache = None;
@@ -743,15 +739,12 @@ impl App {
     }
 
     pub fn paused(&self) -> bool {
-        self.shared().is_some_and(|s| s.paused.load(Ordering::Relaxed))
+        self.shared().is_some_and(|shared| shared.paused())
     }
 
     pub fn set_paused(&mut self, paused: bool) {
         let Some(shared) = self.shared() else { return };
-        shared.paused.store(paused, Ordering::Relaxed);
-        if paused {
-            shared.ring.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        }
+        shared.set_paused(paused);
         log::info!("replay {}", if paused { "paused" } else { "resumed" });
     }
 

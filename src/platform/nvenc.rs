@@ -2,9 +2,8 @@
 //! NVIDIA driver. Frames stay on the GPU: glean's own D3D11 textures are
 //! registered with the encoder and encoded in place.
 //!
-//! Synchronous mode: `encode` returns the packets that became ready, in
-//! decode order (with B-frames, some calls return nothing and a later one
-//! returns several).
+//! Synchronous mode: read completed P3 submissions five ticks later. With
+//! B-frames, read and retire the whole group together in decode order.
 //!
 //! AV1 (the default) or HEVC. AV1 output is low-overhead OBUs, regrouped
 //! into temporal units (see `mux::av1::TemporalUnits`): with B-frames NVENC
@@ -69,6 +68,41 @@ const PRESET_P5: GUID = guid(0x21c6e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb
 
 /// Input textures in flight. Must exceed the B-frame reorder depth.
 const POOL: usize = 8;
+const READBACK_DELAY: usize = 5;
+const _: () = assert!(READBACK_DELAY >= 1 && POOL > READBACK_DELAY + 1);
+
+#[derive(Default)]
+struct OutputQueue {
+    next: usize,
+    pending: usize,
+    delayed: bool,
+}
+
+impl OutputQueue {
+    fn submitted(&mut self, success: bool) -> usize {
+        self.next = (self.next + 1) % POOL;
+        self.pending += 1;
+        if !success && self.delayed {
+            log::warn!("NVENC requested reordering without B-frames; switching to group readback");
+            self.delayed = false;
+            return self.pending - 1;
+        }
+        if success && !self.delayed { self.pending } else { 0 }
+    }
+
+    fn due(&self, all: bool) -> usize {
+        if !self.delayed {
+            return 0;
+        }
+        if all { self.pending } else { usize::from(self.pending >= READBACK_DELAY) }
+    }
+
+    fn take(&mut self, count: usize) -> impl Iterator<Item = usize> + Clone + use<> {
+        let first = (self.next + POOL - self.pending) % POOL;
+        self.pending -= count;
+        (0..count).map(move |offset| (first + offset) % POOL)
+    }
+}
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
     (a.Data1, a.Data2, a.Data3, a.Data4) == (b.Data1, b.Data2, b.Data3, b.Data4)
@@ -130,7 +164,7 @@ impl Tuning {
             && caps.max_b >= 3
             && caps.b_ref_middle
         {
-            Self { preset: Preset::P3, b_frames: 3 }
+            Self { preset: Preset::P3, b_frames: 0 }
         } else {
             Self { preset: Preset::P5, b_frames }
         }
@@ -241,9 +275,7 @@ pub struct Encoder {
     /// Turns output into MP4 samples and collects `hvcC`/`av1C` material.
     samples: SampleConverter,
     slots: Vec<Slot>,
-    next: usize,
-    /// Slots submitted but not yet read back, oldest first.
-    pending: Vec<usize>,
+    queue: OutputQueue,
     settings: EncoderSettings,
     force_idr: bool,
     lock_waits: LockWaits,
@@ -291,8 +323,7 @@ impl Encoder {
             av1: (codec == VideoCodec::Av1).then(Av1Output::default),
             samples: SampleConverter::new(codec)?,
             slots: Vec::new(),
-            next: 0,
-            pending: Vec::new(),
+            queue: OutputQueue::default(),
             settings,
             force_idr: false,
             lock_waits: LockWaits::new(),
@@ -329,6 +360,8 @@ impl Encoder {
             drop(self);
             self = Self::open(device, settings)?;
             self.initialize(fallback, caps)?;
+        } else {
+            self.queue.delayed = tuning.preset == Preset::P3 && tuning.b_frames == 0;
         }
         for _ in 0..POOL {
             let slot = self.make_slot(device)?;
@@ -387,7 +420,7 @@ impl Encoder {
         rc.set_enableTemporalAQ(0);
 
         if self.codec() == VideoCodec::Av1 {
-            unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle) };
+            unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle && b_frames > 0) };
         } else {
             unsafe { configure_hevc(&mut cfg.encodeCodecConfig.hevcConfig, settings, b_ref_middle) };
         }
@@ -439,10 +472,7 @@ impl Encoder {
         self.settings.codec
     }
 
-    /// The stream's codec configuration, when it is complete and new: after
-    /// the call to `encode` that returned the first key frame (call it
-    /// before storing that call's packets), and again only if the stream
-    /// ever brings a parameter set not seen before.
+    /// The stream's codec configuration, when it is complete and new.
     pub fn new_config(&mut self) -> Option<CodecConfig> {
         self.samples.new_config()
     }
@@ -484,14 +514,18 @@ impl Encoder {
     }
 
     /// The texture to fill for the next `encode` call.
-    pub fn next_input(&self) -> &ID3D11Texture2D {
-        &self.slots[self.next].texture
+    pub fn next_input(&self) -> Result<&ID3D11Texture2D> {
+        let slot = &self.slots[self.queue.next];
+        if !slot.mapped.is_null() {
+            bail!("encoder input pool exhausted");
+        }
+        Ok(&slot.texture)
     }
 
     /// The texture most recently submitted (to repeat a frame when nothing
     /// new was captured).
     pub fn last_input(&self) -> &ID3D11Texture2D {
-        &self.slots[(self.next + POOL - 1) % POOL].texture
+        &self.slots[(self.queue.next + POOL - 1) % POOL].texture
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -505,10 +539,8 @@ impl Encoder {
 
     /// Encode the texture returned by `next_input` with timestamp `pts` (HNS).
     pub fn encode(&mut self, pts: i64) -> Result<Vec<EncodedPacket>> {
-        let i = self.next;
-        if self.pending.contains(&i) {
-            bail!("encoder input pool exhausted");
-        }
+        self.next_input()?;
+        let i = self.queue.next;
         let mut map = NV_ENC_MAP_INPUT_RESOURCE {
             version: MAP_INPUT_RESOURCE_VER,
             registeredResource: self.slots[i].registered,
@@ -529,27 +561,39 @@ impl Encoder {
             encodePicFlags: if std::mem::take(&mut self.force_idr) { NV_ENC_PIC_FLAG_FORCEIDR as u32 } else { 0 },
             ..unsafe { std::mem::zeroed() }
         };
-        self.pending.push(i);
-        self.next = (i + 1) % POOL;
+        let status = call!(self.nvEncEncodePicture(self.session, &mut pic));
+        if status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT {
+            self.unmap(i)?;
+            bail!("NVENC encode failed with status {status}");
+        }
         if let Some(av1) = &mut self.av1 {
             av1.pts.push_back(pts);
         }
-        let status = call!(self.nvEncEncodePicture(self.session, &mut pic));
-        match status {
-            s if s == NV_ENC_SUCCESS => self.drain(),
-            s if s == NV_ENC_ERR_NEED_MORE_INPUT => Ok(Vec::new()),
-            s => Err(anyhow!("NVENC encode failed with status {s}")),
-        }
+        let ready = self.queue.submitted(status == NV_ENC_SUCCESS);
+        self.drain(ready)
     }
 
-    /// Read back every pending output, in submission (decode) order.
-    fn drain(&mut self) -> Result<Vec<EncodedPacket>> {
+    pub fn readback(&mut self, all: bool) -> Result<Vec<EncodedPacket>> {
+        self.drain(self.queue.due(all))
+    }
+
+    fn unmap(&mut self, index: usize) -> Result<()> {
+        check(call!(self.nvEncUnmapInputResource(self.session, self.slots[index].mapped)), "unmap input")?;
+        self.slots[index].mapped = ptr::null_mut();
+        Ok(())
+    }
+
+    fn drain(&mut self, count: usize) -> Result<Vec<EncodedPacket>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let batch_start = Instant::now();
-        let mut out = Vec::with_capacity(self.pending.len());
-        for i in std::mem::take(&mut self.pending) {
+        let mut out = Vec::with_capacity(count);
+        let batch = self.queue.take(count);
+        for index in batch.clone() {
             let mut lock = NV_ENC_LOCK_BITSTREAM {
                 version: LOCK_BITSTREAM_VER,
-                outputBitstream: self.slots[i].bitstream,
+                outputBitstream: self.slots[index].bitstream,
                 ..unsafe { std::mem::zeroed() }
             };
             // Synchronous mode: this blocks until the frame is encoded.
@@ -570,18 +614,11 @@ impl Encoder {
                     })
                 }),
             };
-            check(call!(self.nvEncUnlockBitstream(self.session, self.slots[i].bitstream)), "unlock bitstream")?;
+            check(call!(self.nvEncUnlockBitstream(self.session, self.slots[index].bitstream)), "unlock bitstream")?;
             taken?;
         }
-        // Inputs whose outputs are done can be unmapped and reused.
-        for slot in &mut self.slots {
-            if !slot.mapped.is_null() {
-                let f = self.api.nvEncUnmapInputResource;
-                if let Some(f) = f {
-                    unsafe { f(self.session, slot.mapped) };
-                }
-                slot.mapped = ptr::null_mut();
-            }
+        for index in batch {
+            self.unmap(index)?;
         }
         self.lock_waits.finish_batch(batch_start, Instant::now());
         Ok(out)
@@ -589,7 +626,7 @@ impl Encoder {
 
     /// Flush frames held back for B-frame reordering.
     pub fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
-        if self.pending.is_empty() {
+        if self.queue.pending == 0 {
             return Ok(Vec::new());
         }
         let mut pic = NV_ENC_PIC_PARAMS {
@@ -598,7 +635,7 @@ impl Encoder {
             ..unsafe { std::mem::zeroed() }
         };
         check(call!(self.nvEncEncodePicture(self.session, &mut pic)), "flush")?;
-        let out = self.drain()?;
+        let out = self.drain(self.queue.pending)?;
         if let Some(av1) = &mut self.av1 {
             if av1.units.pending() > 0 || !av1.pts.is_empty() {
                 log::warn!(
@@ -696,6 +733,9 @@ impl Drop for Encoder {
         let _ = self.flush();
         unsafe {
             for slot in &self.slots {
+                if !slot.mapped.is_null() && let Some(unmap) = self.api.nvEncUnmapInputResource {
+                    unmap(self.session, slot.mapped);
+                }
                 if let Some(f) = self.api.nvEncUnregisterResource {
                     f(self.session, slot.registered);
                 }
@@ -756,7 +796,132 @@ mod tests {
     };
     const CAPS: Caps = Caps { engines: 3, max_b: 31, b_ref_middle: true };
     const STANDARD: Tuning = Tuning { preset: Preset::P5, b_frames: 2 };
-    const FAST: Tuning = Tuning { preset: Preset::P3, b_frames: 3 };
+    const FAST: Tuning = Tuning { preset: Preset::P3, b_frames: 0 };
+
+    #[test]
+    #[ignore = "requires a Windows NVIDIA adapter with AV1 and HEVC, and ffmpeg"]
+    fn hardware_readback_roundtrip() -> Result<()> {
+        use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
+        use crate::mux::{Clip, write_mp4};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let (device, context) = crate::platform::video::create_device()?;
+        let duration = HNS_PER_SECOND / i64::from(SETTINGS.fps);
+        let mut pixels = vec![0xff303030u32; (SETTINGS.width * SETTINGS.height) as usize];
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            for length in [1usize, 2, 3, 4, 5, 6, 7, 8, 120, 121, 122, 123, 124] {
+                let mut enc = Encoder::new(&device, EncoderSettings { codec, ..SETTINGS })?;
+                assert_eq!(enc.codec(), codec);
+                let mut outputs = Vec::new();
+                let mut peak = 0;
+                for tick in 0..length {
+                    outputs.extend(enc.readback(false)?);
+                    assert_eq!(enc.queue.delayed, codec == VideoCodec::Av1);
+                    let input = enc.next_input()?;
+                    if tick == 41 {
+                        unsafe { context.CopyResource(input, enc.last_input()) };
+                    } else {
+                        for row in pixels.chunks_exact_mut(SETTINGS.width as usize).take(40) {
+                            for bit in 0..8 {
+                                let value = if tick & (1 << bit) == 0 { 0xff000000 } else { 0xffffffff };
+                                row[bit * 32..(bit + 1) * 32].fill(value);
+                            }
+                        }
+                        unsafe {
+                            context.UpdateSubresource(input, 0, None, pixels.as_ptr().cast(), SETTINGS.width * 4, 0);
+                        }
+                    }
+                    if tick == 53 {
+                        enc.request_keyframe();
+                    }
+                    outputs.extend(enc.encode(tick as i64 * duration)?);
+                    peak = peak.max(enc.queue.pending);
+                    assert_eq!(enc.queue.pending, enc.slots.iter().filter(|slot| !slot.mapped.is_null()).count());
+                    if enc.queue.pending == POOL {
+                        assert!(enc.next_input().is_err());
+                    }
+                }
+                let before = outputs.len();
+                outputs.extend(enc.flush()?);
+                assert!(enc.flush()?.is_empty());
+                if codec == VideoCodec::Av1 {
+                    assert_eq!(length - before, length.min(READBACK_DELAY));
+                }
+                assert_eq!(enc.queue.pending, 0);
+                assert!(enc.slots.iter().all(|slot| slot.mapped.is_null()));
+                assert_eq!(outputs.len(), length);
+                assert!(outputs.iter().all(|packet| !packet.data.is_empty()));
+                if length > 53 {
+                    assert!(outputs.iter().any(|packet| packet.pts == 53 * duration && packet.keyframe));
+                }
+                let mut pts: Vec<_> = outputs.iter().map(|packet| packet.pts).collect();
+                if codec == VideoCodec::Hevc {
+                    pts.sort_unstable();
+                }
+                assert_eq!(pts, (0..length as i64).map(|tick| tick * duration).collect::<Vec<_>>());
+                let video = VideoParams {
+                    codec, width: SETTINGS.width, height: SETTINGS.height, fps: SETTINGS.fps,
+                    config: enc.new_config().context("missing codec config")?,
+                };
+                let packets: Vec<_> = outputs.into_iter().map(|packet| Packet {
+                    stream: StreamId::Video, pts: packet.pts, duration, data: packet.data.into(), keyframe: packet.keyframe,
+                }).collect();
+                let mut mp4 = Vec::new();
+                write_mp4(&mut mp4, &Clip { video: &video, audio: &[], packets: &packets })?;
+                let mut decoder = Command::new("ffmpeg").args([
+                    "-v", "error", "-xerror", "-i", "pipe:0", "-vf", "crop=256:40:0:0,scale=8:1:flags=area,format=gray",
+                    "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
+                ]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+                decoder.stdin.take().unwrap().write_all(&mp4)?;
+                let decoded = decoder.wait_with_output()?;
+                assert!(decoded.status.success());
+                assert_eq!(decoded.stdout.len(), length * 8);
+                for (tick, marker) in decoded.stdout.chunks_exact(8).enumerate() {
+                    let expected = if tick == 41 { 40 } else { tick };
+                    for (bit, pixel) in marker.iter().enumerate() {
+                        let white = expected & (1 << bit) != 0;
+                        assert!(if white { *pixel >= 223 } else { *pixel <= 32 }, "{codec:?} {length} tick {tick}: {marker:?}");
+                    }
+                }
+                println!("{codec:?}: {length} frames, {} at flush, peak {peak}", length - before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_outputs_remain_fifo_across_wrap_and_stop() {
+        for length in 1..=4 * POOL {
+            let mut queue = OutputQueue { delayed: true, ..Default::default() };
+            let mut outputs = Vec::new();
+            for tick in 0..length {
+                outputs.extend(queue.take(queue.due(false)));
+                assert_eq!(queue.next, tick % POOL);
+                assert_eq!(queue.submitted(true), 0);
+                assert_eq!(queue.pending, (tick + 1).min(READBACK_DELAY));
+            }
+            outputs.extend(queue.take(queue.due(true)));
+            assert_eq!(queue.pending, 0);
+            assert!(outputs.into_iter().eq((0..length).map(|tick| tick % POOL)));
+        }
+    }
+
+    #[test]
+    fn unexpected_reordering_only_retires_earlier_successes() {
+        let mut queue = OutputQueue { delayed: true, ..Default::default() };
+        for _ in 0..READBACK_DELAY - 1 {
+            assert_eq!(queue.submitted(true), 0);
+        }
+        let ready = queue.submitted(false);
+        assert!(queue.take(ready).eq(0..READBACK_DELAY - 1));
+        assert_eq!(queue.due(true), 0);
+        assert_eq!(queue.submitted(false), 0);
+        let ready = queue.submitted(true);
+        assert!(queue.take(ready).eq(READBACK_DELAY - 1..READBACK_DELAY + 2));
+        assert_eq!(queue.pending, 0);
+        assert_eq!(queue.submitted(true), 1);
+    }
 
     #[test]
     fn high_rate_requires_av1_and_at_least_one_bit_per_three_pixels() {
@@ -771,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn faster_preset_requires_the_full_reference_pattern() {
+    fn zero_b_mode_keeps_the_previous_p3_hardware_boundary() {
         let select = |caps| Tuning::select(&SETTINGS, caps);
         assert_eq!(select(Caps { max_b: 3, ..CAPS }), FAST);
         assert_eq!(select(Caps { max_b: 2, ..CAPS }), STANDARD);
