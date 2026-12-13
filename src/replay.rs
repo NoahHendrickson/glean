@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::disk_ring::{DiskClip, DiskRing, ReadError};
 use crate::media::{AudioParams, Packet, VideoParams};
-use crate::mux::{Clip, write_mp4};
+use crate::mux::{Clip, MovieTimes, write_mp4};
 use crate::ring::ReplayRing;
 
 /// How often to try the SSD again after it failed or was refused.
@@ -307,10 +307,16 @@ impl ClipSource {
 
     /// Writes the clip as an MP4: from RAM straight out of the packets'
     /// shared buffers, from the SSD through a few blocks of cache.
-    pub fn write_mp4<W: Write>(&self, out: &mut W, video: &VideoParams, audio: &[(u8, AudioParams)]) -> Result<()> {
+    pub fn write_mp4<W: Write>(
+        &self,
+        out: &mut W,
+        video: &VideoParams,
+        audio: &[(u8, AudioParams)],
+        times: MovieTimes,
+    ) -> Result<()> {
         match self {
-            ClipSource::Ready(packets) => write_mp4(out, &Clip { video, audio, packets }),
-            ClipSource::Disk(clip) => clip.write_mp4(out, video, audio),
+            ClipSource::Ready(packets) => write_mp4(out, &Clip { video, audio, packets, times }),
+            ClipSource::Disk(clip) => clip.write_mp4(out, video, audio, times),
         }
     }
 }
@@ -325,11 +331,14 @@ impl ClipSource {
 /// as soon as the block is read. The save then starts again from a fresh
 /// snapshot, with a new writer from `create` (which must start the file
 /// over, e.g. by truncating it), up to three times in all.
+///
+/// `times` go into the MP4's `mvhd`, `tkhd` and `mdhd`: when it was saved.
 pub fn write_clip<W: Write>(
     buffer: &Mutex<ReplayBuffer>,
     duration: i64,
     video: impl Fn() -> Option<VideoParams>,
     audio: &[(u8, AudioParams)],
+    times: MovieTimes,
     mut create: impl FnMut() -> Result<W>,
 ) -> Result<W> {
     for _ in 0..3 {
@@ -339,7 +348,7 @@ pub fn write_clip<W: Write>(
         };
         let params = params.context("nothing recorded yet")?;
         let mut out = create()?;
-        let Err(e) = source.write_mp4(&mut out, &params, audio) else {
+        let Err(e) = source.write_mp4(&mut out, &params, audio, times) else {
             return Ok(out);
         };
         match e.downcast_ref::<ReadError>() {
@@ -358,7 +367,7 @@ pub fn write_clip<W: Write>(
 mod tests {
     use super::*;
     use crate::disk_ring::DiskOptions;
-    use crate::disk_ring::tests::{MemStore, audio_tracks, ram_mp4, stats, stream, video_params};
+    use crate::disk_ring::tests::{MemStore, SAVED, audio_tracks, ram_mp4, stats, stream, video_params};
     use crate::media::HNS_PER_SECOND;
     use std::sync::atomic::Ordering;
 
@@ -478,7 +487,7 @@ mod tests {
         wait_written(&buf);
         let (video, audio) = (video_params(), audio_tracks());
         let save = |creates: &mut usize| {
-            write_clip(&buf, dur, || Some(video.clone()), &audio, || {
+            write_clip(&buf, dur, || Some(video.clone()), &audio, SAVED, || {
                 *creates += 1;
                 Ok(Vec::new())
             })
@@ -522,9 +531,10 @@ mod tests {
         for p in stream(240, 30, 300) {
             buf.lock().unwrap().push(p);
         }
-        let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), || Ok(Vec::new())).unwrap_err();
+        let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), SAVED, || Ok(Vec::new())).unwrap_err();
         assert!(e.to_string().contains("nothing recorded yet"), "{e:#}");
-        let out = write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), || Ok(Vec::new())).unwrap();
+        let out = write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, || Ok(Vec::new()))
+            .unwrap();
         assert!(out == ram_mp4(&buf.lock().unwrap().clip(HNS_PER_SECOND).read().unwrap()));
     }
 

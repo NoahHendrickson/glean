@@ -697,15 +697,16 @@ impl DiskClip {
     /// file as `mdat` needs it. A read that races an overwrite fails with
     /// `ReadError::Overwritten` (in the `anyhow` error) as soon as it is
     /// seen; the output is then incomplete and the clip must be taken
-    /// again.
+    /// again. `times` go into the MP4 (see `mux::write_mp4_from`).
     pub fn write_mp4<W: io::Write>(
         &self,
         out: &mut W,
         video: &crate::media::VideoParams,
         audio: &[(u8, crate::media::AudioParams)],
+        times: crate::mux::MovieTimes,
     ) -> anyhow::Result<()> {
         let mut reader = self.reader();
-        crate::mux::write_mp4_from(out, video, audio, &self.entries, |e, w| reader.copy(e, w))
+        crate::mux::write_mp4_from(out, video, audio, &self.entries, times, |e, w| reader.copy(e, w))
     }
 
     /// The clip's packets with their payloads, in the order the ring
@@ -1006,11 +1007,15 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// When the tests' clips are saved.
+    pub const SAVED: crate::mux::MovieTimes = crate::mux::MovieTimes::at(std::time::UNIX_EPOCH);
+
     /// The MP4 `write_mp4` makes from packets in RAM.
     pub fn ram_mp4(packets: &[Packet]) -> Vec<u8> {
         let mut out = Vec::new();
         let (video, audio) = (video_params(), audio_tracks());
-        crate::mux::write_mp4(&mut out, &crate::mux::Clip { video: &video, audio: &audio, packets }).unwrap();
+        crate::mux::write_mp4(&mut out, &crate::mux::Clip { video: &video, audio: &audio, packets, times: SAVED })
+            .unwrap();
         out
     }
 
@@ -1106,7 +1111,8 @@ pub(crate) mod tests {
                 let (reads, read_bytes) = (store.reads.load(Ordering::SeqCst), store.read_bytes.load(Ordering::SeqCst));
                 let mut reader = clip.reader();
                 let mut got = Vec::new();
-                crate::mux::write_mp4_from(&mut got, &video, &audio, clip.entries(), |e, w| reader.copy(e, w)).unwrap();
+                crate::mux::write_mp4_from(&mut got, &video, &audio, clip.entries(), SAVED, |e, w| reader.copy(e, w))
+                    .unwrap();
                 assert!(got == want, "differs at packet {n}");
                 // Memory: only the cache, never the clip.
                 let clip_bytes: u64 = clip.entries().iter().map(|e| e.len as u64).sum();
@@ -1145,7 +1151,7 @@ pub(crate) mod tests {
         let mut reader = clip.reader();
         let mut got = Vec::new();
         let (video, audio) = (video_params(), audio_tracks());
-        crate::mux::write_mp4_from(&mut got, &video, &audio, clip.entries(), |e, w| reader.copy(e, w)).unwrap();
+        crate::mux::write_mp4_from(&mut got, &video, &audio, clip.entries(), SAVED, |e, w| reader.copy(e, w)).unwrap();
         assert!(got == ram_mp4(&ram.snapshot(dur)));
         let peak = reader.peak_cached_bytes();
         assert!(peak > CACHE_BLOCKS * BLK && peak <= MAX_CACHE_BLOCKS * BLK, "{peak}");
@@ -1173,7 +1179,7 @@ pub(crate) mod tests {
             writer.writing_end.fetch_max(4 * capacity, Ordering::AcqRel);
         }));
         let mut out = Vec::new();
-        let e = clip.write_mp4(&mut out, &video_params(), &audio_tracks()).unwrap_err();
+        let e = clip.write_mp4(&mut out, &video_params(), &audio_tracks(), SAVED).unwrap_err();
         assert!(matches!(e.downcast_ref::<ReadError>(), Some(ReadError::Overwritten)), "{e:#}");
         // Stopped at the first block read from the file: only ftyp and moov
         // (and whatever came before) are out.

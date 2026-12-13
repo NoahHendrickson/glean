@@ -15,12 +15,29 @@ use glean::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, Vi
 use glean::mux::aac::split_adts;
 use glean::mux::av1::{is_sync_sample, split_temporal_units};
 use glean::mux::hevc::split_access_units;
-use glean::mux::{Clip, Mp4Recorder, SampleConverter, write_mp4};
+use glean::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
 use glean::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
 use glean::ring::ReplayRing;
 
 /// Pretend the clip was captured an arbitrary time after boot, like QPC.
 const CLOCK_OFFSET: i64 = 123_456_789_012;
+
+/// When the tests' clips are saved and their recordings made: arbitrary,
+/// fixed times (2026-12-13 12:00:00 UTC, and an hour before), so each file
+/// is the same every run.
+const SAVED_UNIX: u64 = 1_797_163_200;
+
+fn at(unix_seconds: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_seconds)
+}
+
+fn saved() -> MovieTimes {
+    MovieTimes::at(at(SAVED_UNIX))
+}
+
+fn recorded() -> MovieTimes {
+    MovieTimes { created: at(SAVED_UNIX - 3600), modified: at(SAVED_UNIX) }
+}
 
 /// How far live audio runs behind video: an audio packet arrives alongside
 /// video whose pts is this much later.
@@ -227,7 +244,7 @@ fn record(packets: &[Packet], out: &Path, video: &VideoParams) -> std::time::Dur
         rec.push(p).unwrap();
     }
     let duration = rec.duration();
-    rec.finish().unwrap();
+    rec.finish(recorded()).unwrap();
     duration
 }
 
@@ -264,6 +281,18 @@ fn packet_timing(file: &Path) -> Vec<String> {
         (stream, it.next().unwrap().parse::<i64>().unwrap())
     });
     rows
+}
+
+/// The `creation_time` ffprobe reports for the file (from `mvhd`), then for
+/// each stream (from its `mdhd`).
+fn creation_times(file: &Path) -> Vec<String> {
+    let mut times = Vec::new();
+    for entries in ["format_tags=creation_time", "stream_tags=creation_time"] {
+        let out =
+            run(Command::new("ffprobe").args(["-v", "error", "-show_entries", entries, "-of", "csv=p=0"]).arg(file));
+        times.extend(out.lines().map(|l| l.trim().to_string()));
+    }
+    times
 }
 
 /// (type, size) of each top-level box, checking the sizes cover the file.
@@ -418,14 +447,14 @@ fn disk_clip_is_byte_identical(codec: VideoCodec) {
     let video = fx.video.clone();
     let mp4 = |clip: &[Packet]| {
         let mut out = Vec::new();
-        write_mp4(&mut out, &Clip { video: &video, audio: &audio, packets: clip }).unwrap();
+        write_mp4(&mut out, &Clip { video: &video, audio: &audio, packets: clip, times: saved() }).unwrap();
         out
     };
     // Saving from the SSD streams each payload from the file (or the blocks
     // still in RAM) straight into the MP4.
     let streamed = |disk: &DiskRing| {
         let mut out = Vec::new();
-        disk.clip(HNS_PER_SECOND).write_mp4(&mut out, &video, &audio).unwrap();
+        disk.clip(HNS_PER_SECOND).write_mp4(&mut out, &video, &audio, saved()).unwrap();
         out
     };
     let mut compared = 0;
@@ -470,7 +499,7 @@ fn full_clip_decodes_identically(codec: VideoCodec) {
     let video = fx.video.clone();
     write_mp4(
         std::io::BufWriter::new(std::fs::File::create(&out).unwrap()),
-        &Clip { video: &video, audio: &audio, packets: &fx.packets },
+        &Clip { video: &video, audio: &audio, packets: &fx.packets, times: saved() },
     )
     .unwrap();
 
@@ -520,6 +549,8 @@ fn full_clip_decodes_identically(codec: VideoCodec) {
     assert!(streams.contains("avg_frame_rate=120/1"), "{streams}");
     assert!(streams.contains("handler_name=Mix") && streams.contains("handler_name=Mic"), "{streams}");
     assert_eq!(streams.matches("codec_name=aac").count(), 2, "{streams}");
+    // ffmpeg reads mvhd's and every mdhd's creation time: the save time.
+    assert_eq!(creation_times(&out), ["2026-12-13T12:00:00.000000Z"; 4], "format, then each stream");
 
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
@@ -541,7 +572,7 @@ fn ring_snapshot_clip_is_clean(codec: VideoCodec) {
     let video = fx.video.clone();
     write_mp4(
         std::fs::File::create(&out).unwrap(),
-        &Clip { video: &video, audio: &audio, packets: &clip_packets },
+        &Clip { video: &video, audio: &audio, packets: &clip_packets, times: saved() },
     )
     .unwrap();
 
@@ -600,7 +631,7 @@ fn recorder_full_source_decodes_identically(codec: VideoCodec) {
     let video = fx.video.clone();
     write_mp4(
         std::fs::File::create(&clip).unwrap(),
-        &Clip { video: &video, audio: &audio, packets: &fx.packets },
+        &Clip { video: &video, audio: &audio, packets: &fx.packets, times: saved() },
     )
     .unwrap();
     assert_eq!(packet_timing(&out), packet_timing(&clip));
@@ -610,6 +641,8 @@ fn recorder_full_source_decodes_identically(codec: VideoCodec) {
             .arg(f))
     };
     assert_eq!(streams(&out), streams(&clip));
+    // A recording is created when it started (an hour before it finished).
+    assert_eq!(creation_times(&out), ["2026-12-13T11:00:00.000000Z"; 4], "format, then each stream");
 
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
@@ -686,10 +719,14 @@ fn recorder_writes_moov_after_mdat(codec: VideoCodec) {
 }
 
 /// Live audio runs ~150 ms behind the video, so a clip's newest audio ends
-/// before its newest video. The video's edit list then ends with the audio:
-/// every sample stays in the file (B-frames past the cut still decode as
-/// references), and only the frames presented before the last audio sample
-/// are shown. A gap too big to be lag (the audio stalled) is left alone.
+/// before its newest video. The video's edit list then ends with the audio,
+/// and only the frames presented before the last audio sample ends are
+/// shown. The HEVC fixture has B-frames (samples out of presentation
+/// order): every sample stays in the file, as frames past the cut can be
+/// references for frames before it. AV1 samples are in presentation order
+/// (the fixture's hidden ALTREFs included), so the samples past the cut are
+/// left out of the file instead, and what is shown is the same. A gap too
+/// big to be lag (the audio stalled) is left alone.
 fn clip_ends_with_its_audio(codec: VideoCodec) {
     if !can_test(codec) {
         return;
@@ -701,7 +738,7 @@ fn clip_ends_with_its_audio(codec: VideoCodec) {
     let audio = tracks();
     let video = fx.video.clone();
 
-    for (lag, trimmed) in [(AUDIO_LAG, true), (HNS_PER_SECOND * 3 / 2, false)] {
+    for (lag, trimmed) in [(AUDIO_LAG, true), (HNS_PER_SECOND / 5, true), (HNS_PER_SECOND * 3 / 2, false)] {
         // The audio a live capture wouldn't have delivered yet.
         let packets: Vec<Packet> = fx
             .packets
@@ -711,14 +748,13 @@ fn clip_ends_with_its_audio(codec: VideoCodec) {
             .collect();
         let audio_end = packets.iter().filter(|p| p.stream != StreamId::Video).map(|p| p.pts + p.duration).max().unwrap();
         let out = fx.dir.join(format!("lag-{lag}.mp4"));
-        write_mp4(std::fs::File::create(&out).unwrap(), &Clip { video: &video, audio: &audio, packets: &packets })
-            .unwrap();
+        let clip = Clip { video: &video, audio: &audio, packets: &packets, times: saved() };
+        write_mp4(std::fs::File::create(&out).unwrap(), &clip).unwrap();
 
         let errs = decode_errors(&out);
         assert!(errs.is_empty(), "{errs}");
-        // Every sample is still in the file.
         let n_video = packets.iter().filter(|p| p.stream == StreamId::Video).count();
-        assert_eq!(probe_packets(&out, "v:0").len(), n_video);
+        let stored = probe_packets(&out, "v:0").len();
 
         let out_frames = video_frame_hashes(&out);
         assert_eq!(out_frames[..], src_frames[..out_frames.len()], "presented frames are the source's, in order");
@@ -736,7 +772,24 @@ fn clip_ends_with_its_audio(codec: VideoCodec) {
             for (_, dur) in &rows {
                 assert!((dur - rows[0].1).abs() < 0.01, "video and audio must end together: {rows:?}");
             }
+            if codec == VideoCodec::Av1 {
+                // Only the shown samples are in the file: mdat holds them
+                // and the audio, and nothing else.
+                assert_eq!(stored, expected, "the samples past the cut are left out");
+                let kept: u64 = packets
+                    .iter()
+                    .filter(|p| p.stream == StreamId::Video)
+                    .take(expected)
+                    .chain(packets.iter().filter(|p| matches!(p.stream, StreamId::Audio(0 | 2))))
+                    .map(|p| p.size() as u64)
+                    .sum();
+                let mdat = top_level_boxes(&out).into_iter().find(|(k, _)| k == "mdat").unwrap().1;
+                assert_eq!(mdat, 16 + kept);
+            } else {
+                assert_eq!(stored, n_video, "with B-frames every sample stays in the file");
+            }
         } else {
+            assert_eq!(stored, n_video);
             assert_eq!(out_frames.len(), n_video, "a stalled audio track must not cut the video");
         }
     }
@@ -846,14 +899,14 @@ fn tracks_follow_the_layout(codec: VideoCodec) {
     let video = fx.video.clone();
 
     let clip = fx.dir.join("clip.mp4");
-    write_mp4(std::fs::File::create(&clip).unwrap(), &Clip { video: &video, audio: &layout, packets: &packets })
-        .unwrap();
+    let layout_clip = Clip { video: &video, audio: &layout, packets: &packets, times: saved() };
+    write_mp4(std::fs::File::create(&clip).unwrap(), &layout_clip).unwrap();
     let recording = fx.dir.join("recording.mp4");
     let mut rec = Mp4Recorder::new(std::fs::File::create(&recording).unwrap(), fx.video.clone(), layout.clone()).unwrap();
     for p in live_order(&packets) {
         rec.push(&p).unwrap();
     }
-    rec.finish().unwrap();
+    rec.finish(recorded()).unwrap();
 
     for file in [&clip, &recording] {
         assert_eq!(names(file), ["Mix", "Game", "PC sounds", "Mic"], "{}", file.display());
@@ -911,19 +964,28 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     let recover = |part: &Path| {
         let journal = std::fs::read(&journal_path).unwrap();
         let mut file = std::fs::OpenOptions::new().read(true).write(true).open(part).unwrap();
-        let r = glean::mux::recover_recording(&mut file, &journal).unwrap().expect("video was kept");
+        let r = glean::mux::recover_recording(&mut file, &journal, recorded()).unwrap().expect("video was kept");
         file.set_len(r.len).unwrap();
         r
     };
     let r = recover(&part);
+    // Recovery takes its times from the caller, as finishing does.
+    assert_eq!(creation_times(&part)[0], "2026-12-13T11:00:00.000000Z");
     let errs = decode_errors(&part);
     assert!(errs.is_empty(), "{errs}");
     // The checkpoint flushed every sample before it, and the BufWriter may
-    // have written some after it; the journal lists only the former.
-    assert_eq!(probe_packets(&part, "v:0").len(), checkpointed_video, "every journaled sample is kept");
-    // Shown frames end with the audio, which lags (see
-    // `clip_ends_with_its_audio`), and are exactly the source's first ones.
+    // have written some after it; the journal lists only the former. Shown
+    // frames end with the audio, which lags (see `clip_ends_with_its_audio`),
+    // and are exactly the source's first ones.
+    let stored = probe_packets(&part, "v:0").len();
     let frames = video_frame_hashes(&part);
+    if codec == VideoCodec::Av1 {
+        // In presentation order: the samples hidden after the audio's end
+        // are left out of the tables (their bytes stay in mdat).
+        assert_eq!(stored, frames.len(), "only the shown samples are listed");
+    } else {
+        assert_eq!(stored, checkpointed_video, "every journaled sample is kept");
+    }
     assert!(frames.len() + 30 > checkpointed_video, "{} of {checkpointed_video}", frames.len());
     assert_eq!(frames[..], src_frames[..frames.len()]);
     let expected = checkpointed_video as f64 / 120.0;
@@ -981,7 +1043,7 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     std::mem::forget(rec);
     let journal = std::fs::read(&journal_path).unwrap();
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&empty).unwrap();
-    assert_eq!(glean::mux::recover_recording(&mut file, &journal).unwrap(), None);
+    assert_eq!(glean::mux::recover_recording(&mut file, &journal, recorded()).unwrap(), None);
 
     let _ = std::fs::remove_dir_all(&fx.dir);
 }

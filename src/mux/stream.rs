@@ -19,7 +19,8 @@ use anyhow::{Context, Result, bail, ensure};
 use super::aac::audio_specific_config;
 use super::journal::{self, Header, VIDEO_TRACK};
 use super::movie::{
-    MDAT_HEADER_LEN, PacketInfo, Track, audio_track, ftyp_box, mdat_header, moov_box, video_info, video_track,
+    MDAT_HEADER_LEN, MovieTimes, PacketInfo, Track, audio_track, drop_hidden_video_tail, ftyp_box, mdat_header,
+    moov_box, video_info, video_track,
 };
 use crate::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoParams};
 
@@ -149,10 +150,12 @@ impl<W: Write + Seek> Mp4Recorder<W> {
     }
 
     /// Writes `moov` at the end, patches the `mdat` size, returns the writer.
-    pub fn finish(mut self) -> Result<W> {
+    /// `times` go into `mvhd`, `tkhd` and `mdhd`: when the recording started
+    /// and when it finished.
+    pub fn finish(mut self, times: MovieTimes) -> Result<W> {
         ensure!(!self.broken, "an earlier write failed; the recording can't be finished");
         let tracks = build_tracks(&self.video_params, &self.video, &self.audio_params, &mut self.audio)?;
-        write_tail(&mut self.out, self.mdat_start, self.pos, &tracks)?;
+        write_tail(&mut self.out, self.mdat_start, self.pos, &tracks, times)?;
         Ok(self.out)
     }
 
@@ -226,6 +229,10 @@ impl<W: Write + Seek> Mp4Recorder<W> {
 }
 
 /// The sample tables for `moov`, built exactly as `write_mp4` builds them.
+/// Video samples left out of the tables (`drop_hidden_video_tail`) stay in
+/// `mdat`: their bytes are already on disk, between audio samples that
+/// arrived after them, so the tables match a clip's but the file is no
+/// smaller.
 pub(super) fn build_tracks(
     video_params: &VideoParams,
     video: &[PacketInfo],
@@ -243,14 +250,21 @@ pub(super) fn build_tracks(
         packets.sort_by_key(|p| p.pts);
         tracks.extend(audio_track(i, params, packets, clip_start)?);
     }
+    drop_hidden_video_tail(&mut tracks);
     Ok(tracks)
 }
 
 /// Writes `moov` at `mdat_end` and patches the `mdat` size. Returns where
 /// the file now ends.
-pub(super) fn write_tail<W: Write + Seek>(out: &mut W, mdat_start: u64, mdat_end: u64, tracks: &[Track]) -> Result<u64> {
+pub(super) fn write_tail<W: Write + Seek>(
+    out: &mut W,
+    mdat_start: u64,
+    mdat_end: u64,
+    tracks: &[Track],
+    times: MovieTimes,
+) -> Result<u64> {
     out.seek(SeekFrom::Start(mdat_end))?;
-    out.write_all(&moov_box(tracks))?;
+    out.write_all(&moov_box(tracks, times))?;
     let file_end = out.stream_position()?;
     out.seek(SeekFrom::Start(mdat_start))?;
     out.write_all(&mdat_header(mdat_end - mdat_start))?;
@@ -295,7 +309,7 @@ mod tests {
         // A non-keyframe is dropped, so there is still no video.
         rec.push(&Packet { stream: StreamId::Video, keyframe: false, ..audio_packet(10) }).unwrap();
         assert_eq!(rec.duration(), Duration::ZERO);
-        assert!(rec.finish().is_err());
+        assert!(rec.finish(MovieTimes::at(std::time::UNIX_EPOCH)).is_err());
     }
 
     #[test]

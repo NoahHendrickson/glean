@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::movie::{MDAT_HEADER_LEN, PacketInfo};
+use super::movie::{MDAT_HEADER_LEN, MovieTimes, PacketInfo};
 use super::stream::{build_tracks, write_tail};
 use crate::media::{AudioParams, HNS_PER_SECOND, VideoParams};
 
@@ -73,10 +73,19 @@ fn parse_record(r: &[u8; RECORD_LEN]) -> (u8, PacketInfo) {
 /// them, and writes `moov` and the `mdat` size as `finish` would have.
 /// Video is in decode order, so any prefix of it decodes.
 ///
+/// `times` go into `mvhd`, `tkhd` and `mdhd`. The journal records sample
+/// times on the capture clock only, so the caller supplies them (see
+/// `platform::recording`, which uses the file's own creation and last-write
+/// times: when the recording started and when it was cut short).
+///
 /// Returns `None` if no video reached the file (there is nothing worth
 /// keeping). Otherwise the caller must cut the file to `Recovered::len`:
 /// bytes from a sample that was only partly written can follow `moov`.
-pub fn recover_recording<F: Read + Write + Seek>(file: &mut F, journal: &[u8]) -> Result<Option<Recovered>> {
+pub fn recover_recording<F: Read + Write + Seek>(
+    file: &mut F,
+    journal: &[u8],
+    times: MovieTimes,
+) -> Result<Option<Recovered>> {
     ensure!(journal.len() >= 8 && &journal[..4] == MAGIC, "not a recording journal");
     let header_len = u32::from_le_bytes(journal[4..8].try_into().expect("4 bytes")) as usize;
     let records_at = 8usize.checked_add(header_len).filter(|&e| e <= journal.len()).context("journal header cut short")?;
@@ -116,7 +125,7 @@ pub fn recover_recording<F: Read + Write + Seek>(file: &mut F, journal: &[u8]) -
     let start = video.iter().map(|p| p.pts).min().unwrap_or(0);
     let end = video.iter().map(|p| p.pts + p.duration).max().unwrap_or(start);
     let tracks = build_tracks(&header.video, &video, &header.audio, &mut audio)?;
-    let len = write_tail(file, header.mdat_start, data_end, &tracks)?;
+    let len = write_tail(file, header.mdat_start, data_end, &tracks, times)?;
     let duration = Duration::from_nanos((end - start).max(0) as u64 * (1_000_000_000 / HNS_PER_SECOND as u64));
     Ok(Some(Recovered { duration, len }))
 }
