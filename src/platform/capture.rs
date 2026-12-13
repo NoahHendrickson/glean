@@ -29,6 +29,10 @@ use windows::core::{BOOL, Interface, PCWSTR, factory};
 
 use crate::holds::Drain;
 
+/// The minimum time between captured frames asked of Windows, in 100 ns
+/// units: 1 ms, which is every frame on any monitor.
+const EVERY_FRAME_HNS: i64 = 10_000;
+
 pub struct Capture {
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
@@ -103,13 +107,17 @@ impl Capture {
         // Windows 11 24H2 have no such setting and refuse the call; nothing
         // changes there.
         //
+        // The interval is 1 ms, shorter than any monitor's refresh, and not
+        // 0: early 24H2 builds ignore a 0 unless a longer interval was set
+        // first, and stay at 60 a second.
+        //
         // A limit matched to the recording rate was tried (one frame per
         // recorded frame on a monitor twice as fast). Windows did not hold it
-        // evenly, and frames then arrived only once per encoder tick, so
-        // whenever the two lined up frames were missed in bursts. With every
-        // frame in the pool a tick always finds the newest one.
+        // evenly, and with frames arriving roughly once per encoder tick,
+        // some were missed in bursts when the two lined up. With every frame
+        // delivered, a tick takes the newest one in the pool.
         let refresh = refresh_hz(monitor);
-        match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: 0 }) {
+        match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: EVERY_FRAME_HNS }) {
             Ok(()) => log::info!("capture: {refresh} Hz monitor, taking every frame"),
             Err(e) => log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})"),
         }

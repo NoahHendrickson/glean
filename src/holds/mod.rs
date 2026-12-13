@@ -17,7 +17,9 @@
 //!   was captured in between, which may be the screen not updating (the
 //!   game's or the compositor's gap) or capture not delivering one.
 //! - whether a tick next to it took more than one frame from the pool, so
-//!   that a frame was thrown away (a repeat-then-skip: a phase problem).
+//!   that a frame was thrown away. On a monitor faster than the recording
+//!   that is routine and says little; on one at the recording rate it is a
+//!   repeat-then-skip, the tick landing on the frame arrivals.
 //!
 //! A hold where the video loop itself ran late is counted on its own:
 //! overdue ticks run back to back, the first takes every queued frame and the
