@@ -1408,7 +1408,9 @@ fn drop_shadow(t: &Target, r: Rect, radius: f32, shadows: &[Shadow]) {
     // its alpha, less than a grey level.
     let reach = shadows.iter().map(|s| 1.5 * s.blur + s.dy.abs()).fold(0.0, f32::max);
     let area = r.outset(reach);
-    let mut key = vec![r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits(), radius.to_bits()];
+    // By size, not position: a tooltip's anchor scrolls with the Settings
+    // tab, and the same image is drawn where it is now.
+    let mut key = vec![r.w.to_bits(), r.h.to_bits(), radius.to_bits()];
     key.extend(shadows.iter().flat_map(|s| [s.dy.to_bits(), s.blur.to_bits(), s.alpha.to_bits()]));
     t.shadow_image(&key, area, |grid| {
         let (w, h) = (grid.w as usize, grid.h as usize);
@@ -1431,11 +1433,20 @@ fn drop_shadow(t: &Target, r: Rect, radius: f32, shadows: &[Shadow]) {
                 }
             } else {
                 // Tighter than the corners: the falloff across the rounded
-                // edge, by distance from it.
+                // edge, by distance from it. Past three standard
+                // deviations it is flat (under 0.2% of its alpha off), so
+                // only that band needs the error function.
                 for j in 0..h {
                     for i in 0..w {
                         let d = rounded_distance(moved, radius, center(i, grid.x), center(j, grid.y));
-                        clear[j * w + i] *= 1.0 - s.alpha * phi(-d / sigma);
+                        let a = if d > 3.0 * sigma {
+                            continue;
+                        } else if d < -3.0 * sigma {
+                            s.alpha
+                        } else {
+                            s.alpha * phi(-d / sigma)
+                        };
+                        clear[j * w + i] *= 1.0 - a;
                     }
                 }
             }

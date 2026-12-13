@@ -652,9 +652,11 @@ impl Target {
     }
 
     /// Draws a black image over `area`, made once by `make` and then
-    /// cached by `key` (with the scale added): `make` gets the device pixels
-    /// of `area` (widened to whole pixels, so the image is drawn without
-    /// resampling) and returns each one's alpha, row by row.
+    /// cached by `key`: `make` gets the device pixels of `area` (widened to
+    /// whole pixels, so the image is drawn without resampling) and returns
+    /// each one's alpha, row by row. The cache adds the scale and where
+    /// `area` falls within a pixel, so a key that leaves out the position
+    /// reuses the image wherever `area` moves by whole pixels.
     pub fn shadow_image(&self, key: &[u32], area: Rect, make: impl FnOnce(&PixelGrid) -> Vec<u8>) {
         let (mut dpi, mut dpi_y) = (0.0, 0.0);
         unsafe { self.rt.GetDpi(&mut dpi, &mut dpi_y) };
@@ -666,7 +668,9 @@ impl Target {
         let (x1, y1) = ((area.right() * scale).ceil(), (area.bottom() * scale).ceil());
         let grid = PixelGrid { w: (x1 - x0) as u32, h: (y1 - y0) as u32, x: x0 / scale, y: y0 / scale, px: 1.0 / scale };
         let mut key = key.to_vec();
-        key.push(dpi.to_bits());
+        // Within a 64th of a pixel: far below anything visible.
+        let offset = |v: f32| ((v * scale).rem_euclid(1.0) * 64.0).round() as u32;
+        key.extend([dpi.to_bits(), offset(area.x), offset(area.y)]);
         let mut cache = self.shadows.borrow_mut();
         if !cache.contains_key(&key) {
             let alpha = make(&grid);
