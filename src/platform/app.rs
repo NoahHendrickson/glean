@@ -34,7 +34,7 @@ use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::health::{Counter, Counts};
 use crate::media::{AudioParams, HNS_PER_SECOND};
-use crate::mux::mp4_duration;
+use crate::mux::{MovieTimes, mp4_duration};
 use crate::replay::{ReplayBuffer, write_clip};
 use crate::update::UpdateState;
 
@@ -634,7 +634,9 @@ impl App {
                 // the buffer. Capture keeps running. A read that races an
                 // overwrite starts the file over (`File::create` truncates).
                 let video = || shared.video.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                let out = write_clip(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, || {
+                // The MP4's creation time: when it is saved.
+                let times = MovieTimes::at(SystemTime::now());
+                let out = write_clip(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, times, || {
                     let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
                     Ok(std::io::BufWriter::with_capacity(8 << 20, file))
                 })?;
