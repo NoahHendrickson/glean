@@ -51,7 +51,7 @@ async function analyzeRun(runDir, sceneData) {
     const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
     const player = clip.readPlayer(runDir);
     const scenario = run.scenario;
-    const health = measure.sourceHealth(player, scenario.expectFps);
+    const health = measure.sourceHealth(player, scenario.expectFps, run.inFront);
     const problems = [...health.problems];
     const metrics = {};
     const details = { mode: run.mode, title: scenario.title || scenario.name };

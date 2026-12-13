@@ -256,6 +256,9 @@ node bench/bench.cjs table bench\results\<flat-150> bench\results\<flat-300> ben
   different settings are never judged against each other.
 - `--replay-only` is the short pass: no recording-off run and no start/stop
   recording, about 45 seconds on screen. It has no cost-over-off numbers.
+  Check each pass says it is usable before the next: passes scripted
+  straight after one another have lost the foreground (see the limits
+  at the end).
 - A run on settings of its own is measured and not compared with the
   baseline (give `--baseline <file>` to compare it with one of its own).
 - `table` prints the runs side by side with their second-by-second bit
@@ -340,6 +343,16 @@ trusted. Kept clips have the microphone on their second sound track.
   are written and checked only offline: `--suite pace120`, `--recorder
   nvidia`, and `--set` against a build that has rate-control settings.
   Expect the first run of each to need a look.
+- **Passes run straight after one another from a script can come out "not
+  usable".** In a set of seven `--replay-only` passes on 2026-12-13, the
+  first was fine and the other six never became the foreground window,
+  though the scene was on top and uncovered for the whole run. Three full
+  passes run a few minutes apart were all fine. Why is not known yet. A
+  pass that loses the foreground now names the window that had it, in the
+  log and in the report. A window that is not in the foreground may be
+  shown to the screen differently, so the pass is thrown out rather than
+  trusted: the one foreground pass in that set held 102.7 unique frames a
+  second where the six others held 117 to 120.
 
 - The benchmark records the desktop compositor's view of a full-screen
   window, as glean does for a borderless game. It does not reproduce a

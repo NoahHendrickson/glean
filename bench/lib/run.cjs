@@ -10,7 +10,7 @@
 // A glean that was already running is closed for the pass and started
 // again afterwards.
 
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -101,6 +101,20 @@ function requireTools() {
 
 function playerInfo(player) {
     return JSON.parse(execFileSync(player, ['info'], { encoding: 'utf8', windowsHide: true }));
+}
+
+// The window that is in front right now: { title, class, pid }, or null
+// if it can't be found out. Asked without holding up the run.
+function foregroundWindow(player) {
+    return new Promise(resolve => {
+        execFile(player, ['info'], { encoding: 'utf8', windowsHide: true }, (error, out) => {
+            try {
+                resolve(JSON.parse(out).foreground);
+            } catch {
+                resolve(null);
+            }
+        });
+    });
 }
 
 // Everything a pass needs to know: the scene, the built source, the PC,
@@ -247,6 +261,7 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
     const recorder = recorders.create(kind, ctx, options);
     const { marks, seconds } = timeline(scenario, recorder, ctx.profile);
     let clips = {};
+    let inFront = null;
     let gpu = null;
     let sampler = null;
     running = { recorder, runDir };
@@ -295,12 +310,25 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
         sampler = spawn(ctx.player, sampleArgs, { windowsHide: true, stdio: 'ignore' });
 
         const save = marks.find(mark => mark.name === 'save');
+        let asked = false;
         player = spawn(ctx.player, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         let errors = '';
         player.stderr.on('data', chunk => { errors += chunk; });
-        // The source prints a line a second, starting with its clock.
+        // The source prints a line a second: its clock, presents so far,
+        // rate, whether it is the foreground window, whether it is uncovered.
         createInterface({ input: player.stdout }).on('line', line => {
-            if (save && Number(line.split(',')[0]) >= save.at) recorder.saveDue();
+            const [clock, , , foreground] = line.split(',');
+            if (save && Number(clock) >= save.at) recorder.saveDue();
+            // A source that isn't the foreground window makes the run
+            // unusable. The first time, find out which window is, so
+            // that the report can name it.
+            if (foreground === '0' && !asked) {
+                asked = true;
+                foregroundWindow(ctx.player).then(found => {
+                    inFront = found;
+                    if (found) log(`  the source is not the foreground window; "${found.title}" is (a ${found.class} window of process ${found.pid})`);
+                });
+            }
         });
         const code = await new Promise(resolve => player.on('close', resolve));
         if (overPower !== null) {
@@ -320,7 +348,7 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
         running = null;
     }
     fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
-        mode: recorder.kind, scenario, profile: ctx.profile, clips, recorder: recorder.name ? { name: recorder.name, version: recorder.version || null } : null,
+        mode: recorder.kind, scenario, profile: ctx.profile, clips, inFront, recorder: recorder.name ? { name: recorder.name, version: recorder.version || null } : null,
     }, null, 2));
     return runDir;
 }

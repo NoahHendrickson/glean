@@ -350,15 +350,17 @@ function cost(runDir, player, recorderName) {
 // Was the source in front and uncovered for the whole run, and for how
 // many seconds was it 2% or more off its rate? The first is about the PC.
 // The second is too when nothing is recording, and about the recorder
-// when something is, so the caller decides what it means.
-function sourceHealth(player, expectedFps) {
+// when something is, so the caller decides what it means. `inFront` is
+// the window the runner found in front of the source, if it lost its place.
+function sourceHealth(player, expectedFps, inFront = null) {
     const seconds = player.info.seconds.filter(second => second.t > 3);
     const problems = [];
     if (player.info.exit !== 0) problems.push(`the source exited with code ${player.info.exit}`);
     const hidden = seconds.filter(second => !second.uncovered).length;
     const background = seconds.filter(second => !second.foreground).length;
     if (hidden) problems.push(`another window covered the source for ${hidden} s`);
-    if (background) problems.push(`the source was not the foreground window for ${background} s`);
+    const holder = inFront ? ` ("${inFront.title}" was, a ${inFront.class} window of process ${inFront.pid})` : '';
+    if (background) problems.push(`the source was not the foreground window for ${background} s${holder}`);
     if (player.info.occludedPresents) problems.push(`${player.info.occludedPresents} presents were occluded`);
     for (const event of player.info.events) {
         if (!event.fired) problems.push(`the ${event.name} event never fired`);
