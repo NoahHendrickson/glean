@@ -173,52 +173,46 @@ async function assertQuiet(ctx, options) {
 
 // ---- taking the PC over, and handing it back -----------------------------------
 
-// Frees the display and the encoder. Returns what to put back afterwards.
-async function takeOver(ctx, options, log) {
-    const undo = [];
-    try {
-        const gleans = recorders.runningGleans();
-        if (gleans.length && recorders.ownerRecording()) throw new Refusal('glean is recording right now. Stop the recording first.');
-        for (const glean of gleans) {
-            if (!glean.path) throw new Refusal(`A glean is running that this account can't start again afterwards (process ${glean.pid}; running as administrator?). Close it and run again.`);
-            log(`closing the running glean (process ${glean.pid}); its unsaved replay buffer is discarded`);
-            await recorders.closeGlean(ctx.player, glean.pid);
-            undo.push(async () => {
-                const pid = await recorders.startGlean(glean.path);
-                log(`started ${glean.path} again (process ${pid})`);
-            });
-        }
-        const idle = async () => {
-            for (let i = 0; i < 20; i++) {
-                if (nvidia.encoderSessions(ctx.gpuIndex) === 0) return true;
-                await sleep(250);
-            }
-            return false;
-        };
-        if (!(await idle())) {
-            let replay = false;
-            try { replay = await nvidia.instantReplayEnabled(); } catch { /* no agent to ask */ }
-            if (!replay) {
-                const holders = await nvidia.encoderProcesses(ctx.gpuIndex);
-                throw new Refusal(`Another program is using the video encoder${holders.length ? `: ${nvidia.describeProcesses(holders)}` : ''}. Close it and run again.`);
-            }
-            if (!options.pauseNvidia && options.recorder !== 'nvidia') {
-                throw new Refusal('NVIDIA Instant Replay is on and would be measured along with the recorder. ' +
-                    'Turn it off, or pass --pause-nvidia to switch it off for the run and back on afterwards (its unsaved replay is discarded).');
-            }
-            log('switching NVIDIA Instant Replay off for the run');
-            await nvidia.setInstantReplay(false);
-            undo.push(async () => {
-                await nvidia.setInstantReplay(true);
-                log('switched NVIDIA Instant Replay back on');
-            });
-            if (!(await idle())) throw new Refusal('A video encoder session stayed open after Instant Replay was switched off.');
-        }
-    } catch (error) {
-        await restore(undo, log);
-        throw error;
+// Frees the display and the encoder. Adds to `undo` what to put back
+// afterwards, which the caller does whether this succeeds or not.
+async function takeOver(ctx, options, log, undo) {
+    const gleans = recorders.runningGleans();
+    if (gleans.length && recorders.ownerRecording()) throw new Refusal('glean is recording right now. Stop the recording first.');
+    for (const glean of gleans) {
+        if (!glean.path) throw new Refusal(`A glean is running that this account can't start again afterwards (process ${glean.pid}; running as administrator?). Close it and run again.`);
+        log(`closing the running glean (process ${glean.pid}); its unsaved replay buffer is discarded`);
+        await recorders.closeGlean(ctx.player, glean.pid);
+        undo.push(async () => {
+            const pid = await recorders.startGlean(glean.path);
+            log(`started ${glean.path} again (process ${pid})`);
+        });
     }
-    return undo;
+    const idle = async () => {
+        for (let i = 0; i < 20; i++) {
+            if (nvidia.encoderSessions(ctx.gpuIndex) === 0) return true;
+            await sleep(250);
+        }
+        return false;
+    };
+    if (!(await idle())) {
+        let replay = false;
+        try { replay = await nvidia.instantReplayEnabled(); } catch { /* no agent to ask */ }
+        if (!replay) {
+            const holders = await nvidia.encoderProcesses(ctx.gpuIndex);
+            throw new Refusal(`Another program is using the video encoder${holders.length ? `: ${nvidia.describeProcesses(holders)}` : ''}. Close it and run again.`);
+        }
+        if (!options.pauseNvidia && options.recorder !== 'nvidia') {
+            throw new Refusal('NVIDIA Instant Replay is on and would be measured along with the recorder. ' +
+                'Turn it off, or pass --pause-nvidia to switch it off for the run and back on afterwards (its unsaved replay is discarded).');
+        }
+        log('switching NVIDIA Instant Replay off for the run');
+        await nvidia.setInstantReplay(false);
+        undo.push(async () => {
+            await nvidia.setInstantReplay(true);
+            log('switched NVIDIA Instant Replay back on');
+        });
+        if (!(await idle())) throw new Refusal('A video encoder session stayed open after Instant Replay was switched off.');
+    }
 }
 
 async function restore(undo, log) {
@@ -237,19 +231,37 @@ let running = null;
 
 // Runs `body` with the display and the encoder taken over, and hands the
 // PC back afterwards whatever happens.
+//
+// Ctrl+C, pressed once or more, stops the recorder under test and hands
+// the PC back before the benchmark exits. Pressed while the PC is being
+// taken over, it waits for the step under way, so that a glean being
+// closed is not left closed. The PC is handed back once, by whichever
+// path gets there first: two would start the owner's glean twice.
 async function session(ctx, options, log, body) {
-    const undo = await takeOver(ctx, options, log);
-    const interrupted = () => {
+    const undo = [];
+    let handingBack = null;
+    const handBack = () => (handingBack = handingBack || restore(undo, log));
+    let takingOver = true;
+    let interrupted = false;
+    const interrupt = () => {
+        if (interrupted) return;
+        interrupted = true;
+        log('interrupted: handing the PC back before exiting');
+        if (takingOver) return;
         const stopped = running ? running.recorder.stop(running.runDir).catch(() => { }) : Promise.resolve();
-        stopped.then(() => restore(undo, log)).finally(() => process.exit(130));
+        stopped.then(handBack).finally(() => process.exit(130));
     };
-    process.once('SIGINT', interrupted);
+    process.on('SIGINT', interrupt);
     try {
+        await takeOver(ctx, options, log, undo);
+        takingOver = false;
+        if (interrupted) throw new Refusal('Stopped: interrupted from the keyboard before anything was measured.');
         await assertQuiet(ctx, options);
         return await body();
     } finally {
-        process.removeListener('SIGINT', interrupted);
-        await restore(undo, log);
+        takingOver = false;
+        await handBack();
+        process.removeListener('SIGINT', interrupt);
     }
 }
 
@@ -320,9 +332,10 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
             const [clock, , , foreground] = line.split(',');
             if (save && Number(clock) >= save.at) recorder.saveDue();
             // A source that isn't the foreground window makes the run
-            // unusable. The first time, find out which window is, so
-            // that the report can name it.
-            if (foreground === '0' && !asked) {
+            // unusable. The first time in a second that is judged (the
+            // source may still be taking its place before that), find
+            // out which window is, so that the report can name it.
+            if (foreground === '0' && Number(clock) > 3 && !asked) {
                 asked = true;
                 foregroundWindow(ctx.player).then(found => {
                     inFront = found;
@@ -361,6 +374,7 @@ async function run(ctx, scenario, kind, passDir, options, log) {
     await runOnce(ctx, scenario, kind, dir, options, log);
     const health = measure.sourceHealth(clip.readPlayer(dir), scenario.expectFps);
     if (health.problems.length) log(`  not usable: ${health.problems.join('; ')}`);
+    if (health.undelivered.length) log(`  the recorder's window refused the ${health.undelivered.join(', ')} command`);
     if (health.missedSeconds) log(`  the source missed ${scenario.expectFps} fps in ${health.missedSeconds} s`);
     return dir;
 }

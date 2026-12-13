@@ -105,6 +105,11 @@ function agent(tool, args) {
         const send = (method, params, id) => server.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
         const timeout = setTimeout(() => { server.kill(); reject(new Error('The NVIDIA app did not answer')); }, 20000);
         server.on('error', reject);
+        // An agent that exits early breaks the pipe under these writes; that
+        // would end Node mid-run. Its exit is what gets reported (after an
+        // answer, the rejection below does nothing).
+        server.stdin.on('error', () => { });
+        server.on('close', () => { clearTimeout(timeout); reject(new Error('The NVIDIA app\'s agent exited without answering')); });
         createInterface({ input: server.stdout }).on('line', line => {
             let reply;
             try { reply = JSON.parse(line); } catch { return; }

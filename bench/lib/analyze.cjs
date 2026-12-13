@@ -74,6 +74,8 @@ async function analyzeRun(runDir, sceneData) {
     }
     // With the recorder running they are the recorder's, and are judged.
     put('cost', { ...spent, sourceMissedSeconds: health.missedSeconds });
+    // Its window refused these commands; the clips they ask for are judged below.
+    if (health.undelivered.length) details.undelivered = health.undelivered;
 
     const base = { player, sceneData, expectedStep: scenario.expectedStep };
     // A clip that is missing or can't be read is a result (not playable),

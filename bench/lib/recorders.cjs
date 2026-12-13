@@ -221,6 +221,9 @@ function glean(ctx) {
                     detached: true, stdio: 'ignore', cwd: path.dirname(ctx.target.path),
                     env: { ...process.env, APPDATA: roaming, LOCALAPPDATA: local },
                 });
+                // A file Windows won't run (--glean names any file) would
+                // otherwise end Node before the PC is handed back.
+                child.on('error', () => { /* it could not be started: seen below as not alive */ });
                 child.unref();
                 pid = child.pid;
                 // From here on, any way out that is not success ends the

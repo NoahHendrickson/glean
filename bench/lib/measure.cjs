@@ -352,6 +352,9 @@ function cost(runDir, player, recorderName) {
 // The second is too when nothing is recording, and about the recorder
 // when something is, so the caller decides what it means. `inFront` is
 // the window the runner found in front of the source, if it lost its place.
+// A tray command the recorder's window refused is the recorder's doing
+// (it had exited, or stopped reading its messages), so it is listed in
+// `undelivered` and not as a problem: the clip that never came is judged.
 function sourceHealth(player, expectedFps, inFront = null) {
     const seconds = player.info.seconds.filter(second => second.t > 3);
     const problems = [];
@@ -362,12 +365,13 @@ function sourceHealth(player, expectedFps, inFront = null) {
     const holder = inFront ? ` ("${inFront.title}" was, a ${inFront.class} window of process ${inFront.pid})` : '';
     if (background) problems.push(`the source was not the foreground window for ${background} s${holder}`);
     if (player.info.occludedPresents) problems.push(`${player.info.occludedPresents} presents were occluded`);
+    const undelivered = [];
     for (const event of player.info.events) {
         if (!event.fired) problems.push(`the ${event.name} event never fired`);
-        else if (event.command && !event.posted) problems.push(`the ${event.name} command was not delivered`);
+        else if (event.command && !event.posted) undelivered.push(event.name);
     }
     const missedSeconds = expectedFps ? seconds.filter(second => Math.abs(second.fps - expectedFps) > expectedFps * 0.02).length : 0;
-    return { problems, missedSeconds, seconds: seconds.length };
+    return { problems, undelivered, missedSeconds, seconds: seconds.length };
 }
 
 module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, sampleHeader, CLICK_RATE, CLICK_SAMPLES };

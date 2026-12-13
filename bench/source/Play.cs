@@ -431,13 +431,21 @@ static partial class Program
                 second.Uncovered = Uncovered(screen.Window, scene.Width, scene.Height);
                 log.Seconds.Add(second);
                 // Not in front, or pushed out of it, in the first seconds,
-                // before anything is measured: take the place again.
-                if (!second.Foreground && after < 3.0) TakeForeground(screen.Window, true);
+                // before anything is measured: take the place again. That
+                // can hold presents up for half a second, so the next
+                // second's rate is counted from when it is done: the second
+                // after a retry at 2 s is past 3 s, where the rate is judged.
+                long counted = shown;
+                if (!second.Foreground && after < 3.0)
+                {
+                    TakeForeground(screen.Window, true);
+                    counted = Stopwatch.GetTimestamp();
+                }
                 // The runner reads these lines as they come: clock, presents, rate, in front, uncovered.
                 Console.WriteLine(second.T.ToString("F3", Inv) + "," + second.Presents + "," + second.Fps.ToString("F2", Inv) + "," +
                     (second.Foreground ? 1 : 0) + "," + (second.Uncovered ? 1 : 0));
                 Console.Out.Flush();
-                lastSecond = shown;
+                lastSecond = counted;
                 lastSecondPresents = presents;
             }
         }
