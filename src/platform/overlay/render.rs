@@ -6,24 +6,26 @@
 //! reports `D2DERR_RECREATE_TARGET`, which happens after a driver update,
 //! a GPU reset or a remote-desktop switch.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_BITMAP_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
-    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
@@ -38,6 +40,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, w};
 
+use super::shadow::{self, PixelGrid, Shadow};
 use super::theme::{Align, Color, Font, HALO, HALO_BLUR, PANEL, Rect, Weight};
 use crate::icons::{Icon, Seg};
 
@@ -232,7 +235,12 @@ pub enum EndResult {
 
 /// The render target and the brushes and shapes everything is drawn with.
 pub struct Target {
-    pub rt: ID2D1HwndRenderTarget,
+    /// Everything draws through the base interface, so the same code can
+    /// draw into an offscreen bitmap (the screenshot test in `shots.rs`).
+    pub rt: ID2D1RenderTarget,
+    /// The window's target, for the calls only it has (`Resize`). None
+    /// offscreen.
+    hwnd_rt: Option<ID2D1HwndRenderTarget>,
     brush: ID2D1SolidColorBrush,
     /// The dark fade at the bottom of a clip thumbnail, positioned per use.
     fade: Option<ID2D1LinearGradientBrush>,
@@ -240,7 +248,14 @@ pub struct Target {
     round: Option<ID2D1StrokeStyle>,
     /// Each `Icon`'s path, in its 24 x 24 box, indexed by the icon.
     icons: Vec<Option<ID2D1PathGeometry>>,
+    /// Shadow images (see `drop_shadow`). Made from this target, so they
+    /// go with it on a device loss.
+    shadows: RefCell<HashMap<Vec<u32>, ID2D1Bitmap>>,
 }
+
+/// Shadow images kept at once; more is a sign of many tooltip sizes, and
+/// the cache starts over.
+const MAX_SHADOWS: usize = 16;
 
 pub struct Renderer {
     factory: ID2D1Factory,
@@ -266,9 +281,9 @@ impl Renderer {
 
     /// The client area changed size (in pixels).
     pub fn resize(&mut self, width: u32, height: u32) {
-        if let Some(t) = &self.target {
+        if let Some(hwnd_rt) = self.target.as_ref().and_then(|t| t.hwnd_rt.as_ref()) {
             let size = D2D_SIZE_U { width, height };
-            if unsafe { t.rt.Resize(&size) }.is_err() {
+            if unsafe { hwnd_rt.Resize(&size) }.is_err() {
                 // Resize failures are rare; recreating at the new size is
                 // always valid.
                 self.target = None;
@@ -294,14 +309,7 @@ impl Renderer {
                 }
             }
         }
-        let t = self.target.as_ref()?;
-        unsafe {
-            t.rt.BeginDraw();
-            // Grayscale rather than ClearType: no colour fringes on the
-            // dark panel, and text over thumbnails and fills looks the same.
-            t.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            t.rt.Clear(Some(&color(PANEL)));
-        }
+        self.target.as_ref()?.begin();
         Some(fresh)
     }
 
@@ -346,28 +354,43 @@ impl Renderer {
             // Never wait for vblank: this runs on the tray's UI thread.
             presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
-        let rt = unsafe { self.factory.CreateHwndRenderTarget(&props, &hwnd_props) }
+        let hwnd_rt = unsafe { self.factory.CreateHwndRenderTarget(&props, &hwnd_props) }
             .context("CreateHwndRenderTarget")?;
-        let brush = unsafe { rt.CreateSolidColorBrush(&color(Color::white(1.0)), None) }
-            .context("CreateSolidColorBrush")?;
-        // The rest is decoration: the panel still works without it.
-        let fade = fade_brush(&rt).map_err(|e| log::debug!("overlay: fade brush: {e}")).ok();
-        let round = round_stroke(&self.factory).map_err(|e| log::debug!("overlay: stroke style: {e}")).ok();
-        let icons = Icon::ALL
-            .iter()
-            .map(|&icon| {
-                path_geometry(&self.factory, &icon.segments(), icon.filled())
-                    .map_err(|e| log::debug!("overlay: {icon:?} icon: {e}"))
-                    .ok()
-            })
-            .collect();
-        Ok(Target { rt, brush, fade, round, icons })
+        Target::new(&self.factory, hwnd_rt.cast()?, Some(hwnd_rt))
+    }
+
+    /// A software target drawing into a new `width` x `height` pixel WIC
+    /// bitmap at this renderer's DPI, for the screenshot test. No window
+    /// and no GPU.
+    #[cfg(test)]
+    pub fn offscreen(
+        &self,
+        wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+        width: u32,
+        height: u32,
+    ) -> Result<(Target, windows::Win32::Graphics::Imaging::IWICBitmap)> {
+        use windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad};
+        let bitmap = unsafe { wic.CreateBitmap(width, height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad) }?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let rt = unsafe { self.factory.CreateWicBitmapRenderTarget(&bitmap, &props) }?;
+        Ok((Target::new(&self.factory, rt, None)?, bitmap))
     }
 }
 
 /// Black at 88% at the start point, 60% at 55%, clear at the end point
 /// (Clipster's `.vinfo` gradient). Interpolated in sRGB, like CSS.
-fn fade_brush(rt: &ID2D1HwndRenderTarget) -> windows::core::Result<ID2D1LinearGradientBrush> {
+fn fade_brush(rt: &ID2D1RenderTarget) -> windows::core::Result<ID2D1LinearGradientBrush> {
     let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP { position, color: color(Color::black(a)) };
     let stops = [stop(0.0, 0.88), stop(0.55, 0.6), stop(1.0, 0.0)];
     unsafe {
@@ -454,6 +477,36 @@ fn ellipse(x: f32, y: f32, r: f32) -> D2D1_ELLIPSE {
     e.point.x = x;
     e.point.y = y;
     e
+}
+
+impl Target {
+    fn new(factory: &ID2D1Factory, rt: ID2D1RenderTarget, hwnd_rt: Option<ID2D1HwndRenderTarget>) -> Result<Self> {
+        let brush = unsafe { rt.CreateSolidColorBrush(&color(Color::white(1.0)), None) }
+            .context("CreateSolidColorBrush")?;
+        // The rest is decoration: the panel still works without it.
+        let fade = fade_brush(&rt).map_err(|e| log::debug!("overlay: fade brush: {e}")).ok();
+        let round = round_stroke(factory).map_err(|e| log::debug!("overlay: stroke style: {e}")).ok();
+        let icons = Icon::ALL
+            .iter()
+            .map(|&icon| {
+                path_geometry(factory, &icon.segments(), icon.filled())
+                    .map_err(|e| log::debug!("overlay: {icon:?} icon: {e}"))
+                    .ok()
+            })
+            .collect();
+        Ok(Target { rt, hwnd_rt, brush, fade, round, icons, shadows: RefCell::default() })
+    }
+
+    /// Starts a frame: the panel colour everywhere.
+    pub fn begin(&self) {
+        unsafe {
+            self.rt.BeginDraw();
+            // Grayscale rather than ClearType: no colour fringes on the
+            // dark panel, and text over thumbnails and fills looks the same.
+            self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.rt.Clear(Some(&color(PANEL)));
+        }
+    }
 }
 
 /// Drawing primitives, valid between `Renderer::begin` and `Renderer::end`.
@@ -586,6 +639,58 @@ impl Target {
         brush_props.transform.m32 = dy;
         if let Ok(brush) = unsafe { self.rt.CreateBitmapBrush(bitmap, Some(&bitmap_props), Some(&brush_props)) } {
             unsafe { self.rt.FillRoundedRectangle(&rounded(r, radius), &brush) };
+        }
+    }
+
+    /// Draws `shadows` under the rounded rectangle `r`. No blur effect: the
+    /// blurred shape is worked out per device pixel (`shadow::alpha`) into
+    /// an image that is cached, so a list's shadow is computed once when it
+    /// opens and then costs one bitmap draw per frame. The image covers
+    /// whole device pixels, so it is drawn without resampling.
+    pub fn drop_shadow(&self, r: Rect, radius: f32, shadows: &[Shadow]) {
+        let (mut dpi, mut dpi_y) = (0.0, 0.0);
+        unsafe { self.rt.GetDpi(&mut dpi, &mut dpi_y) };
+        let scale = dpi / 96.0;
+        let area = r.outset(shadow::reach(shadows));
+        if !scale.is_finite() || scale <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let (x0, y0) = ((area.x * scale).floor(), (area.y * scale).floor());
+        let (x1, y1) = ((area.right() * scale).ceil(), (area.bottom() * scale).ceil());
+        let grid = PixelGrid { w: (x1 - x0) as u32, h: (y1 - y0) as u32, x: x0 / scale, y: y0 / scale, px: 1.0 / scale };
+        // Everything the image depends on but the position: a tooltip's
+        // anchor scrolls with the Settings tab, and the same image is drawn
+        // where it is now. What the position changes is where the area
+        // falls within a pixel, kept to a 64th of one: far below anything
+        // visible.
+        let offset = |v: f32| ((v * scale).rem_euclid(1.0) * 64.0).round() as u32;
+        let mut key = vec![r.w.to_bits(), r.h.to_bits(), radius.to_bits()];
+        key.extend(shadows.iter().flat_map(|s| [s.dy.to_bits(), s.blur.to_bits(), s.alpha.to_bits()]));
+        key.extend([dpi.to_bits(), offset(area.x), offset(area.y)]);
+        let mut cache = self.shadows.borrow_mut();
+        if !cache.contains_key(&key) {
+            let alpha = shadow::alpha(r, radius, shadows, &grid);
+            // Premultiplied black: only the alpha byte is set.
+            let pixels: Vec<u8> = alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dpi,
+                dpiY: dpi,
+            };
+            let size = D2D_SIZE_U { width: grid.w, height: grid.h };
+            let Ok(bitmap) = (unsafe { self.rt.CreateBitmap(size, Some(pixels.as_ptr().cast()), 4 * grid.w, &props) })
+            else {
+                return;
+            };
+            if cache.len() >= MAX_SHADOWS {
+                cache.clear();
+            }
+            cache.insert(key.clone(), bitmap);
+        }
+        let Some(bitmap) = cache.get(&key) else { return };
+        let dest = rect_f(Rect::new(grid.x, grid.y, grid.w as f32 * grid.px, grid.h as f32 * grid.px));
+        unsafe {
+            self.rt.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
         }
     }
 

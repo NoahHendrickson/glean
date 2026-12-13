@@ -277,10 +277,9 @@ impl UpdateState {
     pub fn finish_check(&mut self, result: Result<Option<Release>, String>) {
         self.checking = false;
         match result {
+            // Fresh release details: an earlier failed install is history.
             Ok(Some(release)) => {
-                if self.available.as_ref() != Some(&release) {
-                    self.install_error = None;
-                }
+                self.install_error = None;
                 self.available = Some(release);
                 self.last_check = None;
             }
@@ -317,6 +316,12 @@ impl UpdateState {
         self.downloading = false;
     }
 
+    /// The first line of the last install error: what went wrong, in a few
+    /// words. The lines after it say what to do (`error_details`).
+    pub fn install_error_line(&self) -> Option<&str> {
+        self.install_error.as_deref().map(|e| e.lines().next().unwrap_or_default())
+    }
+
     /// Lines of an install error after its first, which say what to do.
     /// Shown under the status line, which only has room for one.
     pub fn error_details(&self) -> Vec<&str> {
@@ -335,8 +340,7 @@ impl UpdateState {
         if self.checking {
             return Some(("Checking...".into(), Tone::Normal));
         }
-        if let Some(e) = &self.install_error {
-            let first = e.lines().next().unwrap_or_default();
+        if let Some(first) = self.install_error_line() {
             return Some((format!("Not updated: {first}"), Tone::Error));
         }
         if let Some(v) = version {
@@ -587,8 +591,15 @@ mod tests {
         assert_eq!(s.status_line().unwrap().0, "Not updated: the folder isn't writable");
         assert_eq!(s.error_details(), vec!["Move glean.exe."]);
 
+        // A check that finds the same release clears it too.
+        assert!(s.begin_check());
+        s.finish_check(Ok(Some(r.clone())));
+        assert_eq!(s.install_error, None);
+
         // Retrying clears the error.
+        s.install_failed("the folder isn't writable".into());
         assert_eq!(s.begin_download(), Some(r.clone()));
+        assert_eq!(s.install_error, None);
         s.download_finished();
         assert!(!s.busy());
 
