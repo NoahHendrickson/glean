@@ -122,13 +122,42 @@ async function closeGlean(player, pid) {
     }
 }
 
-// Ends a process without asking, and waits until it has gone.
+// Starts a glean for the owner and checks that it stayed up; returns its
+// process. A glean that finds another one holding its lock exits at once
+// ("already running"), and a glean that was ended rather than closed can
+// hold the lock for a moment after its process has gone. So a start that
+// doesn't last is tried again, and one that never lasts is an error: the
+// owner must not be left without their recorder and not be told.
+async function startGlean(exe) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const child = spawn(exe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(exe) });
+        child.on('error', () => { /* it could not be started: seen below as not alive */ });
+        child.unref();
+        await sleep(2000);
+        if (child.pid && alive(child.pid)) return child.pid;
+    }
+    throw new Error(`${exe} did not stay running when it was started again. Start it by hand.`);
+}
+
+// The lock that makes glean a single instance (`single_instance` in
+// src/platform/tray.rs). True while some glean holds it.
+const LOCK = 'Local\\glean-replay-buffer';
+function lockHeld() {
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+        `$lock = $null; [System.Threading.Mutex]::TryOpenExisting('${LOCK}', [ref]$lock)`], { encoding: 'utf8', windowsHide: true });
+    return /True/i.test(out);
+}
+
+// Ends a glean without asking, and waits until it has gone and has let go
+// of the lock: Windows releases that a moment after the process ends, and
+// a glean started in between would exit as "already running".
 async function kill(pid) {
     if (!alive(pid)) return;
     try {
         process.kill(pid);
     } catch { /* it went on its own */ }
     await waitFor(() => !alive(pid), 10, `process ${pid} to end`).catch(() => { });
+    await waitFor(() => !lockHeld(), 10, "glean's lock to be free").catch(() => { });
 }
 
 const sha256 = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -226,6 +255,9 @@ function glean(ctx) {
                     say(`recorder: glean ${started.version}${e.rateControl ? `, ${e.rateControl} rate control` : ''}, ${started.tuning || e.codec}`);
                     return;
                 } catch (error) {
+                    // Through its tray if it has one, so that it lets go
+                    // of its lock and its files itself.
+                    if (alive(pid)) await closeGlean(ctx.player, pid).catch(() => { });
                     await end();
                     throw error;
                 }
@@ -336,4 +368,4 @@ function create(kind, ctx, options) {
     return nothing();
 }
 
-module.exports = { create, target, profileWith, settings, runningGleans, ownerRecording, closeGlean, PROFILE, KINDS: ['glean', 'nvidia', 'off'] };
+module.exports = { create, target, profileWith, settings, runningGleans, ownerRecording, closeGlean, startGlean, PROFILE, KINDS: ['glean', 'nvidia', 'off'] };

@@ -5,9 +5,11 @@
 const fs = require('node:fs');
 
 const HEALTH = /health: video (\d+) ticks \((\d+) new frames, (\d+) repeats, (\d+) late, (\d+) skips\), (\d+) encoder starts, (\d+) pipeline restarts; audio (\d+) late buffers, (\d+) drift fixes, (\d+) captures lost/;
-// "..., 150 Mbps, AV1", or from builds with rate-control modes
-// "..., 300 Mbps ceiling, quality 28 rate control, AV1".
-const ENCODER = /starting encoder (\d+)x(\d+) @ (\d+) fps, (\d+) Mbps(?: ceiling)?(?:, (.+) rate control)?, ([^,]+)$/;
+// "starting encoder ..., 150 Mbps, AV1" up to 0.4.3. Builds with
+// rate-control modes write it once the encoder is up:
+// "started encoder ..., 300 Mbps ceiling, quality 28 rate control, AV1".
+// The self-test holds this pattern to every wording glean has used.
+const ENCODER = /start(?:ing|ed) encoder (\d+)x(\d+) @ (\d+) fps, (\d+) Mbps(?: ceiling)?(?:, (.+) rate control)?, ([^,]+)$/;
 const STARTING = /glean (\S+) starting/;
 const REPLAY_SAVED = /INFO\s+saved (.+\.mp4)\s*$/;
 const RECORDING_SAVED = /recording saved (.+\.mp4)\s*$|recording stopped: .*; saved (.+\.mp4)\s*$/;

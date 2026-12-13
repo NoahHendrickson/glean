@@ -170,8 +170,8 @@ async function takeOver(ctx, options, log) {
             log(`closing the running glean (process ${glean.pid}); its unsaved replay buffer is discarded`);
             await recorders.closeGlean(ctx.player, glean.pid);
             undo.push(async () => {
-                spawn(glean.path, [], { detached: true, stdio: 'ignore', cwd: path.dirname(glean.path) }).unref();
-                log(`started ${glean.path} again`);
+                const pid = await recorders.startGlean(glean.path);
+                log(`started ${glean.path} again (process ${pid})`);
             });
         }
         const idle = async () => {

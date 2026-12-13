@@ -22,6 +22,7 @@ const scene = require('./scene.cjs');
 const analyze = require('./analyze.cjs');
 const clip = require('./clip.cjs');
 const compare = require('./compare.cjs');
+const gleanlog = require('./gleanlog.cjs');
 const measure = require('./measure.cjs');
 const nvidia = require('./nvidia.cjs');
 const source = require('./source.cjs');
@@ -127,6 +128,23 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     levels[5] = levels[5] > 128 ? 16 : 235;
     assert.equal(scene.decodeMarkers(levels), null, 'a flipped marker bit must fail the checksum');
     log(`scene ${sha256.slice(0, 16)}... and marker round trip`);
+
+    // 1b. glean's log is read in every wording a glean has written. A run
+    // waits for the encoder line, so a wording it doesn't know stalls it.
+    const stamp = '2026-01-01 00:00:01 INFO  ';
+    for (const [line, mbps, rateControl] of [
+        ['starting encoder 2560x1440 @ 120 fps, 150 Mbps, AV1', 150, null], // 0.4.3
+        ['starting encoder 2560x1440 @ 120 fps, 300 Mbps ceiling, quality 28 rate control, AV1', 300, 'quality 28'],
+        ['started encoder 2560x1440 @ 120 fps, 150 Mbps ceiling, flat rate control, AV1', 150, 'flat'],
+        ['started encoder 2560x1440 @ 120 fps, 300 Mbps ceiling, peak, average 150 Mbps rate control, AV1', 300, 'peak, average 150 Mbps'],
+    ]) {
+        const read = gleanlog.parse(`${stamp}glean 9.9.9 starting\n${stamp}${line}\n`);
+        assert.ok(read.started, `glean's encoder line was not recognised: ${line}`);
+        assert.deepEqual(read.encoder, { width: 2560, height: 1440, fps: 120, mbps, rateControl, codec: 'AV1' });
+        assert.equal(read.health, null, 'a log with no health line has no counters');
+    }
+    const refused = "2026-01-01 00:00:01 ERROR settings: C:\\x\\glean.toml doesn't load (unknown field `quality`); moving it to C:\\x\\glean.toml.bad and using the defaults";
+    assert.ok(gleanlog.parse(refused + '\n').rejected, 'a settings file glean set aside must be noticed');
 
     // 2. The source builds with the compiler Windows ships, and draws the
     // same marker bits the analysis expects (the two are written twice,

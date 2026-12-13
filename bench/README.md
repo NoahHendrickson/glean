@@ -44,7 +44,8 @@ No command holds the screen for longer than one pass, about 90 seconds.
   It plays a **quiet click once a second** on the default sound output; that
   click is how sound-to-picture delay is measured. Press Q or Esc to stop
   it; the benchmark then stops and puts everything back.
-- It **closes the glean that is running** and starts it again afterwards.
+- It **closes the glean that is running** and starts it again afterwards,
+  checks that it stayed running, and says so loudly if it did not.
   That glean's unsaved replay buffer is lost; clips already saved are not
   touched. It refuses to start while glean is recording.
 - The glean being measured runs on **settings and files of its own**
