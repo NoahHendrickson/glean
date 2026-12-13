@@ -7,6 +7,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::media::{AudioStream, VideoCodec};
+use crate::rate_control::{RateControl, is_default_mode};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -30,8 +31,23 @@ pub struct VideoConfig {
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
-    /// Target bitrate in megabits per second.
+    /// The maximum bitrate in megabits per second: every rate-control mode
+    /// is capped by it.
     pub bitrate_mbps: u32,
+    /// How the bitrate follows the picture: "quality" (the default), or
+    /// "flat" or "peak", set by hand. See `RateControl`.
+    #[serde(skip_serializing_if = "is_default_mode")]
+    pub rate_control: String,
+    /// The quality level for `rate_control = "quality"`: 1-63 for AV1,
+    /// 1-51 for HEVC, lower is finer. Settings offers two
+    /// (`QualityOption`); unset means High.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u32>,
+    /// The average for `rate_control = "peak"`, in Mbps. Unset means half
+    /// the ceiling; above `bitrate_mbps` it runs at the ceiling, and keeps
+    /// what was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub average_mbps: Option<u32>,
     /// The retired `ten_bit` setting (video is always 8-bit, like NVIDIA's
     /// SDR capture). Settings files from 0.3.7 and earlier have the key,
     /// so it is still read, and ignored; it is never written back.
@@ -279,7 +295,16 @@ pub struct UpdatesConfig {
 
 impl Default for VideoConfig {
     fn default() -> Self {
-        Self { codec: "av1".into(), fps: 120, bitrate_mbps: 120, retired_ten_bit: IgnoredAny, monitor: 0 }
+        Self {
+            codec: "av1".into(),
+            fps: 120,
+            bitrate_mbps: 120,
+            rate_control: RateControl::QUALITY.into(),
+            quality: None,
+            average_mbps: None,
+            retired_ten_bit: IgnoredAny,
+            monitor: 0,
+        }
     }
 }
 
@@ -351,6 +376,9 @@ impl Config {
             a.clip_tracks = layout.as_str().into();
         }
         (a.mix_track, a.game_track, a.mic_track, a.system_track) = (None, None, None, None);
+        // Any case reads ("Flat"); saved lower-case, so "Quality" is the
+        // default and isn't written back.
+        cfg.video.rate_control.make_ascii_lowercase();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -367,6 +395,7 @@ impl Config {
         if !(1..=1000).contains(&self.video.bitrate_mbps) {
             bail!("video.bitrate_mbps must be 1-1000, got {}", self.video.bitrate_mbps);
         }
+        self.rate_control()?;
         if !(5..=1800).contains(&self.replay.seconds) {
             bail!("replay.seconds must be 5-1800, got {}", self.replay.seconds);
         }
@@ -413,7 +442,16 @@ impl Config {
     pub fn needs_capture_restart(&self, new: &Config) -> bool {
         // The capture threads never read these: hotkeys are registered by
         // the tray, and the clips folder is only used when a file is saved.
+        // The encoder reads the rate control as resolved, so numbers its
+        // mode doesn't use, or that resolve the same, don't count.
+        let v = &self.video;
         let same_otherwise = Config {
+            video: VideoConfig {
+                rate_control: v.rate_control.clone(),
+                quality: v.quality,
+                average_mbps: v.average_mbps,
+                ..new.video.clone()
+            },
             updates: self.updates.clone(),
             notice: self.notice.clone(),
             overlay: self.overlay.clone(),
@@ -421,7 +459,7 @@ impl Config {
             output: self.output.clone(),
             ..new.clone()
         };
-        same_otherwise != *self
+        same_otherwise != *self || self.rate_control().ok() != new.rate_control().ok()
     }
 
     /// These settings with the capture threads' part (video, replay buffer,
@@ -438,6 +476,12 @@ impl Config {
             "h264" | "avc" => bail!("video.codec = \"h264\" is not supported; use \"av1\" or \"hevc\""),
             other => bail!("unknown video.codec {other:?}"),
         }
+    }
+
+    /// `video.rate_control` with its numbers, checked against the codec
+    /// and the ceiling (`RateControl::resolve`).
+    pub fn rate_control(&self) -> Result<RateControl> {
+        RateControl::resolve(&self.video, self.codec()?)
     }
 
     pub fn storage(&self) -> Result<ReplayStorage> {
@@ -503,8 +547,11 @@ impl Config {
 
     /// The RAM the replay buffer may use, in MB, on a PC with
     /// `system_ram_mb` of memory. Automatic mode allows 1.25x the estimate:
-    /// the encoder never exceeds the bitrate setting, so the margin only
-    /// covers the extra keyframe interval the buffer keeps and audio. Never more than half
+    /// every rate-control mode is capped at the bitrate setting (a single
+    /// second ran up to 15% over in one GPU's tests), so the margin mainly
+    /// covers the extra keyframe interval the buffer keeps and audio. If a
+    /// burst ever outruns it, the ring evicts its oldest GOPs early: less
+    /// history, nothing corrupted. Never more than half
     /// of the PC's RAM, so a long buffer can't starve games of memory.
     pub fn buffer_ram_limit_mb(&self, system_ram_mb: u64) -> u64 {
         let wanted = match self.replay.max_ram_mb {

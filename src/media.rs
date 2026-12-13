@@ -1,6 +1,7 @@
 //! Shared types for encoded media flowing from the encoders into the replay
 //! ring and out to the muxer.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,27 @@ impl VideoCodec {
             VideoCodec::Av1 => "AV1",
             VideoCodec::H264 => "H.264",
         }
+    }
+
+    /// NVENC's constant-quality scale (`video.quality`), finest first.
+    /// H.264 shares HEVC's QP scale; settings refuse H.264, so its arms
+    /// are never used and are spelled out only to keep the match complete.
+    pub fn quality_range(self) -> RangeInclusive<u32> {
+        match self {
+            VideoCodec::Av1 => 1..=63,
+            VideoCodec::Hevc | VideoCodec::H264 => 1..=51,
+        }
+    }
+
+    /// A quality level moved from this codec's scale to `to`'s, rounded:
+    /// stretched in proportion, which in the same measurement spends about
+    /// the same bits (AV1 25 and HEVC 20). A level outside this codec's
+    /// range (an unchecked one, while another mode is in use) is first
+    /// taken as its nearest end.
+    pub fn rescale_quality(self, level: u32, to: VideoCodec) -> u32 {
+        let (from, to) = (self.quality_range(), to.quality_range());
+        let (a, b) = (*from.end(), *to.end());
+        ((level.clamp(*from.start(), a) * b + a / 2) / a).clamp(*to.start(), b)
     }
 }
 

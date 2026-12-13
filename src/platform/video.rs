@@ -173,6 +173,11 @@ impl Shared {
     /// streams go only where their layouts put them: the clip layout's to
     /// the ring, the recording layout's to the recording.
     pub fn push_to(&self, packet: Packet, to_ring: bool, to_tap: bool) {
+        // Every encoded video packet passes here once (to the ring, a
+        // recording, or both), so this is the encoded bitrate.
+        if packet.stream == StreamId::Video {
+            self.health.add(Counter::VideoBytes, packet.data.len() as u64);
+        }
         if to_tap {
             let mut tap = self.tap();
             let end = tap.as_ref().and_then(|target| target.end);
@@ -399,10 +404,26 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     height: f.height & !1,
                     fps,
                     bitrate_bps: cfg.video.bitrate_mbps * 1_000_000,
+                    rate_control: cfg.rate_control()?,
                     gop: fps, // a keyframe every second
                 };
-                log::info!("starting encoder {}x{} @ {} fps, {} Mbps, {}", settings.width, settings.height, fps, cfg.video.bitrate_mbps, settings.codec.label());
                 let enc = Encoder::new(&device, settings.clone())?;
+                // What runs, which may not be what was asked for: HEVC for
+                // AV1, or flat for a refused variable mode.
+                log::info!(
+                    "started encoder {}x{} @ {} fps, {} Mbps ceiling, {} rate control{}, {}",
+                    settings.width,
+                    settings.height,
+                    fps,
+                    cfg.video.bitrate_mbps,
+                    enc.rate_control(),
+                    if enc.rate_control() == settings.rate_control || enc.codec() != settings.codec {
+                        String::new()
+                    } else {
+                        format!(" (asked for {})", settings.rate_control)
+                    },
+                    enc.codec().label()
+                );
                 health.bump(Counter::EncoderStarts);
                 encoder = Some(enc);
             }
@@ -569,6 +590,7 @@ impl Drop for VideoSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rate_control::RateControl;
     use crate::media::VideoCodec;
     use std::sync::mpsc::sync_channel;
 
@@ -636,6 +658,19 @@ mod tests {
     }
 
     #[test]
+    fn encoded_video_bytes_count_once_on_every_route() {
+        use crate::health::Counter;
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let packet = |stream, pts, len: usize| Packet { stream, pts, duration: 1, keyframe: true, data: Arc::from(vec![0u8; len]) };
+        shared.push(packet(StreamId::Video, 0, 100));
+        // Only to a recording, as a flush on a resolution change sends it.
+        shared.push_to(packet(StreamId::Video, 1, 20), false, true);
+        shared.push_to(packet(StreamId::Video, 2, 3), true, false);
+        shared.push(packet(StreamId::Audio(0), 0, 1000));
+        assert_eq!(shared.health.counts().get(Counter::VideoBytes), 123);
+    }
+
+    #[test]
     fn stop_before_first_submission_does_not_wait_for_video() {
         let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
         let (sender, receiver) = sync_channel(1);
@@ -653,7 +688,7 @@ mod tests {
         let fps = 120;
         let frame = HNS_PER_SECOND / i64::from(fps);
         let mut enc = Encoder::new(&device, EncoderSettings {
-            codec: VideoCodec::Av1, width: 2560, height: 1440, fps, bitrate_bps: 150_000_000, gop: fps,
+            codec: VideoCodec::Av1, width: 2560, height: 1440, fps, bitrate_bps: 150_000_000, rate_control: RateControl::Flat, gop: fps,
         })?;
         let mut sink = VideoSink::new(&shared, fps);
         let pixels = vec![0xff303030u32; 2560 * 1440];
@@ -686,7 +721,7 @@ mod tests {
                 let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 32 << 20));
                 let (sender, receiver) = sync_channel(32);
                 let mut enc = Encoder::new(&device, EncoderSettings {
-                    codec, width: 2560, height: 1440, fps, bitrate_bps: mbps * 1_000_000, gop: fps,
+                    codec, width: 2560, height: 1440, fps, bitrate_bps: mbps * 1_000_000, rate_control: RateControl::Flat, gop: fps,
                 })?;
                 assert_eq!(enc.codec(), codec);
                 let mut sink = VideoSink::new(&shared, fps);

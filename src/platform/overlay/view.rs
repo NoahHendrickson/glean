@@ -25,6 +25,7 @@ use super::render::{Target, Text};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
 use crate::config::ReplayStorage;
+use crate::rate_control::RateControl;
 
 pub struct Item {
     pub rect: Rect,
@@ -374,11 +375,17 @@ impl Panel {
     }
 
     /// What a control's tooltip says, if it has one.
-    fn tooltip(&self, id: Id) -> Option<Vec<String>> {
+    pub(super) fn tooltip(&self, id: Id) -> Option<Vec<String>> {
         match id {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
+            Id::QualityInfo => {
+                let cfg = self.settings();
+                let v = &cfg.video;
+                let custom = self.chosen(Select::Quality).is_none();
+                Some(format::quality_tooltip(custom, self.model.capture_size, v.fps, v.bitrate_mbps, cfg.replay.seconds))
+            }
             _ => None,
         }
     }
@@ -739,9 +746,11 @@ impl Panel {
         let mut y = top;
         heading(b, &mut y, w, "Video");
 
-        // Quality, in one row: frame rate, then bitrate as - [value] +
-        // (the value in a raised box as wide as the largest, so the + doesn't
-        // move), 16 apart.
+        // Quality, in one row: frame rate, the maximum bitrate as
+        // - [up to value] + (the value in a raised box as wide as the
+        // largest, so nothing after it moves), then High or Ultra and an
+        // info button whose tooltip says what each does and about how big
+        // clips get. 16 between groups, 8 inside them.
         row_label(b, y, "Quality");
         let fps = control(y, SHORT_SELECT_W);
         self.select(b, fps, Select::Fps, false);
@@ -750,11 +759,16 @@ impl Panel {
         let v = cfg.video.bitrate_mbps;
         let down = Rect { x: fps.right() + 2.0 * GRID, w: CONTROL_H, ..fps };
         b.push(down, Some(Id::BitrateDown), v > min, Kind::IconButton { icon: Icon::Minus, framed: true });
-        let value_w = (text.measure(&format!("{max} Mbps"), Font::Control) + 2.0 * 9.0).ceil();
+        let value_w = (text.measure(&format!("up to {max} Mbps"), Font::Control) + 2.0 * 9.0).ceil();
         let value = Rect { x: down.right() + GRID, w: value_w, ..down };
-        b.push(value, None, true, Kind::Segment { label: format!("{v} Mbps"), selected: true });
+        b.push(value, None, true, Kind::Segment { label: format!("up to {v} Mbps"), selected: true });
         let up = Rect { x: value.right() + GRID, ..down };
         b.push(up, Some(Id::BitrateUp), v < max, Kind::IconButton { icon: Icon::Plus, framed: true });
+
+        let quality = Rect { x: up.right() + 2.0 * GRID, w: SHORT_SELECT_W, ..up };
+        self.select(b, quality, Select::Quality, false);
+        let info = Rect { x: quality.right() + GRID, w: CONTROL_H, ..quality };
+        b.push(info, Some(Id::QualityInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
 
         y += pitch;
 
@@ -975,7 +989,16 @@ impl Panel {
         };
         vec![
             (why, AMBER),
-            (format!("It will hold about {}; lower the bitrate or the length.", format::short_length(fits as u64)), AMBER),
+            // Sized at the maximum bitrate: a variable mode that runs under
+            // it usually holds more (not always: eviction is a whole GOP).
+            (
+                format!(
+                    "It will hold about {}{}; lower the maximum bitrate or the length.",
+                    format::short_length(fits as u64),
+                    if cfg.rate_control().is_ok_and(|r| r != RateControl::Flat) { " at the maximum bitrate, usually more" } else { "" },
+                ),
+                AMBER,
+            ),
         ]
     }
 
