@@ -117,9 +117,11 @@ impl RateControl {
     /// A quality level moved from `from`'s scale (AV1 1-63, HEVC 1-51) to
     /// `to`'s, rounded: stretched in proportion, which in the same
     /// measurement spends about the same bits (AV1 25 and HEVC 20).
+    /// A level outside `from`'s range (an unchecked one, while another
+    /// mode is in use) is first taken as its nearest end.
     pub fn convert_quality(level: u32, from: VideoCodec, to: VideoCodec) -> u32 {
         let (a, b) = (Self::max_quality(from), Self::max_quality(to));
-        ((level * b + a / 2) / a).clamp(1, b)
+        ((level.clamp(1, a) * b + a / 2) / a).clamp(1, b)
     }
 
     /// The same setting for HEVC, when AV1 isn't available.
@@ -896,6 +898,12 @@ mod tests {
             assert_eq!(RateControl::convert_quality(hevc, VideoCodec::Hevc, VideoCodec::Av1), av1);
         }
         assert_eq!(RateControl::convert_quality(40, VideoCodec::Av1, VideoCodec::Av1), 40);
+        // Unchecked levels (another mode in use) can't overflow.
+        assert_eq!(RateControl::convert_quality(u32::MAX, VideoCodec::Av1, VideoCodec::Hevc), 51);
+        assert_eq!(RateControl::convert_quality(u32::MAX, VideoCodec::Hevc, VideoCodec::Av1), 63);
+        assert_eq!(RateControl::convert_quality(0, VideoCodec::Av1, VideoCodec::Hevc), 1);
+        assert_eq!(RateControl::convert_quality(0, VideoCodec::Hevc, VideoCodec::Av1), 1);
+        assert_eq!(RateControl::Quality { level: u32::MAX }.for_hevc_fallback(), RateControl::Quality { level: 51 });
         for (codec, level, ok) in
             [("av1", 1, true), ("av1", 63, true), ("av1", 64, false), ("av1", 0, false), ("hevc", 51, true), ("hevc", 52, false)]
         {

@@ -44,7 +44,7 @@ Measured on an RTX 5090 at 1440p120 with a 300 Mbps ceiling: 4 s of a still pict
 
 Peak stays near the ceiling for about as long as the still picture saved, then settles: on a 20 s hard stretch it ran at 290-310 Mbps for 4 s, then came down to about 150 Mbps within another 4 s and stayed there.
 
-These are one GPU's results on one synthetic scene, not guarantees. There, no second went more than about 15% over the ceiling, inside the replay buffer's 25% margin, so the buffer sized for the ceiling held all three modes. If a burst ever does outrun the margin, the buffer drops its oldest history early: a clip reaches back less far, and nothing it holds is damaged. In the variable modes, the replay length and size estimates are the worst case: the buffer holds at least that length. The health line in the log shows the bitrate actually encoded each minute.
+These are one GPU's results on one synthetic scene, not guarantees. There, no second went more than about 15% over the ceiling, inside the replay buffer's 25% margin, so the buffer sized for the ceiling held all three modes. If a burst ever does outrun the margin, the buffer drops its oldest history early: a clip reaches back less far, and nothing it holds is damaged. In the variable modes, the replay length and size estimates are for running at the ceiling: the buffer usually holds more, though it drops history a whole keyframe interval (a second) at a time, so it can briefly hold up to about a second less. The health line in the log shows the bitrate actually encoded each minute.
 
 **Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what glean never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.

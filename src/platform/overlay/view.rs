@@ -975,12 +975,13 @@ impl Panel {
         };
         vec![
             (why, AMBER),
-            // Sized at the ceiling: a variable mode that runs under it holds more.
+            // Sized at the ceiling: a variable mode that runs under it
+            // usually holds more (not always: eviction is a whole GOP).
             (
                 format!(
-                    "It will hold {} {}; lower the bitrate or the length.",
-                    if cfg.rate_control().is_ok_and(|r| r != RateControl::Flat) { "at least" } else { "about" },
-                    format::short_length(fits as u64)
+                    "It will hold about {}{}; lower the bitrate or the length.",
+                    format::short_length(fits as u64),
+                    if cfg.rate_control().is_ok_and(|r| r != RateControl::Flat) { " at the ceiling, usually more" } else { "" },
                 ),
                 AMBER,
             ),

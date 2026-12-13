@@ -620,13 +620,18 @@ impl Panel {
             }
             Select::Codec => {
                 if let Some(&(codec, ..)) = CODEC_CHOICES.get(index) {
+                    // A quality level set for one codec's scale moves to the
+                    // other's, so it stays valid (and about as fine). Always
+                    // from the saved codec and level, so going back to the
+                    // saved codec restores the saved level exactly and the
+                    // draft is clean again.
+                    let saved = &self.model.settings;
+                    let quality = match (saved.codec(), saved.video.quality) {
+                        (Ok(from), Some(level)) => Some(RateControl::convert_quality(level, from, codec)),
+                        (_, quality) => quality,
+                    };
                     self.edit(|c| {
-                        // A quality level set for one codec's scale moves
-                        // to the other's, so it stays valid (and about as
-                        // fine) after the switch.
-                        if let (Ok(from), Some(level)) = (c.codec(), c.video.quality) {
-                            c.video.quality = Some(RateControl::convert_quality(level, from, codec));
-                        }
+                        c.video.quality = quality;
                         c.video.codec = codec.config_name().into();
                     });
                 }
@@ -1656,10 +1661,12 @@ average_mbps = 155
         assert_eq!(p.settings().video.quality, Some(49));
         assert!(p.settings().validate().is_ok());
         p.activate(Id::Choice(Select::Codec, 0));
-        // Each move rounds to the nearest level, so a round trip can land
-        // one off.
-        assert_eq!(p.settings().video.quality, Some(61));
-        assert!(p.settings().validate().is_ok());
+        // Back to the saved codec: the saved level exactly, not 49 moved
+        // back (61), so nothing is left to save and capture isn't restarted.
+        assert_eq!(p.settings().video.quality, Some(60));
+        assert_eq!(p.settings(), &p.model.settings);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!sends_settings(&p.tick()));
         // HEVC to AV1 and back, from the defaults' pairing.
         let cfg = Config::from_toml("[video]\ncodec = \"hevc\"\nrate_control = \"quality\"\nquality = 20\n").unwrap();
         let mut p = panel(cfg);
@@ -1675,6 +1682,11 @@ average_mbps = 155
         let mut p = panel(Config::from_toml("[video]\nquality = 33\n").unwrap());
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings().video.quality, Some(33));
+        // An inactive level in flat mode round-trips the same way.
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.quality, Some(27));
+        p.activate(Id::Choice(Select::Codec, 0));
+        assert_eq!(p.settings(), &p.model.settings);
     }
 
     #[test]
