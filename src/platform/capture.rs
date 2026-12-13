@@ -28,7 +28,6 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::core::{BOOL, Interface, PCWSTR, factory};
 
 use crate::holds::Drain;
-use crate::pacing::min_capture_interval_hns;
 
 pub struct Capture {
     _item: GraphicsCaptureItem,
@@ -36,8 +35,6 @@ pub struct Capture {
     session: GraphicsCaptureSession,
     winrt_device: IDirect3DDevice,
     size: SizeInt32,
-    /// Whether a minimum frame interval is in effect (see `crate::pacing`).
-    limited: bool,
     /// Set by the item's `Closed` event.
     closed: Arc<AtomicBool>,
     /// The captured monitor's device name, e.g. `\\.\DISPLAY1`.
@@ -76,9 +73,7 @@ pub fn monitor(index: u32) -> HMONITOR {
 }
 
 impl Capture {
-    /// `fps` is the recording rate: on a monitor refreshing at least twice as
-    /// fast, capture is asked for no more frames than that.
-    pub fn new(device: &ID3D11Device, monitor: HMONITOR, fps: u32) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, monitor: HMONITOR) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForMonitor(monitor) }.context("creating capture item for monitor")?;
@@ -103,25 +98,21 @@ impl Capture {
         }
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(true);
-        // Don't have the compositor copy frames we would throw away.
-        // Windows 11 24H2 and later; older builds refuse and nothing changes.
+        // Ask for every frame the screen produces. Left alone, Windows hands
+        // over at most 60 a second (measured on build 26300). Builds before
+        // Windows 11 24H2 have no such setting and refuse the call; nothing
+        // changes there.
+        //
+        // A limit matched to the recording rate was tried (one frame per
+        // recorded frame on a monitor twice as fast). Windows did not hold it
+        // evenly, and frames then arrived only once per encoder tick, so
+        // whenever the two lined up frames were missed in bursts. With every
+        // frame in the pool a tick always finds the newest one.
         let refresh = refresh_hz(monitor);
-        let limited = match min_capture_interval_hns(refresh, fps) {
-            Some(hns) => match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: hns }) {
-                Ok(()) => {
-                    log::info!("capture: {refresh} Hz monitor, at most one frame per {:.2} ms", hns as f64 / 10_000.0);
-                    true
-                }
-                Err(e) => {
-                    log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})");
-                    false
-                }
-            },
-            None => {
-                log::info!("capture: {refresh} Hz monitor, taking every frame");
-                false
-            }
-        };
+        match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: 0 }) {
+            Ok(()) => log::info!("capture: {refresh} Hz monitor, taking every frame"),
+            Err(e) => log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})"),
+        }
         // The item closes if the monitor goes away (unplugged, powered off,
         // a display mode change). No more frames come after that, so the
         // video thread checks `is_closed` and restarts capture.
@@ -133,7 +124,7 @@ impl Capture {
         }))
         .context("watching the capture item")?;
         session.StartCapture()?;
-        Ok(Self { _item: item, pool, session, winrt_device, size, limited, closed, device: device_name(monitor) })
+        Ok(Self { _item: item, pool, session, winrt_device, size, closed, device: device_name(monitor) })
     }
 
     /// Whether the monitor went away. Capture must be started again.
@@ -146,18 +137,6 @@ impl Capture {
         self.device.as_deref()
     }
 
-    /// Whether a minimum frame interval is in effect.
-    pub fn is_limited(&self) -> bool {
-        self.limited
-    }
-
-    /// Goes back to taking every frame the screen produces.
-    pub fn remove_limit(&mut self) {
-        if self.limited {
-            let _ = self.session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: 0 });
-            self.limited = false;
-        }
-    }
 
     /// The newest frame captured since the last call, if any. Older queued
     /// frames are dropped (we only ever need the latest image).

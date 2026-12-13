@@ -282,8 +282,7 @@ impl HoldTracker {
 
     /// Adds a tick to the busy window; returns whether the picture is busy:
     /// the last second's ticks (a sliding window, full) had at least 85% new
-    /// frames. The 85% is `pacing::RateGuard`'s threshold for a busy screen;
-    /// it judges separate 2 s windows and has a 99% ceiling, this has none.
+    /// frames.
     fn push_window(&mut self, new: bool) -> bool {
         let (word, bit) = (self.pos / 64, 1u64 << (self.pos % 64));
         let old = self.bits[word] & bit != 0;

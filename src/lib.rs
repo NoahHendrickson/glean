@@ -15,7 +15,6 @@ pub mod holds;
 pub mod icons;
 pub mod media;
 pub mod mux;
-pub mod pacing;
 pub mod rate_control;
 pub mod rename;
 pub mod replay;

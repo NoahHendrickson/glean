@@ -35,7 +35,6 @@ use crate::config::Config;
 use crate::health::{Counter, Health};
 use crate::holds::{Drain, Feed, HoldTracker};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
-use crate::pacing::{RateGuard, Verdict};
 use crate::replay::ReplayBuffer;
 
 /// How many packets a recording's writer may fall behind before the
@@ -353,7 +352,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
 
 fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let (device, context) = create_device()?;
-    let mut capture = Capture::new(&device, monitor(cfg.video.monitor), cfg.video.fps)?;
+    let mut capture = Capture::new(&device, monitor(cfg.video.monitor))?;
     let pacer = Pacer::new()?;
     let fps = cfg.video.fps;
     let frame = HNS_PER_SECOND / fps as i64;
@@ -362,8 +361,6 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let mut thumbs = Thumbnailer::default();
     let mut sink = VideoSink::new(shared, fps);
     let mut next_tick = now_hns();
-    // Two seconds of ticks per judgement; see `crate::pacing::RateGuard`.
-    let mut rate_guard = RateGuard::new(2 * fps);
     let mut had_error = shared.health.capture_error().is_some();
     let mut ticks: u64 = 0;
     // Diagnostics only: feeds `crate::holds` without ever waiting for it
@@ -418,20 +415,6 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             // Frames are coming in again after a restart.
             had_error = false;
             health.set_capture_error(None);
-        }
-        if capture.is_limited() {
-            match rate_guard.tick(latest.is_some()) {
-                Verdict::Fine => {}
-                Verdict::ShiftPhase => {
-                    // Ticks were landing right on the frame arrivals.
-                    log::info!("capture: ticks lined up with frame arrivals; moving them half a frame");
-                    next_tick += frame / 2;
-                }
-                Verdict::RemoveLimit => {
-                    log::info!("capture: frame interval was skipping frames (variable refresh?); taking every frame");
-                    capture.remove_limit();
-                }
-            }
         }
         thumbs.poll(&context);
         if let Some(f) = &latest {
