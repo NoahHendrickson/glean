@@ -282,7 +282,8 @@
       for (var x = 0; x < SRC_COLS; x++) {
         var i = y * SRC_COLS + x, v = tone[i], g = grain[i], hit = step >= 0 && roll[i] === step;
         if (!bare[i] || away[i] > step) continue;
-        if (hit) { v += .12; g = hash(i + step * 7919); }
+        // (on the face, a dash lifts the tone only half as much, so eyes and mouth hold)
+        if (hit) { v += .12 * (1 - .5 * hush[i]); g = hash(i + step * 7919); }
         var c = colourOf(i, x, y, v, g);
         if (c !== clear) put(x, y, c);
       }
