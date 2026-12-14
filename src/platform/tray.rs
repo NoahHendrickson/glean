@@ -302,10 +302,9 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
 
-/// The tray icon: the logo at the taskbar's icon size, in the accent colour
-/// on a dark taskbar and a darker shade of it on a light one (the accent
-/// is only 2.7:1 on a light taskbar), amber while something is wrong. The
-/// mark is wide: it fills the square's width, centred.
+/// The tray icon: the logo at the taskbar's icon size, white on a dark
+/// taskbar and near-black on a light one, amber while something is wrong.
+/// The mark is wide: it fills the square's width, centred.
 /// The caller destroys it once the shell has copied it. If drawing it
 /// fails, the stock icons stand in (shared: never destroyed).
 fn icon(problem: bool) -> Option<TrayIcon> {
@@ -342,12 +341,9 @@ fn logo_icon(problem: bool) -> windows::core::Result<HICON> {
         // theme::NOTICE.
         [0xc6, 0x8e, 0x2f]
     } else if light_taskbar() {
-        // theme::ACCENT darkened in OKLCH (L 0.662 to 0.535, same hue) until
-        // it is 4.5:1 on the light taskbar's #f3f3f3.
-        [0x01, 0x79, 0x98]
+        [0x1c, 0x1c, 0x1c]
     } else {
-        // theme::ACCENT: 5.5:1 on the dark taskbar's #202020.
-        [0x04, 0xa2, 0xca]
+        [0xff, 0xff, 0xff]
     };
     unsafe {
         let info = BITMAPINFO {

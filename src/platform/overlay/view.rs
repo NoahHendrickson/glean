@@ -522,7 +522,7 @@ impl Panel {
         let k = LOGO_H / mark_h;
         let base = mid + LOGO_H / 2.0;
         let mark = Rect::new(PAD, base - LOGO_H, mark_w * k, LOGO_H);
-        b.push(mark, None, true, Kind::Glyph { icon: Icon::Logo, color: ACCENT });
+        b.push(mark, None, true, Kind::Glyph { icon: Icon::Logo, color: TEXT });
         let word_x = mark.right() + crate::icons::LOCKUP_GAP * k;
         let name = Rect::new(word_x, base - crate::icons::WORDMARK_BASELINE * k, word_w * k, word_h * k);
 
@@ -600,7 +600,7 @@ impl Panel {
         let hide_word = without.1 > with_word.1;
         let (left, n) = if hide_word { without } else { with_word };
         if !hide_word {
-            b.push(name, None, true, Kind::Glyph { icon: Icon::Wordmark, color: ACCENT });
+            b.push(name, None, true, Kind::Glyph { icon: Icon::Wordmark, color: TEXT });
         }
         chips.truncate(n);
         let mut x = ((w - group_w(&chips)) / 2.0).round().min(right - group_w(&chips)).max(left);
