@@ -90,8 +90,8 @@ function outsideFences(body) {
 
 const NASTY = [
   '@octocat please look, cc @org/security-team',
-  'Fixes #1, closes #2, resolves NoahHendrickson/glean#3, GH-4',
-  'https://github.com/NoahHendrickson/glean/issues/5',
+  'Fixes #1, closes #2, resolves NoahHendrickson/reverie#3, GH-4',
+  'https://github.com/NoahHendrickson/reverie/issues/5',
   '```',
   '</details><img src=x onerror=alert(1)><!--',
   '![tracker](https://evil.example/pixel.png) [click](javascript:alert(1))',
@@ -108,7 +108,7 @@ test('body keeps all caller text inside code blocks', () => {
     app: { version: '```` @octocat #9', os: '<script>alert(1)</script>', settings: '![x](y)' },
   });
   const outside = outsideFences(body);
-  for (const needle of ['octocat', '#1', 'glean/issues', '<img', '<script', '![', 'javascript:', '# Heading', 'xxxx']) {
+  for (const needle of ['octocat', '#1', 'reverie/issues', '<img', '<script', '![', 'javascript:', '# Heading', 'xxxx']) {
     assert.ok(!outside.includes(needle), `found ${needle} outside the code blocks`);
   }
   // The structure we put around it is still there.

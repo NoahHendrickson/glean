@@ -8,7 +8,7 @@ import { clientIp, limitKey, logIp } from './ratelimit.js';
 import { untilDeadline, DeadlineExceeded } from './deadline.js';
 import { createGitHubClient, isValidRepo } from './github.js';
 
-const DEFAULT_REPO = 'NoahHendrickson/glean';
+const DEFAULT_REPO = 'NoahHendrickson/reverie';
 const MAX_DAILY_CAP = 100;
 // The whole request must finish within this, comfortably under the function's
 // maxDuration in vercel.json. api/feedback.js turns it into each request's signal.

@@ -49,7 +49,7 @@ test('creates an issue and answers 201 with its number and URL', async () => {
   const { run, github } = setup();
   const res = await read(await run(post(valid)));
   assert.equal(res.status, 201);
-  assert.deepEqual(res.body, { ok: true, number: 1000, url: 'https://github.com/NoahHendrickson/glean/issues/1000' });
+  assert.deepEqual(res.body, { ok: true, number: 1000, url: 'https://github.com/NoahHendrickson/reverie/issues/1000' });
   assert.match(res.headers.get('content-type'), /application\/json/);
 
   const create = github.calls.find((c) => c.method === 'POST' && c.path === '/issues');
@@ -70,7 +70,7 @@ test('uses GITHUB_REPO when set and the default otherwise', async () => {
 
   const c = setup();
   await c.run(post(valid));
-  assert.ok(repoCalls(c).every((call) => call.url.startsWith('https://api.github.com/repos/NoahHendrickson/glean/')));
+  assert.ok(repoCalls(c).every((call) => call.url.startsWith('https://api.github.com/repos/NoahHendrickson/reverie/')));
 });
 
 test('answers 503 without a token and never calls GitHub', async () => {
@@ -662,12 +662,12 @@ test('the URL in the answer is always built from the repo and the number, never 
     { number: 15, html_url: 'http://evil.example/x' },
     { number: 15, html_url: 7 },
     { number: 15, html_url: 'https://github.com/someone/else/issues/999' },
-    { number: 15, html_url: `https://github.com/NoahHendrickson/glean/issues/15?${'x'.repeat(5000)}` },
+    { number: 15, html_url: `https://github.com/NoahHendrickson/reverie/issues/15?${'x'.repeat(5000)}` },
   ]) {
     const { run } = setup({ routes: { 'GET /issues': () => [200, []], 'POST /issues': () => [201, data] } });
     const res = await read(await run(post(valid)));
     assert.equal(res.status, 201);
-    assert.deepEqual(res.body, { ok: true, number: 15, url: 'https://github.com/NoahHendrickson/glean/issues/15' });
+    assert.deepEqual(res.body, { ok: true, number: 15, url: 'https://github.com/NoahHendrickson/reverie/issues/15' });
   }
 });
 
