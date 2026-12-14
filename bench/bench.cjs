@@ -134,6 +134,9 @@ function report(result, dir, options) {
 
 // What a live command was asked to do, checked.
 function liveOptions(options, label) {
+    // The option's name before the rename. Refused, so a saved command can't
+    // measure whichever Reverie is running instead of the exe it names.
+    if (options.glean !== undefined) throw new Refusal('--glean is now --reverie <path to reverie.exe>');
     const suite = options.suite || 'standard';
     if (!run.SUITES[suite]) throw new Refusal(`Unknown suite "${suite}" (${Object.keys(run.SUITES).join(' or ')})`);
     const recorder = options.recorder || 'reverie';
