@@ -3,37 +3,151 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>glean — Lightweight game recorder for Windows</title>
-  <meta name="description" content="Record a full game or save the last minute as an MP4 with one hotkey. Download glean for Windows 10 and 11 with an NVIDIA GPU.">
-  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <title>Reverie: instant replay and recording for Windows</title>
+  <meta name="description" content="Reverie is lightweight, high quality recording and instant replay software for Windows 10 and 11 with an NVIDIA GPU.">
+  <meta name="theme-color" content="#04a2ca">
+  <meta property="og:title" content="Reverie">
+  <meta property="og:description" content="Lightweight, high quality recording and instant replay software for Windows.">
+  <link rel="icon" href="img/icon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/cinnabar-medium.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/cinnabar-mono-semibold.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
+  <script>
+    // Scale the 2560 x 1440 composition to the window. style.css does the same with
+    // CSS math; this covers browsers that do not accept it inside zoom.
+    (function () {
+      var root = document.documentElement;
+      function fit() {
+        var w = root.clientWidth;
+        var s = Math.min(w / 2560, window.innerHeight / 1440, 1.5);
+        root.style.setProperty('--s', String(s));
+        root.style.setProperty('--g', String(Math.max(0, (w / s - 2560) / 2)));
+        root.style.setProperty('--ps', String(Math.min(w * 0.95, 900) / 920));
+      }
+      fit();
+      window.addEventListener('resize', fit);
+    })();
+  </script>
 </head>
 <body>
-  <header>
-    <span class="brand"><img src="logo.svg" width="36" height="36" alt="">glean</span>
-    <a href="https://github.com/NoahHendrickson/glean/releases">
-      GitHub releases
-      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24">
-        <path d="M5 19 19 5M6 5h13v13"/>
-      </svg>
-    </a>
-  </header>
-  <main>
-    <div>
-      <h1>Save the<br>last minute<span>.</span></h1>
-      <p>glean is a lightweight game recorder for Windows. Press <kbd>Alt</kbd>&nbsp;+&nbsp;<kbd>F10</kbd> to save a clip, or record your whole session.</p>
-      <a class="download" href="https://github.com/NoahHendrickson/glean/releases/latest/download/glean.exe">
-        <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24">
-          <path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>
-        </svg>
-        Download for Windows
-      </a>
-      <small>Windows 10/11, NVIDIA GPU</small>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-chevron" viewBox="0 0 16 16"><path d="M12 6s-2.946 4-4 4c-1.054 0-4-4-4-4" fill="none" stroke="#fff" stroke-opacity=".65" stroke-width="1.33333" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 16 16"><path d="M13.3333 8H2.66667" fill="none" stroke="#fff" stroke-width="1.33333" stroke-linecap="round"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 2.66667V13.3333M13.3333 8H2.66667" fill="none" stroke="#fff" stroke-width="1.33333" stroke-linecap="round"/></symbol>
+    <symbol id="i-info" viewBox="0 0 16 16"><path d="M8 7.333c.368 0 .666.299.666.667v2.666a.667.667 0 0 1-1.333 0V8c0-.368.299-.667.667-.667ZM8 4.666a.834.834 0 1 1 0 1.667.834.834 0 0 1 0-1.667Z" fill="#fff"/><path d="M8 .666A7.334 7.334 0 1 1 8 15.333 7.334 7.334 0 0 1 8 .666ZM8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2Z" fill="#fff" fill-rule="evenodd"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 16 16"><path d="M5.5 3c.707 0 1.06 0 1.28.274.22.275.22.717.22 1.601v6.25c0 .884 0 1.326-.22 1.6-.22.275-.573.275-1.28.275-.707 0-1.06 0-1.28-.274C4 12.45 4 12.009 4 11.125v-6.25c0-.884 0-1.326.22-1.6C4.44 3 4.793 3 5.5 3Zm5 0c.707 0 1.06 0 1.28.274.22.275.22.717.22 1.601v6.25c0 .884 0 1.326-.22 1.6-.22.275-.573.275-1.28.275-.707 0-1.06 0-1.28-.274C9 12.45 9 12.009 9 11.125v-6.25c0-.884 0-1.326.22-1.6C9.44 3 9.793 3 10.5 3Z" fill="#fff"/></symbol>
+    <symbol id="i-gamepad" viewBox="0 0 16 16"><path d="M8 1.334c2.5 0 3.75 0 4.626.636.283.206.532.455.737.738C14 3.584 14 4.834 14 7.334v1.333c0 2.5 0 3.75-.637 4.626a3.33 3.33 0 0 1-.737.737c-.876.637-2.126.637-4.626.637s-3.75 0-4.626-.637a3.33 3.33 0 0 1-.737-.737C2 12.417 2 11.167 2 8.667V7.334c0-2.5 0-3.75.637-4.626.205-.283.454-.532.737-.738C4.25 1.334 5.5 1.334 8 1.334ZM6 9.5a.5.5 0 0 0-.5.5v.833h-.833a.5.5 0 0 0 0 1H5.5v.834a.5.5 0 0 0 1 0v-.834h.834a.5.5 0 0 0 0-1H6.5V10a.5.5 0 0 0-.5-.5Zm5.333.667a.5.5 0 0 0-.5.5V12a.5.5 0 0 0 1 0v-1.333a.5.5 0 0 0-.5-.5ZM6.333 4c-.517 0-.776 0-.98.085a1.08 1.08 0 0 0-.602.6c-.084.205-.084.465-.084.982 0 .517 0 .776.084.98.113.273.33.49.602.602.204.085.463.084.98.084h3.334c.517 0 .776 0 .98-.084.273-.113.49-.33.602-.602.085-.204.084-.463.084-.98 0-.518 0-.777-.084-.982a1.08 1.08 0 0 0-.602-.6C10.443 4 10.184 4 9.667 4H6.333Z" fill="#fff"/></symbol>
+    <symbol id="i-close" viewBox="0 0 16 16"><path d="M12.666 12.667 3.333 3.334m9.334-.001-9.333 9.333" fill="none" stroke="#fff" stroke-width="1.33333" stroke-linecap="round"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 16 16"><path d="M9.11 4.33h1.557c1.885 0 2.828 0 3.414.585.586.586.586 1.529.586 3.415v1.337c0 1.885 0 2.828-.586 3.414-.586.586-1.529.586-3.414.586H5.333c-1.885 0-2.828 0-3.414-.586-.586-.586-.586-1.529-.586-3.414V5.995c0-1.559 0-2.338.411-2.876.108-.141.234-.267.375-.375.538-.41 1.317-.41 2.876-.41.45 0 .674 0 .881.069.056.019.11.041.163.067.196.096.356.255.675.571l.518.515c.385.381.577.572.821.673.244.1.515.1 1.057.1Z" fill="none" stroke="#fff" stroke-opacity=".65" stroke-width="1.33333" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </svg>
+
+  <main class="hero">
+    <div class="stage">
+      <div class="copy">
+        <h1 class="lockup">
+          <img src="img/mark.svg" width="95" height="50" alt="">
+          <span>Reverie</span>
+        </h1>
+
+        <p class="pitch">
+          <span>Lightweight, high quality</span>
+          <span>recording and instant</span>
+          <span>replay software</span>
+        </p>
+
+        <div class="get">
+          <a class="download" href="https://github.com/NoahHendrickson/glean/releases/latest/download/glean.exe">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="28" height="28">
+              <path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            Download for Windows
+          </a>
+          <p class="meta">
+            <span>Windows 10 and 11 <span aria-hidden="true">&middot;</span> NVIDIA GPU</span>
+            <a href="https://github.com/NoahHendrickson/glean/releases">All releases on GitHub</a>
+          </p>
+        </div>
+
+        <figure class="epigraph">
+          <blockquote>
+            <p>&ldquo;Human memory is imperfect. Even the most treasured moments fade. But not for your kind, Maeve. Every image you see is recorded and stored. You have no past, because it is always present at your fingertips.&rdquo;</p>
+          </blockquote>
+          <figcaption>&mdash; <cite>Westworld</cite>, Season 3</figcaption>
+        </figure>
+      </div>
+
+      <div class="scene">
+      <img class="portrait" src="img/portrait.svg" width="730" height="1200" alt="" fetchpriority="high">
+      <div class="shot">
+      <div class="panel" role="img" aria-label="The Reverie Settings panel: frame rate, bitrate, codec, replay length, audio tracks, hotkeys and clip folder">
+        <div class="p-head" aria-hidden="true">
+          <span class="p-brand"><img src="img/mark-white.svg" width="22.8" height="12" alt="">Reverie</span>
+          <span class="p-status">
+            <span class="face icon"><svg><use href="#i-pause"/></svg></span>
+            <span class="chip"><i class="dot"></i>Replay ON<span class="dim">2:00 of 2:00</span><span class="dim">1.8 GB</span></span>
+            <span class="chip tall"><svg><use href="#i-gamepad"/></svg>Starfall</span>
+          </span>
+          <span class="icon bare"><svg><use href="#i-close"/></svg></span>
+        </div>
+
+        <div class="p-tabs" aria-hidden="true">
+          <span class="seg-track"><span class="seg">Clips</span><span class="seg on">Settings</span></span>
+        </div>
+
+        <div class="p-group" aria-hidden="true">
+          <h2>Video</h2>
+          <div class="row"><span class="lbl">Frame rate</span>
+            <span class="seg-track"><span class="seg">60 fps</span><span class="seg on">120 fps</span><span class="seg">144 fps</span><span class="seg">240 fps</span></span>
+          </div>
+          <div class="row"><span class="lbl">Bitrate</span>
+            <span class="face icon"><svg><use href="#i-minus"/></svg></span>
+            <span class="face value">150 Mbps</span>
+            <span class="face icon"><svg><use href="#i-plus"/></svg></span>
+          </div>
+          <div class="row"><span class="lbl">Codec</span>
+            <span class="face select" style="width:104px">AV1<svg><use href="#i-chevron"/></svg></span>
+            <span class="face select off" style="width:220px">2560x1440</span>
+          </div>
+          <div class="row"><span class="lbl">Replay buffer</span>
+            <span class="face select" style="width:104px">SSD<svg><use href="#i-chevron"/></svg></span>
+            <span class="face icon"><svg><use href="#i-info"/></svg></span>
+          </div>
+          <div class="row"><span class="lbl">Replay length</span>
+            <span class="seg-track"><span class="seg">30 s</span><span class="seg">1 min</span><span class="seg on">2 min</span><span class="seg">5 min</span><span class="seg">10 min</span><span class="seg">Custom</span></span>
+          </div>
+        </div>
+        <hr>
+        <div class="p-group" aria-hidden="true">
+          <h2>Audio</h2>
+          <div class="row"><span class="lbl">Clip audio</span><span class="face select wide">One track<svg><use href="#i-chevron"/></svg></span></div>
+          <div class="row"><span class="lbl">Recording audio</span><span class="face select wide">Mix + separate<svg><use href="#i-chevron"/></svg></span></div>
+          <div class="row"><span class="lbl">Microphone</span><span class="face select wide">Windows default (Microphone (Shure MV7))<svg><use href="#i-chevron"/></svg></span></div>
+          <div class="row"><span class="lbl">System audio</span><span class="face select wide">Windows default (Speakers (Realtek(R) Audio))<svg><use href="#i-chevron"/></svg></span></div>
+        </div>
+        <hr>
+        <div class="p-group" aria-hidden="true">
+          <h2>Hotkeys</h2>
+          <div class="row"><span class="lbl">Save clip</span><span class="well keys"><kbd>Alt</kbd><b>+</b><kbd>F10</kbd></span></div>
+          <div class="row"><span class="lbl">Start or stop recording</span><span class="well keys"><kbd>Alt</kbd><b>+</b><kbd>F9</kbd></span></div>
+          <div class="row"><span class="lbl">Open this panel</span><span class="well keys"><kbd>Alt</kbd><b>+</b><kbd>P</kbd></span></div>
+        </div>
+        <hr>
+        <div class="p-group" aria-hidden="true">
+          <div class="row"><span class="lbl">Folder</span>
+            <span class="well path"><svg><use href="#i-folder"/></svg>%USERPROFILE%\Videos\Reverie<span class="link">Change</span></span>
+          </div>
+        </div>
+        <hr>
+        <div class="p-foot" aria-hidden="true">
+          <span class="btn primary">Save</span>
+          <span class="btn face">Revert</span>
+          <span class="dim">Applying restarts the replay buffer.</span>
+        </div>
+        <i class="thumb" aria-hidden="true"></i>
+      </div>
+      </div>
+      </div>
     </div>
-    <a class="preview" href="settings.png">
-      <img src="settings.png" width="1840" height="1568"
-           alt="View glean Settings at full size, including video quality, replay buffer, audio tracks and hotkeys">
-    </a>
   </main>
 </body>
 </html>

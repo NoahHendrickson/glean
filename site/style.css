@@ -1,170 +1,528 @@
+@font-face { font-family: Cinnabar; src: url(fonts/cinnabar-regular.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: Cinnabar; src: url(fonts/cinnabar-medium.woff2) format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: Cinnabar Mono; src: url(fonts/cinnabar-mono-medium.woff2) format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: Cinnabar Mono; src: url(fonts/cinnabar-mono-semibold.woff2) format("woff2"); font-weight: 600; font-display: swap; }
+
 :root {
-  color-scheme: dark;
-  font-family: system-ui, sans-serif;
-  background: #0b0d0c;
-  color: #f7f9f8;
+  --cyan: #04a2ca;
+  --cream: #eeddbe;
+  --ink: #383b5a;
+  --sans: Cinnabar, "Segoe UI", system-ui, sans-serif;
+  --mono: "Cinnabar Mono", ui-monospace, Consolas, monospace;
+  --out: cubic-bezier(.23, 1, .32, 1);
+
+  /* Settings panel tokens, from the app's Figma variables */
+  --panel: #343434;
+  --panel-border: #444;
+  --hairline: #ffffff14;
+  --face: #575757;
+  --card: #ffffff14;
+  --text: #fff;
+  --text-2: #ffffffa6;
+  --text-3: #ffffff73;
+  --accent-text: #7ad6ee;
+
+  /* The page is drawn on a 2560 x 1440 stage, like the Figma frame, and scaled to fit.
+     The inline script in index.html sets the same values as plain numbers. */
+  --s: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
+  --ps: min(tan(atan2(95vw, 920px)), .978);
+  color-scheme: light;
 }
+
+* { box-sizing: border-box; }
+
+html { background: var(--cyan); }
 
 body {
-  max-width: 1200px;
+  margin: 0;
   min-height: 100svh;
-  margin: auto;
-  padding-inline: 6%;
-  display: grid;
-  grid-template-rows: auto 1fr;
+  background: var(--cyan);
+  color: var(--cream);
+  font-family: var(--sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-header, .brand, a {
+::selection { background: var(--cream); color: var(--cyan); }
+
+.hero {
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  overflow: clip;
+}
+
+.stage {
+  position: relative;
+  width: 2560px;
+  height: 1440px;
+  zoom: var(--s);
+}
+
+/* Portrait */
+
+.portrait {
+  position: absolute;
+  left: 22px;
+  top: 103px;
+  width: 730px;
+  height: 1200px;
+  user-select: none;
+  animation: develop .9s steps(6, end) both;
+}
+
+/* Copy column */
+
+.copy {
+  position: absolute;
+  left: 1067px;
+  top: 332px;
+  bottom: 134px;
+  width: 880px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.copy > * { animation: rise .8s var(--out) both; }
+.copy > :nth-child(2) { animation-delay: 70ms; }
+.copy > :nth-child(3) { animation-delay: 140ms; }
+.copy > :nth-child(4) { animation-delay: 260ms; }
+
+.lockup {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 24px;
+  padding: 16px;
+  background: var(--cream);
+  color: var(--cyan);
+  font: 600 72px/66px var(--mono);
+  letter-spacing: 0;
+}
+
+.lockup img { width: 95px; height: 50px; flex: none; }
+
+.pitch {
+  margin: 42px 0 0;
+  font: 500 56px/1.28 var(--sans);
+  letter-spacing: -.005em;
+}
+
+.pitch span { display: block; white-space: nowrap; }
+.pitch span:nth-child(2) { color: #eeddbecc; }
+.pitch span:nth-child(3) { color: #eeddbe99; }
+
+.get {
+  margin-top: 80px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 36px;
 }
 
-header {
-  justify-content: space-between;
-  padding-block: 32px;
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.brand {
-  font-size: 28px;
-  font-weight: 650;
-  letter-spacing: -0.03em;
-}
-
-a {
-  width: fit-content;
-  color: #c1c7c3;
-  text-decoration: none;
-}
-
-a:hover {
-  color: white;
-}
-
-a:focus-visible {
-  outline: 3px solid #7fdca5;
-  outline-offset: 5px;
-}
-
-svg {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-main {
-  display: grid;
-  grid-template-columns: 40% 54%;
-  gap: 6%;
-  align-items: center;
-  padding-block: 48px max(80px, 10vh);
-}
-
-h1 {
-  margin: 0;
-  font-size: clamp(3rem, 5.9vw, 5rem);
-  line-height: 1.02;
-  letter-spacing: -0.028em;
-}
-
-h1 span {
-  color: #32c473;
-}
-
-p {
-  max-width: 38ch;
-  margin: 24px 0 36px;
-  color: #b5bcb8;
-  font-size: clamp(1rem, 1.4vw, 1.1875rem);
-  line-height: 1.65;
-  text-wrap: pretty;
-}
-
-kbd {
-  padding: 1px 5px;
-  border: 1px solid #424744;
-  border-radius: 5px;
-  background: #212522;
-  font: 500 0.8em system-ui, sans-serif;
-  color: #e7ebe8;
+/* Below about 1400 px the requirements would crowd the panel, so they go under the button */
+@media (max-width: 1400px) {
+  .get { flex-direction: column; align-items: flex-start; gap: 28px; }
 }
 
 .download {
-  padding: 17px 24px;
-  gap: 12px;
-  border-radius: 10px;
-  background: #32c473;
-  color: #051c10;
-  font-size: 18px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  height: 80px;
+  padding: 0 32px 0 25px;
+  border: 2.5px solid #ffffff80;
+  border-radius: 15px;
+  background: var(--cream);
+  color: var(--ink);
+  font: 400 35px/1 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+  box-shadow: 0 0 2.5px 2.5px #00000033, 0 16px 32px -20px #06384a00;
+  transition: transform .25s var(--out), box-shadow .25s var(--out), background-color .2s ease;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.download:hover {
-  background: #50d98e;
-  color: #051c10;
+.download svg { width: 28px; height: 28px; flex: none; }
+
+@media (hover: hover) {
+  .download:hover {
+    background: #f4e6cb;
+    transform: translateY(-3px);
+    box-shadow: 0 0 2.5px 2.5px #00000033, 0 22px 36px -18px #06384a8c;
+  }
+  .meta a:hover { text-decoration-color: var(--cream); }
 }
 
-small {
-  display: block;
-  margin-top: 14px;
-  color: #989f9b;
+.download:active {
+  transform: translateY(0) scale(.985);
+  transition-duration: .08s;
 }
 
-.preview {
-  position: relative;
-  border-radius: 12px;
-  cursor: zoom-in;
+.download:focus-visible,
+.meta a:focus-visible {
+  outline: 3px solid var(--cream);
+  outline-offset: 5px;
 }
 
-.preview::before {
-  content: "";
+.meta {
+  margin: 0;
+  display: grid;
+  gap: 6px;
+  white-space: nowrap;
+  font: 400 max(20px, calc(13px / var(--s)))/1.35 var(--sans);
+  color: #eeddbecc;
+}
+
+.meta a {
+  color: var(--cream);
+  text-decoration: underline;
+  text-decoration-color: #eeddbe66;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: .22em;
+  transition: text-decoration-color .2s ease;
+  border-radius: 2px;
+}
+
+.epigraph {
+  margin: auto 0 0;
+  max-width: 689px;
+  font: 400 max(24px, calc(14px / var(--s)))/1.32 var(--sans);
+}
+
+.epigraph blockquote { margin: 0; }
+
+.epigraph p {
+  margin: 0;
+  text-indent: -.42em; /* hang the opening quote mark */
+  text-wrap: pretty;
+}
+
+.epigraph figcaption {
+  margin-top: 1.1em;
+  color: #eeddbebf;
+}
+
+.epigraph cite { font-style: normal; }
+
+.scene { display: contents; }
+
+/* Settings panel, rebuilt from the Figma frame at 1x */
+
+/* On windows wider than 16:9 the script sets --g, the spare width on each side in stage
+   pixels, so the panel still runs off the right edge instead of floating short of it. */
+.shot {
   position: absolute;
-  z-index: -1;
-  inset: -15% -6%;
-  background: radial-gradient(#448d63 0.8px, transparent 1px) center / 16px 16px, #153823;
-  mask-image: radial-gradient(ellipse, black 30%, transparent 72%);
+  left: calc(1995px + var(--g, 0) * 1px);
+  top: 194px;
 }
 
-.preview img {
-  width: 100%;
-  height: auto;
-  border-radius: inherit;
-  box-shadow: 0 24px 64px #0008;
+.panel {
+  position: relative;
+  width: 920px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: clip;
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  box-shadow: -8px 0 32px #00000033, -40px 40px 80px -40px #0a2f3d66;
+  color: var(--text);
+  font: 400 13px/1.35 var(--sans);
+  user-select: none;
+  animation: slide 1s var(--out) .18s both;
 }
 
-@media (max-width: 860px) {
-  header {
-    padding-block: 20px;
+.panel svg { width: 16px; height: 16px; flex: none; }
+
+.p-head {
+  height: 64px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px 0 24px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.p-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 14px/1.35 var(--mono);
+}
+
+.p-brand img { width: 22.8px; height: 12px; }
+
+.p-status { display: inline-flex; align-items: center; gap: 8px; }
+
+.face {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  background: var(--face);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  box-shadow: 0 0 1px 1px #00000033;
+  white-space: nowrap;
+}
+
+.icon { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; }
+.icon.bare { flex: none; }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--card);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.chip.tall { height: 32px; padding: 0 10px; }
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #20ef7c;
+  animation: live 2.4s ease-in-out 1.2s infinite;
+}
+
+.dim { color: var(--text-3); }
+
+.p-tabs { padding: 12px 20px; }
+
+.seg-track {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.seg {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text-2);
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.seg.on {
+  background: var(--face);
+  border-color: var(--hairline);
+  box-shadow: 0 0 1px 1px #00000033;
+  color: var(--text);
+}
+
+.p-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 24px;
+}
+
+.p-group h2 { margin: 0; font: 500 13px/1.35 var(--sans); }
+
+.row { height: 40px; display: flex; align-items: center; gap: 8px; }
+
+.lbl {
+  width: 160px;
+  flex: none;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.select {
+  position: relative;
+  padding: 0 31px 0 10px;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.select svg { position: absolute; right: 7px; top: 7px; }
+.select.wide { width: 380px; }
+.select.off { opacity: .4; }
+
+.value { padding: 0 10px; font-size: 14px; }
+
+.panel hr {
+  height: 1px;
+  margin: 11.5px 17px;
+  border: 0;
+  background: var(--hairline);
+  flex: none;
+}
+
+.well {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  background: var(--card);
+  white-space: nowrap;
+}
+
+.keys { width: 136px; gap: 4px; padding: 0 5px; }
+
+.keys kbd {
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--face);
+  font: 500 12px/1.35 var(--sans);
+}
+
+.keys b { width: 8px; text-align: center; font-weight: 400; color: var(--text-3); }
+
+.path { gap: 4px; padding: 0 0 0 6px; font-size: 14px; }
+.path .link { color: var(--accent-text); padding: 0 6px; margin-left: 4px; }
+
+.p-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  font-size: 12px;
+}
+
+.btn {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 14px;
+  opacity: .45;
+}
+
+.btn.primary {
+  background: var(--cyan);
+  border: 1px solid #ffffff52;
+  box-shadow: 0 0 1px 1px #00000033;
+}
+
+.thumb {
+  position: absolute;
+  left: 909px;
+  top: 140px;
+  width: 4px;
+  height: 772px;
+  border-radius: 2px;
+  background: #ffffff2e;
+}
+
+/* Motion */
+
+@keyframes develop { from { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translateY(18px); } }
+@keyframes slide { from { opacity: 0; transform: translateX(72px); } }
+@keyframes live { 50% { opacity: .35; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+/* Narrow and portrait windows: the same pieces, stacked */
+
+@media (max-width: 1060px), (max-aspect-ratio: 13/10) {
+  .hero { display: block; padding: 40px 24px 56px; }
+
+  .stage {
+    zoom: 1;
+    width: 100%;
+    height: auto;
+    max-width: 640px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
   }
 
-  main {
-    grid-template-columns: 1fr;
-    gap: 48px;
-    justify-items: center;
-    text-align: center;
-    padding-block: 44px;
+  .copy { display: contents; }
+
+  .copy > *, .portrait, .shot { position: static; }
+
+  .lockup {
+    order: 1;
+    align-self: flex-start;
+    gap: 13px;
+    padding: 9px;
+    font-size: 40px;
+    line-height: 37px;
   }
 
-  h1 {
-    font-size: clamp(2.75rem, 12vw, 4rem);
-  }
+  .lockup img { width: 53px; height: 28px; }
 
-  p {
-    margin-inline: auto;
+  .pitch { order: 2; margin-top: 28px; font-size: clamp(28px, 7.4vw, 44px); line-height: 1.22; }
+  .pitch span { white-space: normal; }
+
+  .get {
+    order: 3;
+    margin-top: 32px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 18px;
   }
 
   .download {
-    margin: auto;
-    padding-inline: 16px;
-    font-size: 16px;
+    justify-content: center;
+    height: 60px;
+    padding: 0 24px;
+    gap: 12px;
+    border-width: 2px;
+    border-radius: 12px;
+    font-size: 21px;
   }
 
-  .preview {
-    max-width: 640px;
+  .download svg { width: 22px; height: 22px; }
+
+  .meta { font-size: 15px; gap: 4px; white-space: normal; }
+
+  @media (min-width: 600px) {
+    .lockup { font-size: 52px; line-height: 48px; padding: 12px; gap: 17px; }
+    .lockup img { width: 69px; height: 36px; }
+    .get { align-items: flex-start; }
+    .download { padding: 0 30px 0 24px; }
+  }
+
+  .scene {
+    order: 4;
+    display: block;
+    margin-top: 56px;
+  }
+
+  .portrait {
+    display: block;
+    width: min(64%, 380px);
+    height: auto;
+  }
+
+  /* Overlap the panel on the portrait and let it run off the right edge, as on desktop */
+  .shot { width: 0; margin: calc(min(64%, 380px) * -1.3) 0 0 40%; }
+
+  .panel { zoom: var(--ps); }
+
+  .epigraph {
+    order: 6;
+    margin-top: 48px;
+    font-size: 16px;
+    max-width: 34em;
   }
 }
