@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -24,6 +24,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use super::audio::{AudioDevices, AudioNotices};
 use super::capture::monitor_size;
+use super::clip_save::{SaveEvent, write_clip_file};
 use super::disk;
 use super::game::Game;
 use super::overlay::{ClipEntry, Model, StorageInfo};
@@ -37,8 +38,8 @@ use crate::health::{Counter, Counts};
 use crate::holds;
 use crate::max_bitrate::Running;
 use crate::media::{AudioParams, HNS_PER_SECOND, TickSpan};
-use crate::mux::{MovieTimes, mp4_duration};
-use crate::replay::{ReplayBuffer, write_clip};
+use crate::mux::mp4_duration;
+use crate::replay::ReplayBuffer;
 use crate::update::UpdateState;
 
 /// The write totals are logged this often.
@@ -283,6 +284,10 @@ struct Recording {
     writer: JoinHandle<Result<Saved>>,
 }
 
+/// `notice.sound` of the settings in use, set wherever they are applied,
+/// so the tray's chimes can read it while the app state is busy.
+pub static NOTICE_SOUND: AtomicBool = AtomicBool::new(false);
+
 pub struct App {
     pub cfg: Config,
     dirs: Dirs,
@@ -337,9 +342,6 @@ pub enum Notice {
     Other(String),
 }
 
-/// Result of a background save, delivered back to the UI thread.
-pub type SaveResult = Result<PathBuf, String>;
-
 impl App {
     pub fn start(cfg: Config, dirs: Dirs) -> Result<Self> {
         let output = PathBuf::from(paths::expand(&cfg.output.folder));
@@ -357,6 +359,7 @@ impl App {
         if let Some(problem) = folder_problem {
             notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note::new("Clips folder missing", problem, true));
         }
+        NOTICE_SOUND.store(cfg.notice.sound, Ordering::Relaxed);
         Ok(Self {
             cfg,
             dirs,
@@ -687,15 +690,17 @@ impl App {
     }
 
     /// Save the replay buffer. Snapshotting and writing happen on a worker
-    /// thread; `done` runs there when finished.
-    pub fn save_clip(&mut self, done: impl FnOnce(SaveResult) + Send + 'static) {
+    /// thread; `report` runs there with the save's events (see
+    /// `SaveEvent`), or here, with `Finished` alone, if the save is refused.
+    pub fn save_clip(&mut self, mut report: impl FnMut(SaveEvent) + Send + 'static) {
+        let mut refused = |e: String| report(SaveEvent::Finished { result: Err(e) });
         let Some(shared) = self.shared().cloned() else {
-            done(Err("capture isn't running".into()));
+            refused("capture isn't running".into());
             return;
         };
         let seconds = self.cfg.replay.seconds as i64;
         if let Err(e) = self.ensure_output() {
-            done(Err(format!("{e:#}")));
+            refused(format!("{e:#}"));
             return;
         }
         let path = self.new_path("");
@@ -703,7 +708,7 @@ impl App {
         // same second, then picks another.
         let tmp = recording::part_path(&path);
         if let Err(e) = std::fs::File::create_new(&tmp) {
-            done(Err(format!("creating {}: {e}", tmp.display())));
+            refused(format!("creating {}: {e}", tmp.display()));
             return;
         }
         let audio = Self::audio_tracks(self.cfg.clip_layout().unwrap_or(TrackLayout::CLIP_DEFAULT));
@@ -724,38 +729,11 @@ impl App {
             // Audio runs ~150 ms behind video (capture margin + encoder), so
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
-            let result = (|| -> Result<(PathBuf, Option<TickSpan>)> {
-                // Streamed: from the SSD each payload is read from the file
-                // as the MP4 needs it, from RAM it is written straight from
-                // the buffer. Capture keeps running. A read that races an
-                // overwrite starts the file over (`File::create` truncates).
-                let video = || shared.video.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                // The MP4's creation time: when it is saved.
-                let times = MovieTimes::at(SystemTime::now());
-                let (out, span) = write_clip(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, times, || {
-                    let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-                    Ok(std::io::BufWriter::with_capacity(8 << 20, file))
-                })?;
-                drop(out); // flushed; closes the file before the rename
-                std::fs::rename(&tmp, &path)?;
-                Ok((path, span))
-            })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            match result {
-                Ok((p, span)) => {
-                    log::info!("saved {}", p.display());
-                    // Diagnostics: why frames in this clip were held.
-                    if let Some(span) = span {
-                        shared.log_held_frames("the saved clip", span);
-                    }
-                    done(Ok(p));
-                }
-                Err(e) => {
-                    log::error!("save failed: {e:#}");
-                    done(Err(format!("{e:#}")));
-                }
+            let video = || shared.video.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let span = write_clip_file(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, &tmp, path, report);
+            // Diagnostics: why frames in this clip were held.
+            if let Some(span) = span {
+                shared.log_held_frames("the saved clip", span);
             }
         });
     }
@@ -882,6 +860,7 @@ impl App {
                 self.output = output;
                 self.clip_cache = None;
             }
+            NOTICE_SOUND.store(now.notice.sound, Ordering::Relaxed);
             self.cfg = now;
             if restart {
                 log::info!("settings saved; the capture restart waits for the recording or clip save");
@@ -918,6 +897,7 @@ impl App {
                 Some(Notice::Other(format!("Settings are in use but couldn't be saved, so they'll reset next launch: {e:#}")))
             }
         };
+        NOTICE_SOUND.store(cfg.notice.sound, Ordering::Relaxed);
         self.cfg = cfg;
         self.output = output;
         self.clip_cache = None;

@@ -30,7 +30,7 @@ mod ui;
 mod view;
 
 pub use super::audio::AudioDevices;
-pub use notice::{clip_detail, show_notice};
+pub use notice::{NoticeKind, clip_detail, saving_detail, show_notice};
 pub use ui::{Overlay, ensure_com};
 
 /// A saved clip or recording, newest first in `Model::clips`.
