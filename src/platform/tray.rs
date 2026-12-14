@@ -33,7 +33,7 @@ use windows::Win32::UI::Shell::{
     NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, MB_ICONINFORMATION, MB_OK, MessageBoxW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, HICON, ICONINFO, SM_CXSMICON, WM_SETTINGCHANGE, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, HICON, ICONINFO, SM_CXSMICON, WM_SETTINGCHANGE, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, IDI_APPLICATION, IDI_WARNING, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     KillTimer, MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
@@ -50,7 +50,6 @@ use crate::chime::Chime;
 use crate::config::NoticeCorner;
 use crate::feedback::{MSG_GENERIC, Outcome, Report};
 use crate::hotkey::{Hotkey, Key};
-use crate::rename::{Autostart, RUN_VALUE, RunEntries};
 use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -94,6 +93,8 @@ const ID_OVERLAY: usize = 9;
 const ID_UPDATE: usize = 10;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Reverie's value under it.
+pub(super) const RUN_VALUE: &str = "Reverie";
 
 /// The single-instance lock's name.
 const LOCK: &str = "Local\\reverie-replay-buffer";
@@ -149,19 +150,6 @@ fn take_lock(own: &str, glean: &str, wait: Duration) -> Result<std::result::Resu
             return Ok(Err(holder));
         }
         std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// Says that Reverie won't start while glean runs, in a message box, and
-/// returns once it is closed.
-pub fn say_glean_is_running() {
-    unsafe {
-        MessageBoxW(
-            None,
-            w!("glean, Reverie's old version, is running. Both can't run at once.\n\nQuit glean (right-click its icon in the notification area, then Exit) and start Reverie again."),
-            w!("Reverie"),
-            MB_OK | MB_ICONINFORMATION,
-        );
     }
 }
 
@@ -1157,19 +1145,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 // ---------------------------------------------------------------------------
 // Start with Windows: a per-user Run entry (no admin, no service).
 
-fn exe_command() -> Result<String> {
+pub(super) fn exe_command() -> Result<String> {
     let exe = std::env::current_exe()?;
     Ok(format!("\"{}\"", exe.display()))
 }
 
 /// The per-user Run key, open for reading or changing.
-struct RunKey(HKEY);
+pub(super) struct RunKey(pub(super) HKEY);
 
 impl RunKey {
-    fn open(access: REG_SAM_FLAGS) -> Result<Self> {
+    pub(super) fn open(access: REG_SAM_FLAGS) -> Result<Self> {
         let mut key = HKEY::default();
         unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, access, &mut key) }.ok()?;
         Ok(Self(key))
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        let mut size = 0u32;
+        unsafe { RegQueryValueExW(self.0, &HSTRING::from(name), None, None, None, Some(&mut size)) }.is_ok()
+    }
+
+    /// Makes the value run `command`.
+    pub(super) fn set(&mut self, name: &str, command: &str) -> Result<()> {
+        let cmd: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = unsafe { std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2) };
+        Ok(unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_SZ, Some(bytes)) }.ok()?)
+    }
+
+    pub(super) fn delete(&mut self, name: &str) -> Result<()> {
+        Ok(unsafe { RegDeleteValueW(self.0, &HSTRING::from(name)) }.ok()?)
     }
 }
 
@@ -1181,44 +1185,11 @@ impl Drop for RunKey {
     }
 }
 
-impl crate::rename::RunEntries for RunKey {
-    fn exists(&self, name: &str) -> bool {
-        let mut size = 0u32;
-        unsafe { RegQueryValueExW(self.0, &HSTRING::from(name), None, None, None, Some(&mut size)) }.is_ok()
-    }
-
-    fn set(&mut self, name: &str, command: &str) -> Result<()> {
-        let cmd: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = unsafe { std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2) };
-        Ok(unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_SZ, Some(bytes)) }.ok()?)
-    }
-
-    fn delete(&mut self, name: &str) -> Result<()> {
-        Ok(unsafe { RegDeleteValueW(self.0, &HSTRING::from(name)) }.ok()?)
-    }
-}
-
 /// Whether the Run entry exists. Read from the registry each time, so the
 /// tray menu and the overlay agree even if it was removed elsewhere (Task
 /// Manager's Startup apps).
 pub(super) fn autostart_enabled() -> bool {
     RunKey::open(KEY_READ).is_ok_and(|key| key.exists(RUN_VALUE))
-}
-
-/// glean's "Start with Windows" entry becomes Reverie's, pointing at this
-/// exe (see `crate::rename::take_over_autostart`). Call on the first start
-/// that copied glean's settings.
-pub fn take_over_autostart() {
-    let result = exe_command().and_then(|command| {
-        let mut key = RunKey::open(KEY_READ | KEY_SET_VALUE)?;
-        Ok(crate::rename::take_over_autostart(&mut key, &command))
-    });
-    match result {
-        Ok(Autostart::Off) => {}
-        Ok(Autostart::TakenOver) => log::info!("rename: glean's startup entry is now Reverie's"),
-        Ok(Autostart::Failed(e)) => log::error!("rename: glean's startup entry stays glean's: {e}"),
-        Err(e) => log::error!("rename: glean's startup entry stays glean's: {e:#}"),
-    }
 }
 
 /// From the tray menu or the overlay's Settings.
@@ -1233,6 +1204,11 @@ fn change_autostart(hwnd: HWND, on: bool) {
 }
 
 fn set_autostart(on: bool) -> Result<()> {
+    // While glean's startup entry is there, turning this on moves it over
+    // instead, so the two never both start (see `super::rename`).
+    if on && let Some(result) = super::rename::enable_autostart() {
+        return result;
+    }
     let mut key = RunKey::open(KEY_SET_VALUE)?;
     if on { key.set(RUN_VALUE, &exe_command()?) } else { key.delete(RUN_VALUE) }
 }

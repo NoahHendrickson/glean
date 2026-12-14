@@ -372,6 +372,13 @@ impl Default for UpdatesConfig {
 }
 
 impl Config {
+    /// A settings file as read from disk. One that isn't UTF-8 (saved as
+    /// UTF-16, say) is an error like a mistake in the TOML.
+    pub fn from_file(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).context("reading reverie.toml: it isn't UTF-8 text")?;
+        Self::from_toml(text)
+    }
+
     pub fn from_toml(text: &str) -> Result<Self> {
         let mut cfg: Config = toml::from_str(text).context("reading reverie.toml")?;
         // A 0.2.x file: its clip layout carries over if the old switches
@@ -623,6 +630,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_file_that_isnt_utf8_doesnt_load() {
+        let utf16: Vec<u8> = "[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(Config::from_file(&utf16).is_err());
+        assert!(Config::from_file(b"[video]\nfps = 60\xff\n").is_err());
+        assert_eq!(Config::from_file(b"[video]\nfps = 60\n").unwrap().video.fps, 60);
+    }
 
     #[test]
     fn replay_length_sizes_the_ram_limit() {

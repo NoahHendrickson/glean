@@ -16,9 +16,9 @@ use windows::core::HSTRING;
 use crate::config::Config;
 
 pub struct Dirs {
-    /// `%APPDATA%\reverie`. Created by `crate::rename::carry_over` once
-    /// this process holds the single-instance lock, since whether it exists
-    /// says whether this is Reverie's first start.
+    /// `%APPDATA%\reverie`. Created by `platform::start` once this process
+    /// holds the single-instance lock, so a Reverie that won't start while
+    /// glean runs leaves nothing there.
     pub settings_dir: PathBuf,
     pub config_file: PathBuf,
     pub log_file: PathBuf,
@@ -41,19 +41,6 @@ impl Dirs {
             thumbs: local.join("thumbs"),
             replay_buffer: local.join("replay.buf"),
         })
-    }
-
-    /// Where a first start copies glean's files to.
-    pub fn rename_targets(&self) -> crate::rename::Targets<'_> {
-        crate::rename::Targets { settings_dir: &self.settings_dir, config_file: &self.config_file, thumbs: &self.thumbs }
-    }
-}
-
-/// glean's folders: Reverie's name until 0.5.0.
-pub fn legacy() -> crate::rename::Legacy {
-    crate::rename::Legacy {
-        roaming: PathBuf::from(expand("%APPDATA%")).join("glean"),
-        local: PathBuf::from(expand("%LOCALAPPDATA%")).join("glean"),
     }
 }
 
@@ -106,11 +93,13 @@ const HEADER: &str = "\
 ";
 
 /// Also returns a problem to tell the user about: a settings file that
-/// doesn't load (a typo in a hand edit, say) is renamed to `reverie.toml.bad`
-/// and replaced with the defaults, so Reverie still starts.
+/// doesn't load (a typo in a hand edit, or not UTF-8) is renamed to
+/// `reverie.toml.bad` and replaced with the defaults, so Reverie still
+/// starts. The problem is None only if the file loaded as it is or was
+/// missing.
 pub fn load_or_create_config(path: &Path) -> Result<(Config, Option<String>)> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match Config::from_toml(&text) {
+    match std::fs::read(path) {
+        Ok(bytes) => match Config::from_file(&bytes) {
             Ok(cfg) => Ok((cfg, None)),
             Err(e) => {
                 let bad = path.with_extension("toml.bad");
@@ -157,4 +146,24 @@ pub fn log_timestamp() -> String {
 fn stamp(sep: char) -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:04}-{:02}-{:02} {:02}{sep}{:02}{sep}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_file_that_isnt_utf8_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("reverie-paths-utf16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reverie.toml");
+        let utf16: Vec<u8> = "[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, &utf16).unwrap();
+        let (cfg, problem) = load_or_create_config(&path).unwrap();
+        assert_eq!(cfg, Config::default());
+        assert!(problem.is_some_and(|p| p.contains("reverie.toml.bad")));
+        assert_eq!(std::fs::read(path.with_extension("toml.bad")).unwrap(), utf16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -19,6 +19,7 @@ mod nvenc;
 mod nvenc_sys;
 mod overlay;
 mod paths;
+mod rename;
 mod recording;
 mod save_card;
 mod thumbs;
@@ -100,22 +101,20 @@ fn start() -> Result<()> {
         }
         Err(tray::Holder::Glean) => {
             log::warn!("not starting: glean is running");
-            tray::say_glean_is_running();
+            rename::say_glean_is_running();
             return Ok(());
         }
     };
-    // The first start copies glean's settings and takes over its startup
-    // entry (see `crate::rename`).
-    let carried = crate::rename::carry_over(&paths::legacy(), &dirs.rename_targets());
-    if carried.settings {
-        tray::take_over_autostart();
-    }
     std::fs::create_dir_all(&dirs.settings_dir).context("creating settings folder")?;
+    // A first start copies glean's settings, and finishes what a cut-short
+    // one left (see `crate::rename`).
+    let mut import = rename::begin_import(&dirs);
     // Only now, holding the lock, is it safe to delete a replay buffer
     // file a power cut left.
     disk::remove_stale(&dirs.replay_buffer);
 
     let (cfg, settings_problem) = paths::load_or_create_config(&dirs.config_file)?;
+    import.settings_loaded(settings_problem.is_none());
     // The size the monitor is captured at, for an automatic maximum; the
     // replay buffer is sized from the same (`App::start`).
     let capture = capture::monitor_size(cfg.video.monitor);
@@ -142,12 +141,10 @@ fn start() -> Result<()> {
     if after_crash {
         app.note("Reverie restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
     }
-    if carried.settings {
-        app.note(
-            "glean is now Reverie",
-            "Same app, new name. Your settings came across, and clips still save where they did. glean is still installed and untouched.",
-            false,
-        );
+    // glean's "Start with Windows" moves only now that Reverie is up, so a
+    // Reverie that can't start leaves glean starting at sign-in.
+    if let Some(notice) = import.finish(rename::take_over_autostart) {
+        app.note(notice.title, notice.text, notice.error);
     }
     let result = tray::run(app, after_update);
     log::info!("Reverie stopped");

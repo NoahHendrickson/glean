@@ -154,12 +154,13 @@ To remove Reverie: untick "Start with Windows", exit, then delete the folder, `%
 
 ### Coming from glean
 
-Reverie doesn't update from glean: glean 0.4.7 only installs a build signed as glean, from the old address. Install Reverie by hand next to it, for example in `C:\Tools\Reverie\`, quit glean (tray icon, Exit), and start `reverie.exe`. On its first start (when `%APPDATA%\reverie` doesn't exist yet), Reverie:
+Reverie doesn't update from glean: glean 0.4.7 only installs a build signed as glean, from the old address. Install Reverie by hand next to it, for example in `C:\Tools\Reverie\`, quit glean (tray icon, Exit), and start `reverie.exe`. On its first start, Reverie:
 
-- copies `%APPDATA%\glean\glean.toml` to `%APPDATA%\reverie\reverie.toml`, unchanged. Your clips folder comes with it, so clips keep going where they did (new installs use `Videos\Reverie`).
-- copies glean's gallery thumbnails to `%LOCALAPPDATA%\reverie\thumbs`, so the clips glean saved keep their pictures.
-- turns glean's "Start with Windows" entry into Reverie's, if it was on, so only Reverie starts at sign-in.
-- says "glean is now Reverie" with a card.
+- copies `%APPDATA%\glean\glean.toml` to `%APPDATA%\reverie\reverie.toml`, unchanged, unless that file already exists. Your clips folder comes with it, so clips keep going where they did (new installs use `Videos\Reverie`).
+- if those settings load: copies glean's gallery thumbnails to `%LOCALAPPDATA%\reverie\thumbs`, never replacing one Reverie has, so the clips glean saved keep their pictures;
+- then, once it is up, turns glean's "Start with Windows" entry into Reverie's, if it was on, so only Reverie starts at sign-in, and says "glean is now Reverie" with a card.
+
+`%APPDATA%\reverie\glean-import` records how far that got, so a first start that's cut short (a crash, a power cut) is finished by the next one. If the copied settings don't load, Reverie treats them like any settings file with an error: it sets the file aside as `reverie.toml.bad`, starts on the defaults, says so, and leaves "Start with Windows" with glean. If the copy itself fails, Reverie says so and starts on the defaults; to try again, quit Reverie, delete `%APPDATA%\reverie` and start it. Turning on "Start with Windows" in Reverie while glean's entry is still there moves that entry over too.
 
 Nothing of glean's is moved or deleted (its log isn't copied), so glean still works if you go back to it. Reverie and glean never run at the same time: Reverie says so and exits while glean is running, and glean exits while Reverie is. Once you're settled on Reverie, delete glean's folder, `%APPDATA%\glean` and `%LOCALAPPDATA%\glean`.
 
