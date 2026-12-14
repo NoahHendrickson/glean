@@ -41,6 +41,11 @@ pub enum Icon {
     Info,
     /// A handheld console, for the game chip. Drawn in the Figma file. Filled.
     Gameboy,
+    /// `VolumeHighIcon`: the chime volume's mute button while the chime is
+    /// heard.
+    Speaker,
+    /// `VolumeMute02Icon`: the same button while the chime is off.
+    SpeakerMuted,
     /// The app's mark, from the Reverie design: 95 x 50. Filled.
     Logo,
     /// The word "Reverie" as outlines, from the same design: 297 x 52, its
@@ -54,7 +59,7 @@ pub enum Icon {
 pub const WORDMARK_BASELINE: f32 = 50.4718;
 
 impl Icon {
-    pub const ALL: [Icon; 14] = [
+    pub const ALL: [Icon; 16] = [
         Icon::Close,
         Icon::Minus,
         Icon::Plus,
@@ -67,6 +72,8 @@ impl Icon {
         Icon::Play,
         Icon::Info,
         Icon::Gameboy,
+        Icon::Speaker,
+        Icon::SpeakerMuted,
         Icon::Logo,
         Icon::Wordmark,
     ];
@@ -170,6 +177,23 @@ impl Icon {
                  C15.2767 10.9995 15.6651 11.0004 15.9713 10.8735C16.3796 10.7044 16.7045 10.3796 16.8735 9.9712\
                  C17.0004 9.665 16.9995 9.2766 16.9995 8.5005C16.9995 7.7239 17.0004 7.3346 16.8735 7.0283\
                  C16.7045 6.6202 16.3794 6.2966 15.9713 6.1274C15.6651 6.0006 15.2767 6 14.5005 6H9.4995Z"
+            }
+            Icon::Speaker => {
+                "M14 14.8135V9.18646C14 6.04126 14 4.46866 13.0747 4.0773C12.1494 3.68593 11.0603 4.79793 8.88232 7.02192\
+                 C7.75439 8.17365 7.11085 8.42869 5.50604 8.42869C4.10257 8.42869 3.40084 8.42869 2.89675 8.77262\
+                 C1.85035 9.48655 2.00852 10.882 2.00852 12C2.00852 13.118 1.85035 14.5134 2.89675 15.2274\
+                 C3.40084 15.5713 4.10257 15.5713 5.50604 15.5713C7.11085 15.5713 7.75439 15.8264 8.88232 16.9781\
+                 C11.0603 19.2021 12.1494 20.3141 13.0747 19.9227C14 19.5313 14 17.9587 14 14.8135Z \
+                 M17 9C17.6254 9.81968 18 10.8634 18 12C18 13.1366 17.6254 14.1803 17 15 \
+                 M20 7C21.2508 8.36613 22 10.1057 22 12C22 13.8943 21.2508 15.6339 20 17"
+            }
+            Icon::SpeakerMuted => {
+                "M14 14.8135V9.18646C14 6.04126 14 4.46866 13.0747 4.0773C12.1494 3.68593 11.0603 4.79793 8.88232 7.02192\
+                 C7.75439 8.17365 7.11085 8.42869 5.50604 8.42869C4.10257 8.42869 3.40084 8.42869 2.89675 8.77262\
+                 C1.85035 9.48655 2.00852 10.882 2.00852 12C2.00852 13.118 1.85035 14.5134 2.89675 15.2274\
+                 C3.40084 15.5713 4.10257 15.5713 5.50604 15.5713C7.11085 15.5713 7.75439 15.8264 8.88232 16.9781\
+                 C11.0603 19.2021 12.1494 20.3141 13.0747 19.9227C14 19.5313 14 17.9587 14 14.8135Z \
+                 M18 10L22 14M18 14L22 10"
             }
             // Exported from the design as is: one path each, holes by even-odd.
             Icon::Logo => {
@@ -543,7 +567,9 @@ mod tests {
 
     #[test]
     fn every_icon_parses_and_stays_in_its_box() {
-        for icon in Icon::ALL {
+        for (i, icon) in Icon::ALL.into_iter().enumerate() {
+            // The renderer finds an icon's geometry at `icon as usize`.
+            assert_eq!(icon as usize, i, "{icon:?} is out of order in ALL");
             let segs = parse(icon.path()).unwrap_or_else(|e| panic!("{icon:?}: {e}"));
             assert!(matches!(segs.first(), Some(Seg::Move(..))), "{icon:?} starts with a move");
             let points = segs.iter().flat_map(|s| match *s {
