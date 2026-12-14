@@ -140,7 +140,7 @@ impl ReplayBuffer {
                     );
                     // Two lines: the overlay shows each on one line.
                     self.notice = Some(format!(
-                        "The replay buffer moved to RAM because {e}.\nHistory before that was cleared. glean tries the SSD again every minute."
+                        "The replay buffer moved to RAM because {e}.\nHistory before that was cleared. Reverie tries the SSD again every minute."
                     ));
                 }
             }

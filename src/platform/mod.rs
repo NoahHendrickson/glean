@@ -37,7 +37,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 /// Puts the calling thread in background mode: low CPU, disk and memory
 /// priority. For chores that can take as long as they need (saving a clip,
 /// update checks), so they never compete with the game. Only ever applied to
-/// glean's own threads.
+/// Reverie's own threads.
 pub(crate) fn background_thread() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
@@ -55,9 +55,9 @@ pub(crate) fn below_normal_thread() {
 
 pub fn run() -> Result<()> {
     let result = start();
-    // There is no console: an error that ends glean must reach the log.
+    // There is no console: an error that ends Reverie must reach the log.
     if let Err(e) = &result {
-        log::error!("glean couldn't run: {e:#}");
+        log::error!("Reverie couldn't run: {e:#}");
     }
     result
 }
@@ -72,7 +72,7 @@ fn start() -> Result<()> {
 
     let dirs = paths::Dirs::resolve()?;
     logger::init(&dirs.log_file);
-    log::info!("glean {} starting", env!("CARGO_PKG_VERSION"));
+    log::info!("Reverie {} starting", env!("CARGO_PKG_VERSION"));
     crash::install();
 
     // Started by the previous version at the end of an update, or after a
@@ -84,7 +84,7 @@ fn start() -> Result<()> {
     let wait = if after_update {
         log::info!("started by an update; waiting for the previous version to exit");
         // Generous: the files are already swapped, so giving up here would
-        // leave no glean running.
+        // leave no Reverie running.
         Duration::from_secs(30)
     } else if after_crash {
         log::warn!("restarted after a crash; waiting for the crashed process to exit");
@@ -136,13 +136,13 @@ fn start() -> Result<()> {
         app.note("Settings reset", problem, true);
     }
     if after_crash {
-        app.note("glean restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
+        app.note("Reverie restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
     }
     if renamed.settings {
         app.note("rewind is now glean", "Same app, new name. Your settings came across, and clips still save where they did.", false);
     }
     // The rename's card stands in for "glean updated".
     let result = tray::run(app, after_update && !renamed.settings);
-    log::info!("glean stopped");
+    log::info!("Reverie stopped");
     result
 }

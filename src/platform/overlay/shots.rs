@@ -267,7 +267,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("menu-install-error", |p, t| {
             p.set_model(with_update(|u| {
                 u.available = Some(release());
-                u.install_error = Some("glean's folder can't be written to".into());
+                u.install_error = Some("Reverie's folder can't be written to".into());
             }));
             p.relayout(t);
             open_menu(p, t);
@@ -321,7 +321,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("header-install-error-hover", |p, t| {
             p.set_model(with_update(|u| {
                 u.available = Some(release());
-                u.install_error = Some("glean's folder can't be written to".into());
+                u.install_error = Some("Reverie's folder can't be written to".into());
             }));
             p.relayout(t);
             hover(p, t, Id::UpdateLink);
@@ -371,7 +371,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.model.settings.video.max_mbps = Some(200);
             p.relayout(t);
         }),
-        // A number set in glean.toml (or kept from 0.4.6) is listed in
+        // A number set in reverie.toml (or kept from 0.4.6) is listed in
         // order while it is the one in use.
         ("settings-max-hand-set-open", |p, t| {
             p.tab = Tab::Settings;

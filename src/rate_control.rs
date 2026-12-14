@@ -117,7 +117,7 @@ pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
 /// power `PIXEL_RATE_EXPONENT`, so half the pixels per second get about 59%
 /// of the bits, not 50%. A rule of thumb, not a measurement: smaller and
 /// slower video needs more bits per pixel to look as clean, and the only
-/// figures glean has are Destiny 2 at 2560x1440, 120 fps (High 180-192
+/// figures Reverie has are Destiny 2 at 2560x1440, 120 fps (High 180-192
 /// Mbps, Ultra 285 in fights). Used for Auto's maximum and for the clip
 /// size estimates alike, so the two agree.
 const PIXEL_RATE_EXPONENT: f64 = 0.75;
@@ -160,7 +160,7 @@ impl QualityOption {
     }
 
     /// The option `rate` is for `codec`, or none when it is another mode or
-    /// level (set by hand in glean.toml).
+    /// level (set by hand in reverie.toml).
     pub fn of(rate: RateControl, codec: VideoCodec) -> Option<Self> {
         match rate {
             RateControl::Quality { level } => Self::ALL.into_iter().find(|option| option.level(codec) == level),
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(flat99.rate_control(flat99.max_mbps(None)).unwrap(), RateControl::Flat);
 
         // A file that asks for the default, in any case, saves without the
-        // new keys, so an older glean (which refuses them) still reads it.
+        // new keys, so an older version (which refuses them) still reads it.
         for text in ["rate_control = \"quality\"\n", "rate_control = \"Quality\"\n", "rate_control = \"QUALITY\"\n", ""] {
             let cfg = load(text).unwrap();
             assert_eq!(cfg, Config::default(), "{text}");

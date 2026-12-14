@@ -186,7 +186,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 pub fn run(app: App, updated: bool) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = w!("glean_tray");
+        let class = w!("reverie_tray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
         if RegisterClassW(&wc) == 0 {
             bail!("RegisterClassW failed");
@@ -194,7 +194,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("glean"),
+            w!("Reverie"),
             WS_OVERLAPPED,
             0,
             0,
@@ -221,7 +221,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
         try_add_icon(hwnd);
         register_hotkeys(hwnd);
         if updated {
-            notify(hwnd, "glean updated", &format!("Now running glean {CURRENT_VERSION}."), false);
+            notify(hwnd, "Reverie updated", &format!("Now running Reverie {CURRENT_VERSION}."), false);
         }
         // Checks run only if enabled when the timer fires, so turning them
         // on or off needs no timer changes.
@@ -504,17 +504,17 @@ fn tick(hwnd: HWND) {
 fn tooltip() -> String {
     with_state(|st| {
         if let Some(p) = &st.problem {
-            return format!("glean: {p}");
+            return format!("Reverie: {p}");
         }
         let recording = st.app.is_recording();
         let h = &st.app.cfg.hotkeys;
         match (st.app.paused(), recording) {
-            (_, true) => format!("glean: recording. {} stops", h.record),
-            (true, false) => "glean: replay paused".to_string(),
-            (false, false) => format!("glean: {} saves a clip, {} opens the overlay", h.save_clip, h.overlay),
+            (_, true) => format!("Reverie: recording. {} stops", h.record),
+            (true, false) => "Reverie: replay paused".to_string(),
+            (false, false) => format!("Reverie: {} saves a clip, {} opens the overlay", h.save_clip, h.overlay),
         }
     })
-    .unwrap_or_else(|| "glean".to_string())
+    .unwrap_or_else(|| "Reverie".to_string())
 }
 
 fn update_tip(hwnd: HWND) {
@@ -534,7 +534,7 @@ fn remove_icon(hwnd: HWND) {
 }
 
 /// A chime for a save, unless `notice.sound` is off. Asynchronous: Windows
-/// plays it from glean's own copy of the WAV (`crate::chime`), which must
+/// plays it from Reverie's own copy of the WAV (`crate::chime`), which must
 /// stay alive while it plays, hence the statics.
 fn chime(chime: Chime) {
     if !app::NOTICE_SOUND.load(Ordering::Relaxed) {

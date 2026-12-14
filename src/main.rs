@@ -8,6 +8,6 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("glean only runs on Windows. On other systems, `cargo test` exercises the core.");
+    eprintln!("Reverie only runs on Windows. On other systems, `cargo test` exercises the core.");
     std::process::exit(1);
 }
