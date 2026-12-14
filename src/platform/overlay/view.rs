@@ -1528,13 +1528,14 @@ fn paint_button(
     }
 }
 
-/// A thin indicator in the panel's right gutter (6 DIPs from the edge of a
-/// panel `panel_w` wide) when a viewport's content overflows.
-pub(super) fn scrollbar(b: &mut Builder, panel_w: f32, viewport: Rect, content_h: f32, scroll: f32, scroll_max: f32) {
+/// A thin indicator in the right gutter of what scrolls (6 DIPs in from
+/// `right`, its right edge: the panel's or the feedback form's) when a
+/// viewport's content overflows.
+pub(super) fn scrollbar(b: &mut Builder, right: f32, viewport: Rect, content_h: f32, scroll: f32, scroll_max: f32) {
     if scroll_max <= 0.0 || content_h <= 0.0 {
         return;
     }
-    let track = Rect::new(panel_w - 10.0, viewport.y + GRID, 4.0, (viewport.h - 2.0 * GRID).max(0.0));
+    let track = Rect::new(right - 10.0, viewport.y + GRID, 4.0, (viewport.h - 2.0 * GRID).max(0.0));
     let thumb_h = (track.h * viewport.h / content_h).clamp(24.0_f32.min(track.h), track.h);
     let y = track.y + (track.h - thumb_h) * (scroll / scroll_max);
     b.fill(Rect { y, h: thumb_h, ..track }, 2.0, Color::white(0.18));

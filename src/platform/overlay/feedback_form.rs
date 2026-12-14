@@ -35,6 +35,15 @@ const MIN_ROWS: usize = 3;
 const LINE: f32 = 16.0;
 const LINK_H: f32 = 24.0;
 const LINK_INSET: f32 = 6.0;
+/// The gaps down the form, shared by `form_chrome` and `build_feedback`:
+/// under the title row, under the text box, above the details link, above
+/// the details, above a failure, and above the buttons.
+const TITLE_GAP: f32 = 12.0;
+const BOX_GAP: f32 = 12.0;
+const LINK_GAP: f32 = 4.0;
+const DETAILS_GAP: f32 = 4.0;
+const MSG_GAP: f32 = 8.0;
+const BUTTONS_GAP: f32 = 16.0;
 /// The label column of "what is sent".
 const DETAIL_LABEL_W: f32 = 104.0;
 /// How long "Sent" shows before the form closes itself.
@@ -295,21 +304,21 @@ impl Panel {
         let inner_w = self.form_rect_w() - 2.0 * INSET;
         let lines = |s: &str, w: f32| wrapped(text, s, Font::Caption, w).len() as f32 * LINE;
         // The title row, the text box's padding and the buttons.
-        let fixed = INSET + CONTROL_H + 12.0 + 2.0 * textbox::INSET_Y + CONTROL_H + INSET;
+        let fixed = INSET + CONTROL_H + TITLE_GAP + 2.0 * textbox::INSET_Y + CONTROL_H + INSET;
         if f.sent() {
-            return (fixed + 16.0, 0.0);
+            return (fixed + BUTTONS_GAP, 0.0);
         }
-        let mut body = lines(INFO, inner_w) + 4.0 + LINK_H;
+        let mut body = lines(INFO, inner_w) + LINK_GAP + LINK_H;
         if f.details {
-            body += 4.0;
+            body += DETAILS_GAP;
             for (_, value) in self.feedback_app().rows() {
                 body += lines(value, inner_w - DETAIL_LABEL_W);
             }
         }
         if let Phase::Failed(m) = f.phase() {
-            body += 8.0 + lines(m, inner_w);
+            body += MSG_GAP + lines(m, inner_w);
         }
-        (fixed + 12.0 + 16.0, body)
+        (fixed + BOX_GAP + BUTTONS_GAP, body)
     }
 
     /// The form, dropping down from the bug button (`Builder::feedback_anchor`),
@@ -340,7 +349,7 @@ impl Panel {
             let choices = kinds.map(|(part, k)| (Id::Form(part), k.label().to_string(), f.kind == k)).to_vec();
             segmented(b, text, left + inner_w - total, y, choices, !f.locked());
         }
-        y += CONTROL_H + 12.0;
+        y += CONTROL_H + TITLE_GAP;
 
         let box_h = rows as f32 * textbox::LINE_H + 2.0 * textbox::INSET_Y;
         if let Phase::Sent { number, .. } = f.phase() {
@@ -352,12 +361,12 @@ impl Panel {
             if let Some(n) = number {
                 b.label(Rect::new(left, mid + 16.0, inner_w, LINE), filed_as(*n), Font::Caption, Align::Center, TEXT_SECONDARY);
             }
-            y += box_h + 16.0;
+            y += box_h + BUTTONS_GAP;
         } else {
             let placeholder = f.kind.placeholder();
             let r = Rect::new(left, y, inner_w, box_h);
             b.push(r, Some(Id::Form(Part::Text)), !f.locked(), Kind::TextBox { placeholder });
-            y += box_h + 12.0;
+            y += box_h + BOX_GAP;
             // The body, scrolled within what `prepare_feedback` gave it when
             // that is less than it needs.
             let (shown, needed) = f.body;
@@ -370,13 +379,13 @@ impl Panel {
                 b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, TEXT_SECONDARY);
                 y += LINE;
             }
-            y += 4.0;
+            y += LINK_GAP;
             let link = if f.details { DETAILS_HIDE } else { DETAILS_SHOW };
             let (lw, kind) = button(text, link, None, ButtonStyle::Link, None, None);
             b.push(Rect::new(left - LINK_INSET, y, lw, LINK_H), Some(Id::Form(Part::Details)), true, kind);
             y += LINK_H;
             if f.details {
-                y += 4.0;
+                y += DETAILS_GAP;
                 let app = self.feedback_app();
                 for (name, value) in app.rows() {
                     b.label(Rect::new(left, y, DETAIL_LABEL_W, LINE), name, Font::Caption, Align::Leading, TEXT_TERTIARY);
@@ -388,7 +397,7 @@ impl Panel {
                 }
             }
             if let Phase::Failed(m) = f.phase() {
-                y += 8.0;
+                y += MSG_GAP;
                 for line in wrapped(text, m, Font::Caption, inner_w) {
                     b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, RED);
                     y += LINE;
@@ -399,7 +408,7 @@ impl Panel {
                 scrollbar(b, x + w, view, needed, f.body_scroll, needed - shown);
                 y = view.bottom();
             }
-            y += 16.0;
+            y += BUTTONS_GAP;
         }
 
         // Near the limit, the count at the left of the buttons.
