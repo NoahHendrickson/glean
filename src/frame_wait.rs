@@ -80,13 +80,13 @@ impl FrameWait {
         Self { frame: HNS_PER_SECOND / i64::from(fps), window: BusyWindow::new(fps), vain: 0 }
     }
 
-    /// For the tick scheduled at `tick` that found no frame when it read the
-    /// pool at `read_at`: its wait, until half a frame interval after `tick`,
-    /// or None to repeat the previous picture at once. A tick that woke too
-    /// late to wait gets None.
-    pub fn start(&self, tick: i64, read_at: i64) -> Option<Wait> {
+    /// For the tick scheduled at `tick` that found no frame in the pool: its
+    /// wait, until half a frame interval after `tick`, or None to repeat the
+    /// previous picture at once. `now` is the time the tick is ready to wait;
+    /// one that is too late by then gets None.
+    pub fn start(&self, tick: i64, now: i64) -> Option<Wait> {
         let deadline = tick + self.frame / 2;
-        (self.pays_off() && read_at < deadline).then_some(Wait { deadline })
+        (self.pays_off() && now < deadline).then_some(Wait { deadline })
     }
 
     fn pays_off(&self) -> bool {

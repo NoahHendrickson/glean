@@ -342,12 +342,12 @@ fn read_pool(
     frame_wait: &mut FrameWait,
     tick: i64,
 ) -> Result<(Option<Frame>, i64, Drain)> {
-    // Before the first read, so that waiting for the ring's lock never eats
-    // into the wait.
-    let active = shared.active();
     let mut latest = capture.latest()?;
     let mut read_at = now_hns();
-    let wait = if latest.is_none() && active { frame_wait.start(tick, read_at) } else { None };
+    // `active` takes the ring's lock, and only a tick that found nothing
+    // asks. The wait is judged from the time after that, so a lock held for
+    // long leaves less of it, or none.
+    let wait = if latest.is_none() && shared.active() { frame_wait.start(tick, now_hns()) } else { None };
     if let Some(wait) = wait {
         while latest.is_none()
             && let Some(look) = wait.next_look(read_at)
