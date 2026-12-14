@@ -63,7 +63,8 @@ pub struct Frame {
     pub height: u32,
     /// What this call took from the pool, for `crate::holds`: how many
     /// frames (all but this one thrown away) and the compositor times of the
-    /// oldest and of this one.
+    /// oldest and of this one. Its `waited` is false here: the video loop
+    /// sets it.
     pub drain: Drain,
     // Keeps the pool buffer alive until the copy is issued.
     _frame: Direct3D11CaptureFrame,

@@ -32,6 +32,7 @@ use super::clock::now_hns;
 use super::nvenc::{EncodedPacket, Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
+use crate::frame_wait::FrameWait;
 use crate::health::{Counter, Health};
 use crate::holds::{Drain, Feed, HoldTracker};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
@@ -319,6 +320,61 @@ impl Drop for Pacer {
     }
 }
 
+/// Reads the capture pool for the tick scheduled at `tick`. If it finds
+/// nothing while something keeps video, the tick may wait for a frame
+/// (`FrameWait`): it looks again when the `Wait` says, and stops early when
+/// the pipeline is stopping, the monitor has gone, or the timer woke too far
+/// past the deadline (what is in the pool by then is the next tick's).
+/// Records the tick in `frame_wait`, and returns the frame if one came, when
+/// the pool was last read (or when the timer woke too late to read it again,
+/// so that a stalled loop shows as late), and what the tick took, for
+/// `crate::holds`. A wait cut short by stopping or a lost monitor is not
+/// counted as a wait.
+///
+/// The budget: the wait's deadline is half a frame interval after the tick,
+/// and the rest of the tick (reading back and submitting to the encoder)
+/// takes under a millisecond; NVENC lock waits in the log stay under 0.5 ms.
+/// A frame submitted after a wait gives the encoder that much less before it
+/// is read back: on the fast AV1 path, five intervals less half; on the
+/// B-frame path, read back at the next tick, a group not done by then makes
+/// that readback wait for the rest.
+fn read_pool(
+    capture: &mut Capture,
+    pacer: &Pacer,
+    shared: &Shared,
+    frame_wait: &mut FrameWait,
+    tick: i64,
+) -> Result<(Option<Frame>, i64, Drain)> {
+    let mut latest = capture.latest()?;
+    let mut read_at = now_hns();
+    // `active` takes the ring's lock, and only a tick that found nothing
+    // asks. The wait is judged from the time after that, so a lock held for
+    // long leaves less of it, or none.
+    let wait = if latest.is_none() && shared.active() { frame_wait.start(tick, now_hns()) } else { None };
+    let mut waited = wait.is_some();
+    if let Some(wait) = wait {
+        while latest.is_none()
+            && let Some(look) = wait.next_look(read_at)
+        {
+            pacer.sleep_until(look);
+            if shared.stop.load(Ordering::Relaxed) || capture.is_closed() {
+                waited = false;
+                break;
+            }
+            let woke = now_hns();
+            if !wait.in_time(woke) {
+                read_at = woke;
+                break;
+            }
+            latest = capture.latest()?;
+            read_at = now_hns();
+        }
+    }
+    let drain = Drain { waited, ..latest.as_ref().map_or(Drain::NONE, |f| f.drain) };
+    frame_wait.record(drain.frames, waited);
+    Ok((latest, read_at, drain))
+}
+
 pub fn run(cfg: Config, shared: Arc<Shared>) {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -367,6 +423,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     // while ticking; when this pipeline ends it applies what is queued and
     // ends the tracker's run.
     let mut holds = Feed::new(&shared.holds);
+    let mut frame_wait = FrameWait::new(fps);
 
     while !shared.stop.load(Ordering::Relaxed) {
         pacer.sleep_until(next_tick);
@@ -406,11 +463,9 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             }
         }
 
-        let latest = capture.latest()?;
-        // Diagnostics only: what this tick found, for `crate::holds`, fed
+        // `read_at` and `drain` are diagnostics only, for `crate::holds`, fed
         // below once `prepare_input` has decided whether anything is kept.
-        let read_at = now_hns();
-        let drain = latest.as_ref().map_or(Drain::NONE, |f| f.drain);
+        let (latest, read_at, drain) = read_pool(&mut capture, &pacer, shared, &mut frame_wait, tick)?;
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;
