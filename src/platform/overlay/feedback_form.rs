@@ -23,7 +23,7 @@ use super::render::Text;
 use super::textbox::{self, TextBox};
 use super::textwrap::{self, Measured};
 use super::theme::*;
-use super::view::{ButtonStyle, CONTROL_H, Icon, Item, Kind, button};
+use super::view::{Builder, ButtonStyle, CONTROL_H, FORM_TOP, Icon, Kind, button, segmented, segmented_width};
 
 /// The form's width, and the space inside its edge.
 const WIDTH: f32 = 456.0;
@@ -35,11 +35,6 @@ const MIN_ROWS: usize = 3;
 const LINE: f32 = 16.0;
 const LINK_H: f32 = 24.0;
 const LINK_INSET: f32 = 6.0;
-/// The segmented control, as `view::segmented` draws it.
-const SEG_PAD: f32 = 2.0;
-const SEG_GAP: f32 = 4.0;
-const SEG_INSET: f32 = 11.0;
-const SEG_RADIUS: f32 = 8.0;
 /// The label column of "what is sent".
 const DETAIL_LABEL_W: f32 = 104.0;
 /// How long "Sent" shows before the form closes itself.
@@ -134,14 +129,6 @@ impl FeedbackForm {
     }
 }
 
-fn item(rect: Rect, id: Option<Id>, enabled: bool, kind: Kind) -> Item {
-    Item { rect, clip: None, id, enabled, kind }
-}
-
-fn label(rect: Rect, s: impl Into<String>, font: Font, align: Align, color: Color) -> Item {
-    item(rect, None, true, Kind::Label { text: s.into(), font, align, color })
-}
-
 /// `s` wrapped to `w`, one string a line.
 fn wrapped(text: &Text, s: &str, font: Font, w: f32) -> Vec<String> {
     textwrap::wrap(&Measured(text, font), s, w).into_iter().map(|(a, b)| s[a..b].trim_end().to_string()).collect()
@@ -234,14 +221,13 @@ impl Panel {
         }
     }
 
-    /// Lays out the text box before the items are built.
+    /// Lays out the text box before the items are built: as many lines as
+    /// fit under the header with the rest of the form.
     pub(super) fn prepare_feedback(&mut self, text: &Text) {
         if !self.feedback.open {
             return;
         }
-        let (anchor, _) = self.form_anchor();
-        let (_, chrome) = self.form_items(text, 0);
-        let room = self.size.1 - GRID - (anchor.bottom() + 4.0) - chrome;
+        let room = self.size.1 - GRID - FORM_TOP - self.form_chrome(text);
         let rows = ((room / textbox::LINE_H).floor().max(0.0) as usize).clamp(MIN_ROWS, MAX_ROWS);
         let w = self.form_rect_w() - 2.0 * INSET - 2.0 * textbox::INSET_X;
         self.feedback.text.layout(&Measured(text, textbox::FONT), w, rows);
@@ -251,75 +237,96 @@ impl Panel {
         WIDTH.min(self.size.0 - 2.0 * GRID)
     }
 
-    /// The bug button, as last laid out, and where the form goes under it.
-    fn form_anchor(&self) -> (Rect, f32) {
-        let fallback = Rect::new(self.size.0 - 3.0 * 32.0 - 24.0, 16.0, 32.0, 32.0);
-        let anchor = self.items.iter().find(|i| i.id == Some(Id::Feedback)).map_or(fallback, |i| i.rect);
-        (anchor, (anchor.right() - self.form_rect_w()).max(GRID))
-    }
-
-    /// The form's items, empty while it is closed.
-    pub(super) fn feedback_items(&self, text: &Text) -> Vec<Item> {
-        if !self.feedback.open {
-            return Vec::new();
-        }
-        self.form_items(text, self.feedback.text.rows()).0
-    }
-
-    /// The form with a text box `rows` lines tall, and its height without
-    /// those lines.
-    fn form_items(&self, text: &Text, rows: usize) -> (Vec<Item>, f32) {
+    /// The form's height without the text box's lines, as `build_feedback`
+    /// lays it out.
+    pub(super) fn form_chrome(&self, text: &Text) -> f32 {
         let f = &self.feedback;
-        let (anchor, x) = self.form_anchor();
+        let inner_w = self.form_rect_w() - 2.0 * INSET;
+        let lines = |s: &str, w: f32| wrapped(text, s, Font::Caption, w).len() as f32 * LINE;
+        // The title row, and the text box's padding.
+        let mut h = INSET + CONTROL_H + 12.0 + 2.0 * textbox::INSET_Y;
+        if f.sent() {
+            h += 16.0;
+        } else {
+            h += 12.0 + lines(INFO, inner_w) + 4.0 + LINK_H;
+            if f.details {
+                h += 4.0;
+                for (_, value) in self.feedback_app().rows() {
+                    h += lines(value, inner_w - DETAIL_LABEL_W);
+                }
+            }
+            if let Phase::Failed(m) = f.phase() {
+                h += 8.0 + lines(m, inner_w);
+            }
+            h += 16.0;
+        }
+        // The buttons.
+        h + CONTROL_H + INSET
+    }
+
+    /// The form, dropping down from the bug button (`Builder::feedback_anchor`),
+    /// while it is open. The text box is `prepare_feedback`'s.
+    pub(super) fn build_feedback(&self, b: &mut Builder, text: &Text) {
+        let f = &self.feedback;
+        let Some(anchor) = b.feedback_anchor.filter(|_| f.open) else { return };
         let w = self.form_rect_w();
+        let x = (anchor.right() - w).max(GRID);
         let top = anchor.bottom() + 4.0;
         let (left, inner_w) = (x + INSET, w - 2.0 * INSET);
-        let mut items = Vec::new();
+        let rows = f.text.rows();
+        // The surface first, so the rest draws over it; its height is known
+        // at the end.
+        let surface = b.items.len();
+        b.push(Rect::new(x, top, w, 0.0), None, true, Kind::Popover { scroll: (0, 1, 1) });
         let mut y = top + INSET;
 
         let title = match f.kind {
             ReportKind::Bug => TITLE_BUG,
             ReportKind::Feedback => TITLE_FEEDBACK,
         };
-        items.push(label(Rect::new(left, y, inner_w, CONTROL_H), title, Font::BodyMedium, Align::Leading, TEXT));
+        b.label(Rect::new(left, y, inner_w, CONTROL_H), title, Font::BodyMedium, Align::Leading, TEXT);
         if !f.sent() {
-            self.kind_switch(&mut items, text, left + inner_w, y);
+            // Bug | Feedback, ending at the right edge.
+            let kinds = [(Part::Bug, ReportKind::Bug), (Part::Feedback, ReportKind::Feedback)];
+            let total = segmented_width(text, &kinds.map(|(_, k)| k.label()));
+            let choices = kinds.map(|(part, k)| (Id::Form(part), k.label().to_string(), f.kind == k)).to_vec();
+            segmented(b, text, left + inner_w - total, y, choices, !f.locked());
         }
         y += CONTROL_H + 12.0;
 
         let box_h = rows as f32 * textbox::LINE_H + 2.0 * textbox::INSET_Y;
         if let Phase::Sent { number, .. } = f.phase() {
             let card = Rect::new(left, y, inner_w, box_h);
-            items.push(item(card, None, true, Kind::Fill { color: CARD, radius: RADIUS }));
+            b.fill(card, RADIUS, CARD);
             let mid = card.center_y();
-            items.push(item(Rect::new(left, mid - 34.0, inner_w, 24.0), None, true, Kind::Glyph { icon: Icon::Check, color: ACCENT_TEXT }));
-            items.push(label(Rect::new(left, mid - 4.0, inner_w, 20.0), SENT, Font::BodyMedium, Align::Center, TEXT));
+            b.push(Rect::new(left, mid - 34.0, inner_w, 24.0), None, true, Kind::Glyph { icon: Icon::Check, color: ACCENT_TEXT });
+            b.label(Rect::new(left, mid - 4.0, inner_w, 20.0), SENT, Font::BodyMedium, Align::Center, TEXT);
             if let Some(n) = number {
-                items.push(label(Rect::new(left, mid + 16.0, inner_w, LINE), filed_as(*n), Font::Caption, Align::Center, TEXT_SECONDARY));
+                b.label(Rect::new(left, mid + 16.0, inner_w, LINE), filed_as(*n), Font::Caption, Align::Center, TEXT_SECONDARY);
             }
             y += box_h + 16.0;
         } else {
             let placeholder = f.kind.placeholder();
             let r = Rect::new(left, y, inner_w, box_h);
-            items.push(item(r, Some(Id::Form(Part::Text)), !f.locked(), Kind::TextBox { placeholder }));
+            b.push(r, Some(Id::Form(Part::Text)), !f.locked(), Kind::TextBox { placeholder });
             y += box_h + 12.0;
             for line in wrapped(text, INFO, Font::Caption, inner_w) {
-                items.push(label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, TEXT_SECONDARY));
+                b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, TEXT_SECONDARY);
                 y += LINE;
             }
             y += 4.0;
             let link = if f.details { DETAILS_HIDE } else { DETAILS_SHOW };
             let (lw, kind) = button(text, link, None, ButtonStyle::Link, None, None);
-            items.push(item(Rect::new(left - LINK_INSET, y, lw, LINK_H), Some(Id::Form(Part::Details)), true, kind));
+            b.push(Rect::new(left - LINK_INSET, y, lw, LINK_H), Some(Id::Form(Part::Details)), true, kind);
             y += LINK_H;
             if f.details {
                 y += 4.0;
                 let app = self.feedback_app();
                 for (name, value) in app.rows() {
-                    items.push(label(Rect::new(left, y, DETAIL_LABEL_W, LINE), name, Font::Caption, Align::Leading, TEXT_TERTIARY));
+                    b.label(Rect::new(left, y, DETAIL_LABEL_W, LINE), name, Font::Caption, Align::Leading, TEXT_TERTIARY);
                     let vx = left + DETAIL_LABEL_W;
                     for line in wrapped(text, value, Font::Caption, inner_w - DETAIL_LABEL_W) {
-                        items.push(label(Rect::new(vx, y, inner_w - DETAIL_LABEL_W, LINE), line, Font::Caption, Align::Leading, TEXT));
+                        b.label(Rect::new(vx, y, inner_w - DETAIL_LABEL_W, LINE), line, Font::Caption, Align::Leading, TEXT);
                         y += LINE;
                     }
                 }
@@ -327,7 +334,7 @@ impl Panel {
             if let Phase::Failed(m) = f.phase() {
                 y += 8.0;
                 for line in wrapped(text, m, Font::Caption, inner_w) {
-                    items.push(label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, RED));
+                    b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, RED);
                     y += LINE;
                 }
             }
@@ -338,7 +345,7 @@ impl Panel {
         let units = f.text.units();
         if !f.sent() && units >= COUNTER_FROM {
             let color = if units >= MAX_TEXT { AMBER } else { TEXT_TERTIARY };
-            items.push(label(Rect::new(left, y, inner_w / 2.0, CONTROL_H), count_line(units), Font::Caption, Align::Leading, color));
+            b.label(Rect::new(left, y, inner_w / 2.0, CONTROL_H), count_line(units), Font::Caption, Align::Leading, color);
         }
         // Send (or Close, once sent) at the right, Cancel before it: placed
         // from the right edge, then pushed left to right, the Tab order.
@@ -353,32 +360,14 @@ impl Panel {
         for (part, s, style, enabled) in buttons.into_iter().rev() {
             let (bw, kind) = button(text, s, None, style, None, None);
             bx -= bw;
-            row.push(item(Rect::new(bx, y, bw, CONTROL_H), Some(Id::Form(part)), enabled, kind));
+            row.push((Rect::new(bx, y, bw, CONTROL_H), part, enabled, kind));
             bx -= GRID;
         }
-        items.extend(row.into_iter().rev());
-        y += CONTROL_H + INSET;
-
-        let surface = item(Rect::new(x, top, w, y - top), None, true, Kind::Popover { scroll: (0, 1, 1) });
-        items.insert(0, surface);
-        (items, y - top - rows as f32 * textbox::LINE_H)
-    }
-
-    /// Bug | Feedback, ending at `right`.
-    fn kind_switch(&self, items: &mut Vec<Item>, text: &Text, right: f32, y: f32) {
-        let choices = [(Part::Bug, ReportKind::Bug), (Part::Feedback, ReportKind::Feedback)];
-        let widths: Vec<f32> = choices.iter().map(|(_, k)| text.measure(k.label(), Font::Control) + 2.0 * SEG_INSET).collect();
-        let total = 2.0 * SEG_PAD + widths.iter().sum::<f32>() + SEG_GAP;
-        let x = right - total;
-        items.push(item(Rect::new(x, y, total, CONTROL_H), None, true, Kind::Fill { color: CARD, radius: SEG_RADIUS }));
-        let mut sx = x + SEG_PAD;
-        for ((part, kind), sw) in choices.into_iter().zip(widths) {
-            let selected = self.feedback.kind == kind;
-            let r = Rect::new(sx, y + SEG_PAD, sw, CONTROL_H - 2.0 * SEG_PAD);
-            let segment = Kind::Segment { label: kind.label().into(), selected };
-            items.push(item(r, Some(Id::Form(part)), !self.feedback.locked(), segment));
-            sx += sw + SEG_GAP;
+        for (r, part, enabled, kind) in row.into_iter().rev() {
+            b.push(r, Some(Id::Form(part)), enabled, kind);
         }
+        y += CONTROL_H + INSET;
+        b.items[surface].rect.h = y - top;
     }
 
     /// What is sent with the text, as the form lists it: the snapshot taken

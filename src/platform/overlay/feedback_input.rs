@@ -227,6 +227,33 @@ mod tests {
         m
     }
 
+    /// `prepare_feedback` sizes the text box from `form_chrome`, which has
+    /// to be the built form's height without the box's lines.
+    #[test]
+    fn the_chrome_is_the_built_form_without_its_lines() {
+        let (mut p, text) = panel();
+        let check = |p: &Panel, what: &str| {
+            let form = p.items.iter().find(|i| matches!(i.kind, super::super::view::Kind::Popover { .. })).unwrap().rect;
+            let lines = p.feedback.text.rows() as f32 * textbox::LINE_H;
+            assert_eq!(form.h - lines, p.form_chrome(&text), "{what}");
+        };
+        open(&mut p, &text);
+        check(&p, "editing");
+        click(&mut p, &text, Id::Form(Part::Details));
+        check(&p, "details shown");
+        type_text(&mut p, "it froze");
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let (id, started, _) = report_of(p.form_key(VK_RETURN, ctrl, false));
+        app_replies(&mut p, id, started, Some(Outcome::Failed(MSG_NETWORK.into())));
+        p.relayout(&text);
+        check(&p, "failed");
+        let (id, started, _) = report_of(p.form_key(VK_RETURN, ctrl, false));
+        app_replies(&mut p, id, started, Some(Outcome::Sent { number: Some(12) }));
+        p.relayout(&text);
+        assert!(p.feedback.sent());
+        check(&p, "sent");
+    }
+
     #[test]
     fn opens_with_hotkeys_suspended_and_escape_closes_it_only() {
         let (mut p, text) = panel();

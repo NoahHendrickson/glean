@@ -174,26 +174,28 @@ pub enum Mark {
 
 /// Collects items, applying the current scroll offset and viewport.
 #[derive(Default)]
-struct Builder {
-    items: Vec<Item>,
+pub(super) struct Builder {
+    pub(super) items: Vec<Item>,
     clip: Option<Rect>,
     dy: f32,
     /// Where the open dropdown's button is on screen, for its list.
     dropdown_anchor: Option<Rect>,
     /// Rows the open dropdown's list has room for.
     dropdown_rows: Option<usize>,
+    /// Where the bug button is, for the feedback form under it.
+    pub(super) feedback_anchor: Option<Rect>,
 }
 
 impl Builder {
-    fn push(&mut self, rect: Rect, id: Option<Id>, enabled: bool, kind: Kind) {
+    pub(super) fn push(&mut self, rect: Rect, id: Option<Id>, enabled: bool, kind: Kind) {
         self.items.push(Item { rect: rect.offset_y(self.dy), clip: self.clip, id, enabled, kind });
     }
 
-    fn label(&mut self, rect: Rect, text: impl Into<String>, font: Font, align: Align, color: Color) {
+    pub(super) fn label(&mut self, rect: Rect, text: impl Into<String>, font: Font, align: Align, color: Color) {
         self.push(rect, None, true, Kind::Label { text: text.into(), font, align, color });
     }
 
-    fn fill(&mut self, rect: Rect, radius: f32, color: Color) {
+    pub(super) fn fill(&mut self, rect: Rect, radius: f32, color: Color) {
         self.push(rect, None, true, Kind::Fill { color, radius });
     }
 
@@ -245,6 +247,10 @@ const CARD_OVERLAY_INSET: f32 = 6.0;
 
 /// The header (logo, status, close) and its bottom hairline.
 const HEADER_H: f32 = 64.0;
+/// The top of the header's buttons, and where the feedback form starts:
+/// 4 DIPs under the bug button.
+const HEADER_BUTTON_Y: f32 = HEADER_H / 2.0 - 16.0;
+pub(super) const FORM_TOP: f32 = HEADER_BUTTON_Y + CONTROL_H + 4.0;
 /// Space between the header, the notice banner and the tabs, and below
 /// the tabs.
 const TABS_GAP: f32 = 16.0;
@@ -322,16 +328,27 @@ pub(super) fn button(text: &Text, label: &str, hint: Option<&str>, style: Button
 }
 
 /// Lays out a segmented control at (x, y) and returns its width.
-fn segmented(b: &mut Builder, text: &Text, x: f32, y: f32, choices: Vec<(Id, String, bool)>) -> f32 {
-    let widths: Vec<f32> = choices.iter().map(|(_, s, _)| text.measure(s, Font::Control) + 2.0 * SEG_INSET).collect();
-    let total = 2.0 * SEG_PAD + widths.iter().sum::<f32>() + SEG_GAP * widths.len().saturating_sub(1) as f32;
+pub(super) fn segmented(b: &mut Builder, text: &Text, x: f32, y: f32, choices: Vec<(Id, String, bool)>, enabled: bool) -> f32 {
+    let widths: Vec<f32> = choices.iter().map(|(_, s, _)| segment_w(text, s)).collect();
+    let labels: Vec<&str> = choices.iter().map(|(_, s, _)| s.as_str()).collect();
+    let total = segmented_width(text, &labels);
     b.fill(Rect::new(x, y, total, CONTROL_H), SEG_RADIUS, CARD);
     let mut sx = x + SEG_PAD;
     for ((id, label, selected), w) in choices.into_iter().zip(widths) {
-        b.push(Rect::new(sx, y + SEG_PAD, w, CONTROL_H - 2.0 * SEG_PAD), Some(id), true, Kind::Segment { label, selected });
+        b.push(Rect::new(sx, y + SEG_PAD, w, CONTROL_H - 2.0 * SEG_PAD), Some(id), enabled, Kind::Segment { label, selected });
         sx += w + SEG_GAP;
     }
     total
+}
+
+fn segment_w(text: &Text, label: &str) -> f32 {
+    text.measure(label, Font::Control) + 2.0 * SEG_INSET
+}
+
+/// How wide `segmented` draws these labels.
+pub(super) fn segmented_width(text: &Text, labels: &[&str]) -> f32 {
+    let widths: f32 = labels.iter().map(|s| segment_w(text, s)).sum();
+    2.0 * SEG_PAD + widths + SEG_GAP * labels.len().saturating_sub(1) as f32
 }
 
 /// A status chip: an optional dot or icon, then text runs in their colours.
@@ -391,7 +408,7 @@ impl Panel {
         };
         // Last, so they draw over everything and the list is hit first.
         self.build_dropdown_list(&mut b, text);
-        b.items.extend(self.feedback_items(text));
+        self.build_feedback(&mut b, text);
         self.build_tooltip(&mut b, text);
         (b.items, scroll_max, b.dropdown_rows)
     }
@@ -524,7 +541,7 @@ impl Panel {
         b.label(name, "glean", Font::ControlMedium, Align::Leading, TEXT);
 
         // The close button's icon lines up with content at PAD.
-        let close = Rect::new(w - PAD + GRID - CONTROL_H, mid - 16.0, CONTROL_H, CONTROL_H);
+        let close = Rect::new(w - PAD + GRID - CONTROL_H, HEADER_BUTTON_Y, CONTROL_H, CONTROL_H);
         b.push(close, Some(Id::Close), true, Kind::IconButton { icon: Icon::Close, framed: false });
 
         // The settings menu: start with Windows, the clips folder, updates.
@@ -536,6 +553,7 @@ impl Panel {
         b.push(gear, Some(Id::Select(Select::Menu)), true, Kind::IconButton { icon: Icon::Settings, framed: false });
         // Feedback and bug reports (`feedback_form.rs`).
         let bug = Rect { x: gear.x - 4.0 - CONTROL_H, ..gear };
+        b.feedback_anchor = Some(bug);
         b.push(bug, Some(Id::Feedback), true, Kind::IconButton { icon: Icon::Bug, framed: false });
 
         // Once a new version is known: "Update to X.Y.Z", which installs
@@ -618,7 +636,7 @@ impl Panel {
             .into_iter()
             .map(|(tab, label)| (Id::Tab(tab), label.to_string(), self.tab == tab))
             .collect();
-        segmented(b, text, PAD, y, tabs);
+        segmented(b, text, PAD, y, tabs, true);
         y + CONTROL_H + TABS_GAP
     }
 
