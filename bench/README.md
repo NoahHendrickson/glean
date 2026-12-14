@@ -318,7 +318,15 @@ longer than 20 s reaches back before the scene started. Start and stop
 recordings are not exercised, and its clip is taken from your Videos
 folder into the result folder (`--nvidia-folder` if yours is elsewhere).
 Compare the two `report.md` files side by side; a baseline is per recorder.
-This mode has not been run yet.
+
+The NVIDIA app's overlay has to be on (Settings > Features in the NVIDIA
+app); the run stops before it changes anything if it is not. With the
+overlay on, the NVIDIA app shows a "Press Alt+P" notice over the top right
+of the scene for the first seconds of every run. Instant Replay leaves the
+notice out of its own clip, but glean records the screen as it is, so a
+glean pass run with the overlay on scores lower on the static text and the
+hard stretch than one run with it off. Compare glean's quality from passes
+with the overlay off, or with that notice turned off in the NVIDIA app.
 
 ## Other commands
 

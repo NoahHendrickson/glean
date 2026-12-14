@@ -100,7 +100,7 @@ impl HoldTracker {
         }
         if span.seconds > 0 {
             first += &format!(
-                "; busy ticks, frames thrown away and ages are counted over the {} whole seconds it touches",
+                "; busy ticks, frames thrown away, waits and ages are counted over the {} whole seconds it touches",
                 span.seconds
             );
         }
@@ -122,9 +122,10 @@ impl HoldTracker {
             let mut line = format!(
                 "held frames in {what}, holds {from}-{} of {total} (#position from the start counted in frame intervals \
                  (nominal: after a stall it is not the file's frame number), ms from the start: \
-                 missed frame composed ms after the tick, frame intervals between the frames captured either side; \
+                 missed frame composed ms after the held tick last read the pool, frame intervals between the frames captured either side; \
                  x2 = two frames held, T = next to a thrown-away frame (routine when the monitor is faster than the recording), L = the video loop itself was late, \
-                 L? = unclear: the loop read late, but no frame was captured for that tick either):",
+                 L? = unclear: the loop read late, but no frame was captured for that tick either, \
+                 W = a held tick waited for the frame, until about half a frame interval after the tick, and none came):",
                 from + chunk.len() - 1
             );
             for h in chunk {
@@ -150,6 +151,9 @@ impl HoldTracker {
         }
         if h.near_thrown {
             s += " T";
+        }
+        if h.waited {
+            s += " W";
         }
         s += match h.cause {
             Cause::Capture => "",
@@ -287,7 +291,7 @@ mod tests {
         let mut t = HoldTracker::new(fps as u32);
         let seconds = SLOTS as i64 + 100;
         for i in 0..seconds * fps {
-            t.tick(i * frame, i * frame + WAKE, Drain { frames: 1, oldest: Some(i * frame), newest: Some(i * frame) });
+            t.tick(i * frame, i * frame + WAKE, Drain { frames: 1, oldest: Some(i * frame), newest: Some(i * frame), waited: false });
         }
         let end = seconds * HNS_PER_SECOND;
         assert!(!t.stats_between(0, end).complete);
