@@ -54,11 +54,13 @@ pub struct Targets {
     pub thumbs: PathBuf,
 }
 
-/// Something to tell the owner once Reverie is up.
+/// Something to tell the owner once Reverie is up. The card shows each
+/// of `title` and `text` on one line, 294 DIPs wide, so both are short;
+/// the log has the details.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
     pub title: &'static str,
-    pub text: String,
+    pub text: &'static str,
     pub error: bool,
 }
 
@@ -81,8 +83,10 @@ enum Step {
     /// Reverie's settings file is glean's and loads, and the thumbnails
     /// came across: "Start with Windows" and the card follow in `finish`.
     Loaded,
-    /// Copying glean's settings failed, for this reason.
-    CopyFailed(String),
+    /// glean's settings didn't come across: their file couldn't be looked
+    /// at, the "pending" marker couldn't be written, or the copy failed.
+    /// Reverie starts on its defaults; the log says why.
+    Failed,
 }
 
 impl Import {
@@ -109,23 +113,27 @@ impl Import {
     pub fn finish(self, take_over: impl FnOnce() -> Autostart) -> Option<Notice> {
         match self.step {
             Step::Nothing => None,
-            Step::CopyFailed(e) => Some(Notice {
+            Step::Failed => Some(Notice {
                 title: "glean's settings didn't come across",
-                text: format!(
-                    "Reverie couldn't copy them ({e}), so it is using the default settings. To try again, quit Reverie, delete the folder %APPDATA%\\reverie and start Reverie."
-                ),
+                text: "Reverie is using its defaults. The log says why.",
                 error: true,
             }),
             Step::Loaded => {
                 let autostart = take_over();
                 mark(&self.to, DONE);
-                let mut text = String::from(
-                    "Same app, new name. Your settings came across, and clips still save where they did. glean is still installed and untouched.",
-                );
-                if matches!(autostart, Autostart::Failed(_)) {
-                    text.push_str(" glean still starts with Windows: turn on Start with Windows in Reverie to switch it over.");
-                }
-                Some(Notice { title: "glean is now Reverie", text, error: false })
+                Some(match autostart {
+                    // Which entries are left isn't known for sure: the log says.
+                    Autostart::Failed(_) => Notice {
+                        title: "Start with Windows didn't move",
+                        text: "Turn it on in the tray. Your settings came across.",
+                        error: true,
+                    },
+                    Autostart::Off | Autostart::TakenOver => Notice {
+                        title: "glean is now Reverie",
+                        text: "Your settings and clips folder came across.",
+                        error: false,
+                    },
+                })
             }
         }
     }
@@ -182,12 +190,16 @@ fn resume(glean: &GleanDirs, to: &Targets) -> Step {
     }
 }
 
-/// Copying glean's settings failed: Reverie starts on the defaults, and
-/// later starts don't try again (they would take the defaults for glean's).
+/// glean's settings can't be brought across: Reverie starts on the
+/// defaults, and later starts don't try again (they would take the
+/// defaults for glean's).
 fn failed(to: &Targets, e: &io::Error) -> Step {
-    log::error!("rename: copying glean's settings failed: {e}");
+    log::error!(
+        "rename: glean's settings couldn't be brought across ({e}), so Reverie starts on its defaults. To try again, quit Reverie, delete {} and start it.",
+        to.settings_dir.display()
+    );
     mark(to, DONE);
-    Step::CopyFailed(e.to_string())
+    Step::Failed
 }
 
 fn mark(to: &Targets, state: &str) {
@@ -635,6 +647,23 @@ mod tests {
         assert!(s.start(&mut run).is_empty());
         assert_eq!(fs::read_to_string(s.config()).unwrap(), DEFAULTS);
         assert!(run.exists(GLEAN_RUN_VALUE));
+    }
+
+    #[test]
+    fn a_failed_takeover_says_so_on_the_card() {
+        let s = Scratch::new("takeover-failed");
+        s.glean_install();
+        let mut run = FakeRun { fail_delete: Some(GLEAN_RUN_VALUE), ..with_glean() };
+        let (import, _) = s.load();
+        let notice = import.finish(|| take_over_autostart(&mut run, OWN, EXE)).unwrap();
+        let failed = Notice {
+            title: "Start with Windows didn't move",
+            text: "Turn it on in the tray. Your settings came across.",
+            error: true,
+        };
+        assert_eq!(notice, failed);
+        assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+        assert_eq!(s.marker().as_deref(), Some(DONE));
     }
 
     /// Holds glean's settings file so it can't be read: on Windows, open
