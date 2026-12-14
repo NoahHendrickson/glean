@@ -1452,7 +1452,7 @@ impl Panel {
                 // "Saving…" until the app reports them back (`set_model`).
                 self.status = None;
                 self.hotkey_error = None;
-                let restart = self.model.settings.needs_capture_restart(&cfg, self.model.capture_size);
+                let restart = self.model.settings.needs_capture_restart(&cfg, self.model.max_mbps, self.model.capture_size);
                 self.sent = Some(Sent { at: Instant::now(), settings: cfg.clone(), restart });
                 out.push(Effect::Send(Action::ApplySettings(Box::new(cfg))));
             }
@@ -2122,10 +2122,10 @@ mod tests {
         // default doesn't, but is saved.
         let mut p = load("rate_control = \"flat\"\n");
         p.activate(Id::Choice(Select::Quality, 1));
-        assert!(p.model.settings.needs_capture_restart(p.settings(), None));
+        assert!(p.model.settings.needs_capture_restart(p.settings(), None, None));
         let mut p = load("");
         p.activate(Id::Choice(Select::Quality, 0));
-        assert!(!p.model.settings.needs_capture_restart(p.settings(), None));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), None, None));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(sends_settings(&p.tick()));
 
@@ -2197,11 +2197,11 @@ mod tests {
         p.model.capture_size = Some((2560, 1440));
         p.activate(Id::Choice(Select::MaxBitrate, 4));
         assert_eq!(p.settings().video.max_mbps, Some(300));
-        assert!(!p.model.settings.needs_capture_restart(p.settings(), p.model.capture_size));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), None, p.model.capture_size));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert_eq!(sent_settings(p.tick()).map(|c| c.video.max_mbps), Some(Some(300)));
         // A different number restarts capture.
-        assert!(p.model.settings.needs_capture_restart(&Config::from_toml("[video]\nmax_mbps = 200\n").unwrap(), p.model.capture_size));
+        assert!(p.model.settings.needs_capture_restart(&Config::from_toml("[video]\nmax_mbps = 200\n").unwrap(), None, p.model.capture_size));
     }
 
     #[test]

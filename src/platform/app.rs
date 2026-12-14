@@ -486,7 +486,9 @@ impl App {
     /// by hand: not while a recording or a clip save runs, and not while
     /// settings that wait for one are pending (they restart capture
     /// anyway). Until then the encoder keeps the maximum the buffer was
-    /// sized for. A new resolution has cleared the buffer already.
+    /// sized for. A new resolution has cleared the buffer already. A
+    /// paused replay stays paused: this restart is glean's doing, not the
+    /// person's.
     fn follow_capture_size(&mut self) {
         let Some(engine) = &self.engine else { return };
         let Some(size) = engine.encoder_size() else { return };
@@ -495,6 +497,7 @@ impl App {
             return;
         }
         let (old, new) = (engine.max_mbps, self.cfg.max_mbps(Some(size)));
+        let paused = engine.shared.paused();
         log::info!("capture is {}x{} now, where Auto's maximum bitrate is {new} Mbps (was {old}); restarting capture", size.0, size.1);
         if let Some(e) = self.engine.take() {
             e.stop();
@@ -505,6 +508,9 @@ impl App {
                 // notice stays.
                 if self.notice == replay_fit_notice(&self.cfg, old) {
                     self.notice = replay_fit_notice(&self.cfg, engine.max_mbps);
+                }
+                if paused {
+                    engine.shared.set_paused(true);
                 }
                 self.engine = Some(engine);
             }
@@ -865,7 +871,7 @@ impl App {
         // capturing. The tray registers new hotkeys after this returns. A
         // recording in progress finishes in the folder it started in.
         let capture = self.current_capture();
-        let restart = self.cfg.needs_capture_restart(&cfg, capture);
+        let restart = self.cfg.needs_capture_restart(&cfg, self.engine.as_ref().map(|e| e.max_mbps), capture);
         if self.engine.is_some() && (!restart || self.capture_in_use()) {
             paths::save_config(&self.dirs.config_file, &cfg)?;
             let now = if restart { cfg.with_capture_of(&self.cfg) } else { cfg.clone() };
@@ -1037,6 +1043,7 @@ impl App {
             recording: self.recording.as_ref().filter(|_| recording).map(|r| r.started.elapsed()),
             capture_label,
             capture_size,
+            max_mbps: self.engine.as_ref().map(|e| e.max_mbps),
             game,
             clips,
             clips_bytes,

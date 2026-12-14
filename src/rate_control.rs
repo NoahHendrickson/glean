@@ -325,7 +325,7 @@ mod tests {
         assert!(load("rate_control = 1\n").is_err(), "not a string");
         assert!(load("rate_contrl = \"peak\"\n").is_err(), "typo");
         // A different mode restarts capture.
-        assert!(Config::default().needs_capture_restart(&flat, None));
+        assert!(Config::default().needs_capture_restart(&flat, None, None));
     }
 
     #[test]
@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn capture_restarts_only_when_the_resolved_mode_changes() {
         let load = |video: &str| Config::from_toml(&format!("[video]\nbitrate_mbps = 300\n{video}")).unwrap();
-        let restarts = |from: &str, to: &str| load(from).needs_capture_restart(&load(to), None);
+        let restarts = |from: &str, to: &str| load(from).needs_capture_restart(&load(to), None, None);
         // Numbers a mode doesn't use, or that resolve the same, don't.
         assert!(!restarts("rate_control = \"flat\"\n", "rate_control = \"flat\"\nquality = 30\naverage_mbps = 100\n"));
         assert!(!restarts("", "quality = 20\n"));

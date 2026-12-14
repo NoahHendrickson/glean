@@ -41,9 +41,10 @@ pub struct VideoConfig {
     /// default). Read only when `max_mbps` is absent, by `Config::from_toml`:
     /// 120, the old default, becomes Auto, any other number that fixed
     /// maximum. Cleared once read and never written, so a fixed 120 chosen
-    /// later is saved as `max_mbps` and stays fixed.
+    /// later is saved as `max_mbps` and stays fixed. Read as any value, so
+    /// a bad one can't fail a file whose `max_mbps` makes it moot.
     #[serde(rename = "bitrate_mbps", skip_serializing)]
-    retired_bitrate_mbps: Option<u32>,
+    retired_bitrate_mbps: Option<toml::Value>,
     /// How the bitrate follows the picture: "quality" (the default), or
     /// "flat" or "peak", set by hand. See `RateControl`.
     #[serde(skip_serializing_if = "is_default_mode")]
@@ -395,10 +396,11 @@ impl Config {
         if let Some(old) = cfg.video.retired_bitrate_mbps.take()
             && cfg.video.max_mbps.is_none()
         {
-            if !MAX_MBPS_RANGE.contains(&old) {
+            let number = old.as_integer().and_then(|n| u32::try_from(n).ok()).filter(|n| MAX_MBPS_RANGE.contains(n));
+            let Some(number) = number else {
                 bail!("video.bitrate_mbps must be {}-{}, got {old}", MAX_MBPS_RANGE.start(), MAX_MBPS_RANGE.end());
-            }
-            cfg.video.max_mbps = (old != RETIRED_DEFAULT_MBPS).then_some(old);
+            };
+            cfg.video.max_mbps = (number != RETIRED_DEFAULT_MBPS).then_some(number);
         }
         cfg.validate()?;
         Ok(cfg)
@@ -463,7 +465,13 @@ impl Config {
     /// (and clearing the replay buffer), for a capture of `capture` (see
     /// `max_mbps`). The update, notice, overlay, hotkey and clips folder
     /// settings change without a restart.
-    pub fn needs_capture_restart(&self, new: &Config, capture: Option<(u32, u32)>) -> bool {
+    ///
+    /// `running_mbps` is the maximum capture runs with, when it runs. It
+    /// can differ from what these settings resolve to for `capture`: after
+    /// the size changes, an automatic maximum follows only once capture is
+    /// free to restart (`max_changed`). The new settings are compared with
+    /// what runs, not with what would.
+    pub fn needs_capture_restart(&self, new: &Config, running_mbps: Option<u32>, capture: Option<(u32, u32)>) -> bool {
         // The capture threads never read these: hotkeys are registered by
         // the tray, and the clips folder is only used when a file is saved.
         // The encoder and the buffer read the maximum and the rate control
@@ -485,7 +493,7 @@ impl Config {
             output: self.output.clone(),
             ..new.clone()
         };
-        let (max, new_max) = (self.max_mbps(capture), new.max_mbps(capture));
+        let (max, new_max) = (running_mbps.unwrap_or_else(|| self.max_mbps(capture)), new.max_mbps(capture));
         same_otherwise != *self || max != new_max || self.rate_control_at(max).ok() != new.rate_control_at(new_max).ok()
     }
 
@@ -801,7 +809,7 @@ mod tests {
         assert_eq!(ReplayStorage::Memory.as_str(), "memory");
         assert_eq!(ReplayStorage::Disk.as_str(), "disk");
         // Changing it restarts capture (and so clears the buffer).
-        assert!(cfg.needs_capture_restart(&mem, None));
+        assert!(cfg.needs_capture_restart(&mem, None, None));
     }
 
     #[test]
@@ -839,6 +847,9 @@ mod tests {
         // The new key wins over the old one, whatever the old one says.
         assert_eq!(load("bitrate_mbps = 300\nmax_mbps = 120\n").video.max_mbps, Some(120));
         assert_eq!(load("bitrate_mbps = 120\nmax_mbps = 200\n").video.max_mbps, Some(200));
+        for old in ["-1", "1001", "\"fast\"", "1.5"] {
+            assert_eq!(load(&format!("bitrate_mbps = {old}\nmax_mbps = 200\n")).video.max_mbps, Some(200), "{old}");
+        }
         // The old key is never written back, and a loaded file equals what
         // it saves.
         for video in ["bitrate_mbps = 120\n", "bitrate_mbps = 300\n", ""] {
@@ -852,7 +863,15 @@ mod tests {
         assert!(!Config::default().to_toml().contains("max_mbps"));
         assert!(load("bitrate_mbps = 300\n").to_toml().contains("max_mbps = 300"));
         // Out of range, under either name.
-        for video in ["bitrate_mbps = 0\n", "bitrate_mbps = 1001\n", "max_mbps = 0\n", "max_mbps = 1001\n"] {
+        for video in [
+            "bitrate_mbps = 0\n",
+            "bitrate_mbps = 1001\n",
+            "bitrate_mbps = -1\n",
+            "bitrate_mbps = \"fast\"\n",
+            "bitrate_mbps = 1.5\n",
+            "max_mbps = 0\n",
+            "max_mbps = 1001\n",
+        ] {
             assert!(Config::from_toml(&format!("[video]\n{video}")).is_err(), "{video:?}");
         }
         assert!(Config::from_toml("[video]\nmax_mbps = \"auto\"\n").is_err(), "not a number");
@@ -930,17 +949,27 @@ mod tests {
         assert!(!fixed.max_changed(300, (1920, 1080)));
         // Settings that resolve to the same maximum don't restart capture;
         // ones that don't, do.
-        assert!(!auto.needs_capture_restart(&fixed, Some((2560, 1440))));
-        assert!(!fixed.needs_capture_restart(&auto, Some((2560, 1440))));
-        assert!(auto.needs_capture_restart(&fixed, Some((1920, 1080))));
+        assert!(!auto.needs_capture_restart(&fixed, None, Some((2560, 1440))));
+        assert!(!fixed.needs_capture_restart(&auto, None, Some((2560, 1440))));
+        assert!(auto.needs_capture_restart(&fixed, None, Some((1920, 1080))));
         let mut fixed_120 = Config::default();
         fixed_120.video.max_mbps = Some(120);
-        assert!(fixed.needs_capture_restart(&fixed_120, Some((2560, 1440))));
+        assert!(fixed.needs_capture_restart(&fixed_120, None, Some((2560, 1440))));
+        // Capture still runs at the maximum it started with (400, for a
+        // larger size) while a recording keeps it from following the new
+        // size. Settings are compared with that, not with what Auto would
+        // pick now: a fixed 300 is a change, a fixed 400 is not.
+        let mut fixed_400 = Config::default();
+        fixed_400.video.max_mbps = Some(400);
+        assert!(auto.needs_capture_restart(&fixed, Some(400), Some((2560, 1440))));
+        assert!(!auto.needs_capture_restart(&fixed_400, Some(400), Some((2560, 1440))));
+        assert!(auto.needs_capture_restart(&auto, Some(400), Some((2560, 1440))));
+        assert!(!auto.needs_capture_restart(&auto, Some(300), Some((2560, 1440))));
         // A new frame rate restarts capture anyway; Auto's maximum moves
         // with it.
         let mut faster = auto.clone();
         faster.video.fps = 240;
-        assert!(auto.needs_capture_restart(&faster, Some((2560, 1440))));
+        assert!(auto.needs_capture_restart(&faster, None, Some((2560, 1440))));
         assert_eq!(faster.max_mbps(Some((2560, 1440))), 400);
     }
 
@@ -1009,11 +1038,11 @@ mod tests {
 
         // Turning checks on or off doesn't restart capture; anything else does.
         let base = Config::default();
-        assert!(!base.needs_capture_restart(&base, None));
-        assert!(!base.needs_capture_restart(&off, None));
+        assert!(!base.needs_capture_restart(&base, None, None));
+        assert!(!base.needs_capture_restart(&off, None, None));
         let mut faster = off.clone();
         faster.video.fps = 60;
-        assert!(base.needs_capture_restart(&faster, None));
+        assert!(base.needs_capture_restart(&faster, None, None));
         // Hand-edited files follow the overlay's hotkey rules, and the clips
         // folder must be a full path.
         for (key, ok) in [("S", false), ("5", false), ("Alt+F4", false), ("F10", true), ("Alt+S", true), ("Ctrl+Alt+F4", true)] {
@@ -1036,9 +1065,9 @@ mod tests {
         let mut moved = base.clone();
         moved.hotkeys.save_clip = "Alt+F9".into();
         moved.output.folder = "D:\\Clips".into();
-        assert!(!base.needs_capture_restart(&moved, None));
+        assert!(!base.needs_capture_restart(&moved, None, None));
         moved.audio.mic_device = "{0.0.1.00000000}.{mic}".into();
-        assert!(base.needs_capture_restart(&moved, None));
+        assert!(base.needs_capture_restart(&moved, None, None));
     }
 
     #[test]
@@ -1051,7 +1080,7 @@ mod tests {
         assert_eq!(Config::from_toml(&top.to_toml()).unwrap(), top);
         assert!(Config::from_toml("[notice]\ncorner = \"middle\"\n").is_err());
         // Moving the card doesn't restart capture.
-        assert!(!Config::default().needs_capture_restart(&top, None));
+        assert!(!Config::default().needs_capture_restart(&top, None, None));
     }
 
     #[test]
@@ -1063,7 +1092,7 @@ mod tests {
         assert_eq!(focused.overlay_monitor().unwrap(), OverlayMonitor::Focused);
         assert_eq!(Config::from_toml(&focused.to_toml()).unwrap(), focused);
         assert!(Config::from_toml("[overlay]\nmonitor = \"second\"\n").is_err());
-        assert!(!Config::default().needs_capture_restart(&focused, None));
+        assert!(!Config::default().needs_capture_restart(&focused, None, None));
     }
 
     #[test]
@@ -1185,9 +1214,9 @@ mod tests {
         new.replay.seconds = 90;
         new.hotkeys.save_clip = "Alt+F11".into();
         new.notice.sound = false;
-        assert!(running.needs_capture_restart(&new, None));
+        assert!(running.needs_capture_restart(&new, None, None));
         let now = new.with_capture_of(&running);
-        assert!(!running.needs_capture_restart(&now, None));
+        assert!(!running.needs_capture_restart(&now, None, None));
         assert_eq!(now.video, running.video);
         assert_eq!(now.replay, running.replay);
         assert_eq!(now.hotkeys, new.hotkeys);
