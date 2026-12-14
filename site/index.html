@@ -105,54 +105,22 @@
       <div class="scene">
       <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
       <noscript><img class="portrait" src="img/portrait.svg" width="730" height="1200" alt=""></noscript>
-      <!-- How Reverie records, beside NVIDIA's Instant Replay. On wide windows this card
-           scrolls on its own; stacked, it is part of the page. Every number here is from
-           one test PC and was checked against the project's measurement notes. -->
-      <div class="shot" role="region" aria-label="How Reverie records">
+      <!-- What Reverie does, each point with its reason. On wide windows this card scrolls
+           on its own if it has to; stacked, it is part of the page. Every comparison is
+           from one test PC and was checked against the project's measurement notes. -->
+      <div class="shot" role="region" aria-label="What you get with Reverie">
       <article class="writeup">
-        <h2>Same NVIDIA encoder, different choices</h2>
-        <p>Reverie uses the same NVIDIA hardware encoder (NVENC) as NVIDIA's Instant Replay. The difference is what it asks the encoder to do, how it buffers video, and how it captures without touching the game.</p>
-        <p class="scope">Everything measured here comes from one PC: an RTX 5090 recording 2560x1440 at 120 fps in AV1, on a 240 Hz monitor.</p>
-
-        <section>
-          <h3>Quality that follows the scene</h3>
-          <p class="stat"><b>40&ndash;43 vs 47&ndash;56</b> <span>AV1 quantizer index in two matched Destiny 2 fights (lower is finer)</span></p>
-          <p>On our test PC, Instant Replay ran the encoder in plain variable bitrate mode: aiming for 150 Mbps on average, with bursts to 300 Mbps. In our test fights it opened near 300 Mbps, then dropped to about 145 Mbps and its detail softened.</p>
-          <p>Reverie asks for constant quality under a ceiling (Auto picks 300 Mbps at 1440p120), so the bitrate follows the scene instead of an average. In two matched fights, with both recorders running at once and Instant Replay at its 150 Mbps setting, Reverie's High preset averaged 180 to 192 Mbps at a quantizer index of 40 to 43, against 47 to 56 for Instant Replay at 177 to 182 Mbps. In the opening seconds of a fight, while it was bursting, Instant Replay coded finer.</p>
-        </section>
-
-        <section>
-          <h3>Buffers sized for the ceiling</h3>
-          <p class="stat"><b>About 5 MB of RAM</b> <span>What the default 1-minute SSD buffer adds (an estimate; up to 32 MB more while the drive catches up)</span></p>
-          <p>Instant Replay keeps its rolling buffer in temporary files on disk. On our test PC at 150 Mbps, its 90-second buffer was capped at 2.7 GB, which holds about 72 seconds at 300 Mbps. Two saves from heavy fights came out at 73 and 75 seconds, and in two clips the first 15 and 19 seconds would not decode.</p>
-          <p>Reverie sizes its buffer for the maximum bitrate plus 25%, so heavy action keeps the full clip. By default it loops in one preallocated file on the SSD, with unbuffered 1 MB writes that bypass the Windows file cache, and moves to RAM if the drive stalls (losing the history from before the switch). To keep the buffer off the drive, switch to Memory in Settings: about 2.9 GB of RAM per minute at 1440p120.</p>
-        </section>
-
-        <section>
-          <h3>Fewer held frames on fast monitors</h3>
-          <p class="stat"><b>76 vs 129</b> <span>Held frames across three matched Destiny 2 fights at 1440p120 on a 240 Hz display, in one session</span></p>
-          <p>For AV1 at 120 fps or more (RTX 40 and 50 cards), Reverie turns off B-frames and reads frames back five ticks later, so capture does not wait on the encoder. On Windows 11 24H2 or later it takes every frame Windows produces. If a 120 Hz tick finds no new frame during play, it waits up to 4.17 ms before repeating the last one.</p>
-          <p>Across those three fights Reverie held 76 frames against 129 for Instant Replay, and most of the rest were held by Instant Replay at the same moment too. How even the motion looked was about the same in both.</p>
-        </section>
-
-        <section>
-          <h3>Four audio tracks in recordings, no virtual cables</h3>
-          <p class="stat"><b>4 audio tracks</b> <span>Mix, Game, PC sounds and Mic in one recording</span></p>
-          <p>Instant Replay records one combined track, or two with your mic split off. It has no game-only track, so separating game sound from Discord needs virtual routing.</p>
-          <p>Reverie records one mixed track for clips and four for recordings by default. On Windows 11 it captures the game's own sound by process, and keeps the mix on track 1, so files play normally anywhere while editors see every track.</p>
-        </section>
-
-        <section>
-          <h3>No game hooks</h3>
-          <p class="stat"><b>0 game hooks</b> <span>Standard user permissions, no DLL injection, no kernel drivers</span></p>
-          <p>Reverie records the monitor through Windows Graphics Capture. It never opens a game handle, injects code, draws inside the game, or asks for admin rights. Games need borderless or flip-model fullscreen, not legacy exclusive fullscreen. Full recordings write a journal once a second, designed to rebuild the file after a crash.</p>
-        </section>
-
-        <section>
-          <h3>What it does not do</h3>
-          <p>8-bit SDR only, no HDR. AV1 needs an RTX 40 or 50 card; older cards fall back to HEVC, which we have not been able to test. NVIDIA driver 570 or newer.</p>
-        </section>
-
+        <h2>What you get</h2>
+        <ul class="points">
+          <li><strong>Detail that holds through a long fight</strong> Reverie asks the encoder for steady quality instead of an average bitrate. In our test fights Instant Replay softened after the opening seconds; Reverie held.</li>
+          <li><strong>The whole clip, even in heavy action</strong> The replay buffer is sized for the busiest scene, not the average one, so a hectic minute does not come out short.</li>
+          <li><strong>Fewer repeated frames at 120 fps</strong> It takes every frame Windows offers and waits a moment for a late one instead of repeating the last: 76 held frames against 129 in our test fights.</li>
+          <li><strong>Game, PC sound and mic on separate tracks</strong> Recordings carry four audio tracks with a normal mix on the first, so they play anywhere and edit cleanly. No virtual cables.</li>
+          <li><strong>Nothing inside your game</strong> No injected code, no in-game overlay, no admin rights, no drivers. It records the screen through Windows itself.</li>
+          <li><strong>About 5 MB of RAM for the replay buffer</strong> The last minute lives in one file on your SSD, written past the Windows cache. Prefer RAM? One switch in Settings.</li>
+        </ul>
+        <p class="notes">Good to know: SDR only, no HDR. Works with borderless and modern fullscreen games, not legacy exclusive fullscreen. NVIDIA driver 570 or newer.</p>
+        <p class="notes">Comparisons are our own tests on one PC (RTX 5090, 1440p at 120 fps, AV1) against NVIDIA Instant Replay at its 150 Mbps setting.</p>
         <p class="legal">Reverie is an independent project and is not affiliated with, endorsed by, or sponsored by NVIDIA Corporation. NVIDIA and GeForce are trademarks or registered trademarks of NVIDIA Corporation.</p>
       </article>
       </div>
