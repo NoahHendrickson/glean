@@ -68,7 +68,7 @@ where noted:
 | 405 | `{"ok": false, "error": "Only POST is accepted."}` and `Allow: POST, OPTIONS` | Any method but POST and OPTIONS. |
 | 204 | no body, `Allow: POST, OPTIONS` | OPTIONS. This is part of the contract: OPTIONS is answered, not refused. No CORS headers: the caller is a desktop app, not a browser. |
 | 429 | `{"ok": false, "error": "..."}` and `Retry-After: <seconds>` | Too many from this address, or the day's cap is reached. |
-| 429 | plain text `Too Many Requests`, no `Retry-After` | The Vercel Firewall rule (below) stopped a caller that is hammering the endpoint. A well-behaved app hits the function's own JSON 429 first. |
+| 429 | Vercel's own body, not the relay's shape. Seen on 14 Dec 2026: `{"error": {"code": "429", "message": "Too Many Requests", "id": "..."}}`. Its `Content-Type` and whether it sends `Retry-After` were not checked. | The Vercel Firewall rule (below) stopped a caller that is hammering the endpoint. A well-behaved app hits the function's own JSON 429 first. |
 | 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached; the day's count could not be taken (nothing is created then); or the request ran out of time (see Time limit). |
 | 503 | `{"ok": false, "error": "The relay is not configured yet."}` | No `GITHUB_TOKEN`, or `GITHUB_REPO` is not `owner/name`. |
 | 500 | `{"ok": false, "error": "Something went wrong in the relay."}` | An unexpected error. Should not happen. |
@@ -80,9 +80,9 @@ error body or a stack trace.
 A 502 can mean the issue was created anyway (when GitHub's answer was lost).
 The app can offer to try again; a rare duplicate is the cost.
 
-The app should treat any 429 as "slow down": parse the body only when the
-response says it is JSON, use `Retry-After` when present, and wait about 10
-minutes when it is not.
+The app should treat any 429 as "slow down" and not rely on its body, which
+is the relay's shape in one case and Vercel's in the other: use `Retry-After`
+when present, and wait about 10 minutes when it is not.
 
 ## The issue it creates
 
@@ -193,8 +193,9 @@ Three layers, each with honest limits:
    per-IP limit" on this project: 10 requests to `/api/feedback` per IP per
    10 minutes, fixed window. This one is shared across instances and runs
    before the function, so a flood does not even invoke it. Hobby allows one
-   such rule per project and a window of at most 10 minutes. Its 429 is plain
-   text with no `Retry-After`. Counters are per Vercel region.
+   such rule per project and a window of at most 10 minutes. Its 429 has
+   Vercel's own body (see the answer table), not the relay's. Counters are
+   per Vercel region.
 3. **Per day, for everyone: 50 issues** (`DAILY_CAP`, at most 100), reset at
    00:00 UTC. GitHub is the record. Before each issue the relay lists the
    issues created by the token's own account and updated after 23:59:59 the
