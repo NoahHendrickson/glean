@@ -13,7 +13,8 @@
 //!   one a fullscreen window covers, so it is never over the game;
 //! - it is created for a notice and destroyed a few seconds later (or on
 //!   a click); a notice for the same place while it is up only changes
-//!   its text and restarts its time. No sound.
+//!   its text, restarts its time and puts it above ordinary windows
+//!   again. No sound.
 //!
 //! It runs on the tray's UI thread. State lives in a thread-local that is
 //! never borrowed across a call that can send messages to the window.
@@ -30,7 +31,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOP, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -162,7 +163,8 @@ pub fn hide_notice() {
 }
 
 /// Gives the notice that is up the new text, if it is in the same place,
-/// and restarts its time. Returns false if there is no such notice.
+/// restarts its time and raises it. Returns false if there is no such
+/// notice.
 fn replace(monitor: HMONITOR, corner: NoticeCorner, work: RECT, title: &str, detail: &str, kind: NoticeKind) -> bool {
     let hwnd = NOTICE.with(|n| {
         let mut guard = n.try_borrow_mut().ok()?;
@@ -176,6 +178,9 @@ fn replace(monitor: HMONITOR, corner: NoticeCorner, work: RECT, title: &str, det
     unsafe {
         // The same timer id replaces the running timer.
         SetTimer(Some(hwnd), TIMER_HIDE, kind.show_ms(), None);
+        // Above other ordinary windows again, as a new card would be (one
+        // activated since may cover it), without activating.
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         // Repainted whole, into the window's back buffer: no erase, no
         // blank frame.
         let _ = InvalidateRect(Some(hwnd), None, false);
