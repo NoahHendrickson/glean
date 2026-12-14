@@ -192,8 +192,8 @@ function target(kind, reveriePath) {
 // finds its files through %APPDATA% and %LOCALAPPDATA%, so pointing those
 // at the run folder gives it a private settings file, log and replay
 // buffer without any change to Reverie, and leaves the owner's alone.
-// (Its settings folder is written before it starts, so it never takes the
-// run for a first start and looks for glean's files.)
+// (Its settings file is written before it starts, and that %APPDATA% has
+// no glean folder, so it never copies anything of glean's.)
 function reverie(ctx) {
     let pid = null;
     let logFile = null;
