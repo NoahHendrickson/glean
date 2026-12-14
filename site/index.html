@@ -14,6 +14,8 @@
   <link rel="preload" href="img/portrait.svg" as="image" fetchpriority="high">
   <link rel="stylesheet" href="style.css">
   <script src="dither.js" defer></script>
+  <!-- Without JavaScript there is no live dither: show the plain 1-bit portrait instead -->
+  <noscript><style>canvas.portrait { display: none; }</style></noscript>
   <script>
     // Scale the 2560 x 1440 composition to the window. style.css does the same with
     // CSS math; this covers browsers that do not accept it inside zoom.
@@ -76,6 +78,7 @@
 
       <div class="scene">
       <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
+      <noscript><img class="portrait" src="img/portrait.svg" width="730" height="1200" alt=""></noscript>
       <div class="shot">
       <div class="panel" role="img" aria-label="The Reverie Settings panel: frame rate, bitrate, quality, codec, replay buffer, audio tracks, hotkeys and screens">
 <!-- Rendered from glean's overlay paint code (src/platform/overlay), Settings tab at 920 x 784. -->
