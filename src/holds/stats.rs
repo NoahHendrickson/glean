@@ -211,7 +211,7 @@ impl Stats {
              {} 1.5 or more (no frame captured in between: the screen did not update, or capture did not deliver one); \
              {} holds next to a thrown-away frame (routine when the monitor is faster than the recording); \
              {} frames thrown away (a newer one was in the pool); \
-             {} ticks found no frame and waited for one (at most half a frame interval), {} of them got it",
+             {} ticks found no frame and waited for one (until about half a frame interval after the tick), {} of them got it",
             t.busy,
             h.count,
             h.held_ticks,

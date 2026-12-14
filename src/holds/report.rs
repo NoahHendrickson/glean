@@ -125,7 +125,7 @@ impl HoldTracker {
                  missed frame composed ms after the held tick last read the pool, frame intervals between the frames captured either side; \
                  x2 = two frames held, T = next to a thrown-away frame (routine when the monitor is faster than the recording), L = the video loop itself was late, \
                  L? = unclear: the loop read late, but no frame was captured for that tick either, \
-                 W = a held tick waited for the frame, at most half a frame interval, and none came):",
+                 W = a held tick waited for the frame, until about half a frame interval after the tick, and none came):",
                 from + chunk.len() - 1
             );
             for h in chunk {

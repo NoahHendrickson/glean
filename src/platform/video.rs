@@ -326,7 +326,10 @@ impl Drop for Pacer {
 /// the pipeline is stopping, the monitor has gone, or the timer woke too far
 /// past the deadline (what is in the pool by then is the next tick's).
 /// Records the tick in `frame_wait`, and returns the frame if one came, when
-/// the pool was last read, and what the tick took, for `crate::holds`.
+/// the pool was last read (or when the timer woke too late to read it again,
+/// so that a stalled loop shows as late), and what the tick took, for
+/// `crate::holds`. A wait cut short by stopping or a lost monitor is not
+/// counted as a wait.
 ///
 /// The budget: the wait's deadline is half a frame interval after the tick,
 /// and the rest of the tick (reading back and submitting to the encoder)
@@ -348,19 +351,25 @@ fn read_pool(
     // asks. The wait is judged from the time after that, so a lock held for
     // long leaves less of it, or none.
     let wait = if latest.is_none() && shared.active() { frame_wait.start(tick, now_hns()) } else { None };
+    let mut waited = wait.is_some();
     if let Some(wait) = wait {
         while latest.is_none()
             && let Some(look) = wait.next_look(read_at)
         {
             pacer.sleep_until(look);
-            if shared.stop.load(Ordering::Relaxed) || capture.is_closed() || !wait.in_time(now_hns()) {
+            if shared.stop.load(Ordering::Relaxed) || capture.is_closed() {
+                waited = false;
+                break;
+            }
+            let woke = now_hns();
+            if !wait.in_time(woke) {
+                read_at = woke;
                 break;
             }
             latest = capture.latest()?;
             read_at = now_hns();
         }
     }
-    let waited = wait.is_some();
     let drain = Drain { waited, ..latest.as_ref().map_or(Drain::NONE, |f| f.drain) };
     frame_wait.record(drain.frames, waited);
     Ok((latest, read_at, drain))
