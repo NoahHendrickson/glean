@@ -1327,9 +1327,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Refused before it started: the error alone.
+    /// Feedback finished without a start, as `App::save_clip` does for a
+    /// refused save: the error alone. (`App` needs a running engine, so
+    /// its refusals aren't reached here.)
     #[test]
-    fn a_refused_save_reports_only_the_error() {
+    fn feedback_finished_alone_reports_only_the_error() {
         let mut events = Vec::new();
         SaveFeedback::new(|e| events.push(e)).finished(Err("capture isn't running".into()));
         match &events[..] {
@@ -1356,15 +1358,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Nothing to save: no "started", only the error, as before.
+    /// Nothing to save, as no video parameters yet or an empty buffer (a
+    /// pause cleared it): no "started", only the error, as before.
     #[test]
     fn a_save_with_nothing_recorded_reports_only_the_error() {
         let dir = folder("nothing");
         let path = dir.join("Game 2026-12-14 20-00-00.mp4");
-        let events = save(&ram_buffer(), None, &path);
-        match &events[..] {
-            [SaveEvent::Finished { result: Err(e) }] => assert!(e.contains("nothing recorded yet"), "{e}"),
-            other => panic!("{other:?}"),
+        let cleared = ram_buffer();
+        cleared.lock().unwrap().clear();
+        for (buffer, video) in [(&ram_buffer(), None), (&cleared, Some(video_params()))] {
+            match &save(buffer, video, &path)[..] {
+                [SaveEvent::Finished { result: Err(e) }] => assert!(e.contains("nothing recorded yet"), "{e}"),
+                other => panic!("{other:?}"),
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
