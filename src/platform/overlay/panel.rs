@@ -385,7 +385,7 @@ pub struct Panel {
     pub focus: Option<Id>,
     /// Draw the focus ring only after keyboard navigation, as Windows does.
     pub focus_visible: bool,
-    pointer: Option<(f32, f32)>,
+    pub(super) pointer: Option<(f32, f32)>,
     /// Per-tab scroll offset, and the maximum computed by the last layout.
     pub scroll: [f32; 2],
     pub scroll_max: [f32; 2],
@@ -1114,7 +1114,10 @@ impl Panel {
     /// `notches` is positive when the wheel turns away from the user.
     pub fn wheel(&mut self, notches: f32) {
         if self.feedback.open {
-            return self.feedback.text.wheel(notches);
+            if !self.form_wheel(notches, WHEEL_STEP) {
+                self.feedback.text.wheel(notches);
+            }
+            return;
         }
         // While a picker is open the wheel scrolls its list, a row a notch.
         if let Some(d) = self.dropdown {

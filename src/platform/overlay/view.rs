@@ -200,12 +200,12 @@ impl Builder {
     }
 
     /// Enter a scroll viewport: items are offset by `-scroll` and clipped.
-    fn scrolled(&mut self, viewport: Rect, scroll: f32) {
+    pub(super) fn scrolled(&mut self, viewport: Rect, scroll: f32) {
         self.clip = Some(viewport);
         self.dy = -scroll;
     }
 
-    fn unscrolled(&mut self) {
+    pub(super) fn unscrolled(&mut self) {
         self.clip = None;
         self.dy = 0.0;
     }
@@ -1530,7 +1530,7 @@ fn paint_button(
 
 /// A thin indicator in the panel's right gutter (6 DIPs from the edge of a
 /// panel `panel_w` wide) when a viewport's content overflows.
-fn scrollbar(b: &mut Builder, panel_w: f32, viewport: Rect, content_h: f32, scroll: f32, scroll_max: f32) {
+pub(super) fn scrollbar(b: &mut Builder, panel_w: f32, viewport: Rect, content_h: f32, scroll: f32, scroll_max: f32) {
     if scroll_max <= 0.0 || content_h <= 0.0 {
         return;
     }

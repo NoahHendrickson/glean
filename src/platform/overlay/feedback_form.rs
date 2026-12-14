@@ -23,7 +23,7 @@ use super::render::Text;
 use super::textbox::{self, TextBox};
 use super::textwrap::{self, Measured};
 use super::theme::*;
-use super::view::{Builder, ButtonStyle, CONTROL_H, FORM_TOP, Icon, Kind, button, segmented, segmented_width};
+use super::view::{Builder, ButtonStyle, CONTROL_H, FORM_TOP, Icon, Kind, button, scrollbar, segmented, segmented_width};
 
 /// The form's width, and the space inside its edge.
 const WIDTH: f32 = 456.0;
@@ -89,6 +89,12 @@ pub struct FeedbackForm {
     /// Reads what Windows says about the PC for `app`. Tests pass fixed
     /// values.
     pub read_system: fn(&Config) -> SystemInfo,
+    /// The part between the text box and the buttons (the note, the link,
+    /// the details and a failure): the height it is shown at and the height
+    /// it needs, as `prepare_feedback` fits them in the panel, and how far
+    /// it is scrolled when the first is less.
+    pub(super) body: (f32, f32),
+    pub(super) body_scroll: f32,
 }
 
 impl FeedbackForm {
@@ -104,6 +110,8 @@ impl FeedbackForm {
             details: false,
             app: app.draft.app.clone(),
             read_system: crate::platform::feedback::system_info,
+            body: (0.0, 0.0),
+            body_scroll: 0.0,
         }
     }
 
@@ -165,6 +173,8 @@ impl Panel {
         if let Phase::Sent { shown, .. } = &mut f.sends.phase {
             shown.get_or_insert_with(Instant::now);
         }
+        // A failure from before is at the end of the body: in view.
+        f.body_scroll = if matches!(f.phase(), Phase::Failed(_)) { f32::MAX } else { 0.0 };
         let part = if f.locked() { Part::Cancel } else { Part::Text };
         self.focus = Some(Id::Form(part));
         self.focus_visible = false;
@@ -209,6 +219,7 @@ impl Panel {
                 }
             }
             Change::Failed => {
+                f.body_scroll = f32::MAX;
                 if f.open {
                     self.focus = Some(Id::Form(Part::Send));
                 }
@@ -222,46 +233,62 @@ impl Panel {
     }
 
     /// Lays out the text box before the items are built: as many lines as
-    /// fit under the header with the rest of the form.
+    /// fit under the header with the rest of the form. In a short panel the
+    /// box keeps its fewest lines and the body gets what is left, so the
+    /// buttons stay inside the panel; the body then scrolls.
     pub(super) fn prepare_feedback(&mut self, text: &Text) {
         if !self.feedback.open {
             return;
         }
-        let room = self.size.1 - GRID - FORM_TOP - self.form_chrome(text);
-        let rows = ((room / textbox::LINE_H).floor().max(0.0) as usize).clamp(MIN_ROWS, MAX_ROWS);
+        let (fixed, body) = self.form_chrome(text);
+        let room = self.size.1 - GRID - FORM_TOP - fixed;
+        let rows = (((room - body) / textbox::LINE_H).floor().max(0.0) as usize).clamp(MIN_ROWS, MAX_ROWS);
+        let shown = (room - rows as f32 * textbox::LINE_H).clamp(0.0, body);
         let w = self.form_rect_w() - 2.0 * INSET - 2.0 * textbox::INSET_X;
-        self.feedback.text.layout(&Measured(text, textbox::FONT), w, rows);
+        let f = &mut self.feedback;
+        f.body = (shown, body);
+        f.body_scroll = f.body_scroll.clamp(0.0, body - shown);
+        f.text.layout(&Measured(text, textbox::FONT), w, rows);
+    }
+
+    /// The wheel over a body too tall for its space scrolls it.
+    pub(super) fn form_wheel(&mut self, notches: f32, step: f32) -> bool {
+        let link = self.items.iter().find(|i| i.id == Some(Id::Form(Part::Details)));
+        let Some(view) = link.and_then(|i| i.clip) else { return false };
+        if !self.pointer.is_some_and(|(x, y)| view.contains(x, y)) {
+            return false;
+        }
+        let f = &mut self.feedback;
+        f.body_scroll = (f.body_scroll - notches * step).clamp(0.0, f.body.1 - f.body.0);
+        true
     }
 
     fn form_rect_w(&self) -> f32 {
         WIDTH.min(self.size.0 - 2.0 * GRID)
     }
 
-    /// The form's height without the text box's lines, as `build_feedback`
-    /// lays it out.
-    pub(super) fn form_chrome(&self, text: &Text) -> f32 {
+    /// The form's height without the text box's lines and the body, and the
+    /// body's, as `build_feedback` lays them out.
+    pub(super) fn form_chrome(&self, text: &Text) -> (f32, f32) {
         let f = &self.feedback;
         let inner_w = self.form_rect_w() - 2.0 * INSET;
         let lines = |s: &str, w: f32| wrapped(text, s, Font::Caption, w).len() as f32 * LINE;
-        // The title row, and the text box's padding.
-        let mut h = INSET + CONTROL_H + 12.0 + 2.0 * textbox::INSET_Y;
+        // The title row, the text box's padding and the buttons.
+        let fixed = INSET + CONTROL_H + 12.0 + 2.0 * textbox::INSET_Y + CONTROL_H + INSET;
         if f.sent() {
-            h += 16.0;
-        } else {
-            h += 12.0 + lines(INFO, inner_w) + 4.0 + LINK_H;
-            if f.details {
-                h += 4.0;
-                for (_, value) in self.feedback_app().rows() {
-                    h += lines(value, inner_w - DETAIL_LABEL_W);
-                }
-            }
-            if let Phase::Failed(m) = f.phase() {
-                h += 8.0 + lines(m, inner_w);
-            }
-            h += 16.0;
+            return (fixed + 16.0, 0.0);
         }
-        // The buttons.
-        h + CONTROL_H + INSET
+        let mut body = lines(INFO, inner_w) + 4.0 + LINK_H;
+        if f.details {
+            body += 4.0;
+            for (_, value) in self.feedback_app().rows() {
+                body += lines(value, inner_w - DETAIL_LABEL_W);
+            }
+        }
+        if let Phase::Failed(m) = f.phase() {
+            body += 8.0 + lines(m, inner_w);
+        }
+        (fixed + 12.0 + 16.0, body)
     }
 
     /// The form, dropping down from the bug button (`Builder::feedback_anchor`),
@@ -310,6 +337,14 @@ impl Panel {
             let r = Rect::new(left, y, inner_w, box_h);
             b.push(r, Some(Id::Form(Part::Text)), !f.locked(), Kind::TextBox { placeholder });
             y += box_h + 12.0;
+            // The body, scrolled within what `prepare_feedback` gave it when
+            // that is less than it needs.
+            let (shown, needed) = f.body;
+            let view = Rect::new(x, y, w, shown);
+            let clipped = shown < needed;
+            if clipped {
+                b.scrolled(view, f.body_scroll);
+            }
             for line in wrapped(text, INFO, Font::Caption, inner_w) {
                 b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, TEXT_SECONDARY);
                 y += LINE;
@@ -337,6 +372,11 @@ impl Panel {
                     b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, RED);
                     y += LINE;
                 }
+            }
+            if clipped {
+                b.unscrolled();
+                scrollbar(b, x + w, view, needed, f.body_scroll, needed - shown);
+                y = view.bottom();
             }
             y += 16.0;
         }

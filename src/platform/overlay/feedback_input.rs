@@ -156,7 +156,7 @@ mod tests {
     use super::super::feedback_form::SENT_FOR;
     use super::super::panel::Tab;
     use super::super::render::Text;
-    use super::super::theme::{PANEL_HEIGHT, PANEL_WIDTH};
+    use super::super::theme::{PANEL_HEIGHT, PANEL_WIDTH, Rect};
 
     fn panel() -> (Panel, Text) {
         let text = Text::new().unwrap();
@@ -235,7 +235,9 @@ mod tests {
         let check = |p: &Panel, what: &str| {
             let form = p.items.iter().find(|i| matches!(i.kind, super::super::view::Kind::Popover { .. })).unwrap().rect;
             let lines = p.feedback.text.rows() as f32 * textbox::LINE_H;
-            assert_eq!(form.h - lines, p.form_chrome(&text), "{what}");
+            let (fixed, body) = p.form_chrome(&text);
+            assert_eq!(p.feedback.body.0, body, "{what}: the full panel has room for the body");
+            assert_eq!(form.h - lines, fixed + body, "{what}");
         };
         open(&mut p, &text);
         check(&p, "editing");
@@ -252,6 +254,93 @@ mod tests {
         p.relayout(&text);
         assert!(p.feedback.sent());
         check(&p, "sent");
+    }
+
+    /// The panel on a 1280x720 screen at 200%: 576 by 296 DIPs.
+    fn short_panel() -> (Panel, Text) {
+        let text = Text::new().unwrap();
+        let mut p = Panel::new(super::super::test_model(Config::default()), (576.0, 296.0));
+        p.feedback.read_system = fixed_system;
+        p.relayout(&text);
+        (p, text)
+    }
+
+    fn rect_of(p: &Panel, id: Id) -> Rect {
+        p.items.iter().find(|i| i.id == Some(id)).map(|i| i.rect).unwrap()
+    }
+
+    /// Send and Cancel are inside the panel and the form, and respond.
+    fn assert_buttons_inside(p: &Panel, what: &str) {
+        let form = p.items.iter().find(|i| matches!(i.kind, super::super::view::Kind::Popover { .. })).unwrap().rect;
+        for part in [Part::Cancel, Part::Send] {
+            let r = rect_of(p, Id::Form(part));
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= p.size.0 && r.bottom() <= p.size.1, "{what}: {part:?} at {r:?}");
+            assert!(r.bottom() <= form.bottom(), "{what}: {part:?} below the form");
+            assert_eq!(p.hit(r.x + r.w / 2.0, r.center_y()), Some(Id::Form(part)), "{what}: {part:?}");
+        }
+    }
+
+    #[test]
+    fn in_a_short_panel_the_buttons_stay_inside_and_the_body_scrolls() {
+        let (mut p, text) = short_panel();
+        open(&mut p, &text);
+        type_text(&mut p, "it froze");
+        p.relayout(&text);
+        assert_eq!(p.feedback.text.rows(), 3);
+        assert_buttons_inside(&p, "details hidden");
+
+        p.feedback.details = true;
+        p.relayout(&text);
+        assert_buttons_inside(&p, "details shown");
+        let (shown, needed) = p.feedback.body;
+        assert!(shown < needed, "the details don't fit: {shown} of {needed}");
+        // The wheel over the body scrolls it, and the parts scrolled out
+        // of it don't respond.
+        let view = p.items.iter().find(|i| i.id == Some(Id::Form(Part::Details))).and_then(|i| i.clip).unwrap();
+        let link = rect_of(&p, Id::Form(Part::Details));
+        p.mouse_move(view.x + 40.0, view.y + 2.0);
+        p.wheel(-1.0);
+        p.relayout(&text);
+        assert!(p.feedback.body_scroll > 0.0);
+        assert!(rect_of(&p, Id::Form(Part::Details)).y < link.y);
+        for _ in 0..50 {
+            p.wheel(-1.0);
+        }
+        p.relayout(&text);
+        assert_eq!(p.feedback.body_scroll, needed - shown);
+        let link = rect_of(&p, Id::Form(Part::Details));
+        assert!(link.bottom() <= view.y);
+        assert_eq!(p.hit(link.x + link.w / 2.0, link.center_y()), None);
+        // Over the text box the wheel is the text box's.
+        let scroll = p.feedback.body_scroll;
+        let r = rect_of(&p, Id::Form(Part::Text));
+        p.mouse_move(r.x + 10.0, r.center_y());
+        p.wheel(1.0);
+        p.relayout(&text);
+        assert_eq!(p.feedback.body_scroll, scroll);
+
+        // A failure is scrolled into view, at the end of the body.
+        p.feedback.body_scroll = 0.0;
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let (id, started, _) = report_of(p.form_key(VK_RETURN, ctrl, false));
+        app_replies(&mut p, id, started, Some(Outcome::Failed(MSG_NETWORK.into())));
+        p.relayout(&text);
+        assert_buttons_inside(&p, "failed, details shown");
+        let red = |p: &Panel| -> Vec<(Rect, Option<Rect>)> {
+            p.items
+                .iter()
+                .filter(|i| matches!(&i.kind, super::super::view::Kind::Label { color, .. } if *color == super::super::theme::RED))
+                .map(|i| (i.rect, i.clip))
+                .collect()
+        };
+        let (last, clip) = *red(&p).last().expect("no failure message");
+        let clip = clip.expect("the body is clipped");
+        assert!(last.y >= clip.y && last.bottom() <= clip.bottom(), "{last:?} outside {clip:?}");
+
+        p.feedback.details = false;
+        p.relayout(&text);
+        assert_buttons_inside(&p, "failed, details hidden");
+        assert!(!red(&p).is_empty());
     }
 
     #[test]
