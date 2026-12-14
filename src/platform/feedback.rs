@@ -7,7 +7,8 @@
 //! - A generic User-Agent (`feedback::user_agent`), no cookies, and the
 //!   system proxy settings.
 //! - Per-step timeouts adding up to 15 s, and a cap on the answer's size.
-//! - The log gets the status and the relay's short error, never the text.
+//! - The log gets the status, the time taken and the app's own words for
+//!   the outcome (`feedback::log_line`), never anything from the answer's body.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -26,7 +27,7 @@ use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config::Config;
-use crate::feedback::{self, MAX_RESPONSE_BYTES, MSG_GENERIC, MSG_NETWORK, Outcome, Pending, RELAY_URL, Report, SystemInfo};
+use crate::feedback::{self, Category, MAX_RESPONSE_BYTES, MSG_GENERIC, Outcome, Pending, RELAY_URL, Report, SystemInfo};
 use crate::update::split_https_url;
 
 /// Per-step timeouts, in milliseconds: 15 s in all.
@@ -105,35 +106,23 @@ pub fn spawn(report: Report, pending: Pending) {
 
 fn send(report: &Report) -> Outcome {
     let started = Instant::now();
-    let kind = report.kind.label().to_ascii_lowercase();
-    match post(RELAY_URL, &report.to_json()) {
+    let (outcome, status, category, error) = match post(RELAY_URL, &report.to_json()) {
         Ok(r) => {
             let outcome = feedback::outcome(r.status, r.content_type.as_deref(), r.retry_after.as_deref(), &r.body);
-            let ms = started.elapsed().as_millis();
-            match &outcome {
-                Outcome::Sent { number: Some(n) } => log::info!("feedback: {kind} report sent as #{n} in {ms} ms"),
-                Outcome::Sent { number: None } => log::info!("feedback: {kind} report sent in {ms} ms (HTTP {})", r.status),
-                Outcome::Failed(_) => log::warn!(
-                    "feedback: the relay answered HTTP {} ({}) in {ms} ms{}{}",
-                    r.status,
-                    r.content_type.as_deref().unwrap_or("no type"),
-                    r.retry_after.as_deref().map(|s| format!(", Retry-After {}", feedback::field(s))).unwrap_or_default(),
-                    relay_error(&r).map(|e| format!(": {e}")).unwrap_or_default(),
-                ),
-            }
-            outcome
+            (outcome, Some(r.status), Category::of_status(r.status), None)
         }
         Err(e) => {
-            log::warn!("feedback: couldn't reach the relay after {} ms: {e:#}", started.elapsed().as_millis());
-            Outcome::Failed(MSG_NETWORK.into())
+            let (outcome, category) = feedback::no_answer(false);
+            (outcome, None, category, Some(format!("{e:#}")))
         }
+    };
+    let line = feedback::log_line(report.kind, status, started.elapsed(), category, error.as_deref());
+    if matches!(outcome, Outcome::Sent { .. }) {
+        log::info!("{line}");
+    } else {
+        log::warn!("{line}");
     }
-}
-
-/// The relay's own `error` sentence, for the log, cut short.
-fn relay_error(r: &Response) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(&r.body).ok()?;
-    Some(feedback::field(v.get("error")?.as_str()?))
+    outcome
 }
 
 struct Response {
