@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::disk_ring::{ClipEnd, DiskClip, DiskRing, ReadError};
-use crate::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
-use crate::mux::{Clip, MovieTimes, write_mp4};
+use crate::media::{AudioParams, Packet, StreamId, TickSpan, VideoParams};
+use crate::mux::{Clip, MovieTimes, presented_video_end, write_mp4};
 use crate::ring::ReplayRing;
 
 /// How often to try the SSD again after it failed or was refused.
@@ -339,23 +339,13 @@ impl ClipSource {
         }
     }
 
-    /// Where the saved file stops showing video, in tick time, as
-    /// `mux::movie` cuts it: at the end of the audio when that trails the
-    /// end of the video by at most a second, else at the end of the video.
-    /// Only the `audio` tracks the file is written with count. `None`
-    /// without video.
-    pub fn presented_end(&self, audio: &[(u8, AudioParams)]) -> Option<i64> {
-        let video_end = self.video_span()?.end;
-        let written = |stream: StreamId| matches!(stream, StreamId::Audio(t) if audio.iter().any(|(a, _)| *a == t));
-        let ends = |stream: StreamId, pts: i64, duration: i64| written(stream).then_some(pts + duration);
-        let audio_end = match self {
-            ClipSource::Ready(packets) => packets.iter().filter_map(|p| ends(p.stream, p.pts, p.duration)).max(),
-            ClipSource::Disk(clip) => clip.entries().iter().filter_map(|e| ends(e.stream, e.pts, e.duration)).max(),
-        };
-        Some(match audio_end {
-            Some(audio_end) if audio_end < video_end && video_end - audio_end <= HNS_PER_SECOND => audio_end,
-            _ => video_end,
-        })
+    /// Where the file `write_mp4` makes of the clip stops showing video, in
+    /// tick time, as the muxer works it out (`mux::presented_video_end`).
+    pub fn presented_end(&self, video: &VideoParams, audio: &[(u8, AudioParams)]) -> Result<i64> {
+        match self {
+            ClipSource::Ready(packets) => presented_video_end(video, audio, packets),
+            ClipSource::Disk(clip) => presented_video_end(video, audio, clip.entries()),
+        }
     }
 
     /// Where a clip from the SSD ended, to take it again with
@@ -429,12 +419,13 @@ pub fn write_clip<W: Write>(
         (buffer.clip(duration), video())
     };
     let mut params = params.context("nothing recorded yet")?;
-    // Where the first snapshot's file would stop showing video; none for
-    // an empty snapshot (the buffer was just cleared, by a pause say),
-    // which has nothing to save.
-    let Some(presented_end) = source.presented_end(audio) else {
+    // An empty snapshot (the buffer was just cleared, by a pause say) has
+    // nothing to save.
+    if source.video_span().is_none() {
         bail!("nothing recorded yet");
-    };
+    }
+    // Where the first snapshot's file would stop showing video.
+    let presented_end = source.presented_end(&params, audio)?;
     // Where the first snapshot ended, to take it again.
     let end = source.end();
     snapshotted();
@@ -461,15 +452,19 @@ pub fn write_clip<W: Write>(
             (end.as_ref().and_then(|end| buffer.clip_until(duration, end)), video())
         };
         params = now.context("nothing recorded yet")?;
-        // Lost if none of the first snapshot's video is left, or if what
-        // is left starts where that snapshot's file would already have
-        // stopped showing video: it would hold only silent picture that
-        // file never showed.
         source = match left {
-            Some(left) if left.video_span().is_some_and(|v| v.start < presented_end) => left,
+            Some(left) if still_shown(&left, presented_end) => left,
             _ => bail!(lost),
         };
     }
+}
+
+/// Whether what is left of a clip, taken again after an overwrite, still
+/// starts before `presented_end`, where the first snapshot's file would
+/// have stopped showing video. If not (or no video is left) it is lost: it
+/// would hold only silent picture that file never showed.
+fn still_shown(left: &ClipSource, presented_end: i64) -> bool {
+    left.video_span().is_some_and(|v| v.start < presented_end)
 }
 
 #[cfg(test)]
@@ -477,7 +472,7 @@ mod tests {
     use super::*;
     use crate::disk_ring::DiskOptions;
     use crate::disk_ring::tests::{
-        FRAME, MemStore, SAVED, audio_tracks, lagged_stream, ram_mp4, stats, stream, video_params,
+        AAC, FRAME, MemStore, SAVED, audio_tracks, lagged_stream, ram_mp4, stats, stream, video_params,
     };
     use crate::media::HNS_PER_SECOND;
     use std::sync::atomic::Ordering;
@@ -759,10 +754,12 @@ mod tests {
         }
         wait_written(&buf);
         let first = buf.lock().unwrap().clip(dur);
-        let (end, presented_end) = (first.end().unwrap(), first.presented_end(&audio_tracks()).unwrap());
+        let (end, presented_end) = (first.end().unwrap(), first.presented_end(&video_params(), &audio_tracks()).unwrap());
         let first = first.read().unwrap();
         let audio_end = first.iter().filter(|p| p.stream != StreamId::Video).map(|p| p.pts + p.duration).max();
-        assert_eq!(Some(presented_end), audio_end, "the file is cut at the audio's end");
+        // In whole ms, as the file says it.
+        let ms = HNS_PER_SECOND / 1000;
+        assert!((presented_end - audio_end.unwrap()).abs() <= ms, "the file is cut at the audio's end");
 
         push_at_next_read(&store, &buf, late.to_vec());
         let mut steps = Vec::new();
@@ -775,6 +772,50 @@ mod tests {
         let span = left.video_span().expect("some of the first snapshot's video is left");
         assert!(span.start >= presented_end && span.end > span.start, "{span:?} {presented_end}");
         buf.lock().unwrap().shutdown();
+    }
+
+    /// Where the file stops showing video is the muxer's own figure, in its
+    /// whole ms. At 60 fps, video ending at 2499.99 ms and audio at 1499.8
+    /// ms are just over a second apart in ticks but exactly a second in the
+    /// file, so the file is cut at 1500 ms; what is left from the keyframe
+    /// at 1999.992 ms on would be only silent picture past that.
+    #[test]
+    fn the_presented_end_is_where_the_file_stops_showing_video() {
+        let ms = HNS_PER_SECOND / 1000;
+        let video = VideoParams { fps: 60, ..video_params() };
+        let frame = |k: i64| match k {
+            120 => 19_999_920,
+            150 => 24_999_900,
+            k => k * HNS_PER_SECOND / 60,
+        };
+        let packet = |stream, pts: i64, end: i64, keyframe| Packet {
+            stream,
+            pts,
+            duration: end - pts,
+            keyframe,
+            data: vec![0u8; 50].into(),
+        };
+        let mut packets: Vec<Packet> =
+            (0..150).map(|k| packet(StreamId::Video, frame(k), frame(k + 1), k % 30 == 0)).collect();
+        let aac = |j: i64| if j == 69 { 14_998_000 - AAC } else { j * AAC };
+        packets.extend((0..70).map(|j| packet(StreamId::Audio(0), aac(j), aac(j) + AAC, true)));
+        let first = ClipSource::Ready(packets.clone());
+        assert_eq!(first.video_span().map(|v| v.end), Some(24_999_900));
+        let presented_end = first.presented_end(&video, &audio_tracks()).unwrap();
+        assert_eq!(presented_end, 1500 * ms);
+        // The file says so too.
+        let mut file = Vec::new();
+        let audio = audio_tracks();
+        write_mp4(&mut file, &Clip { video: &video, audio: &audio, packets: &packets, times: SAVED }).unwrap();
+        let shown = crate::mux::read_duration(&mut std::io::Cursor::new(&file)).unwrap();
+        assert_eq!(shown, Duration::from_millis(1500));
+        // From the keyframe at 1999.992 ms: no audio ends after it.
+        let k = packets.iter().position(|p| p.pts == 19_999_920).unwrap();
+        let left = ClipSource::Ready(packets[k..150].to_vec());
+        assert!(!still_shown(&left, presented_end));
+        // From the keyframe at 1000 ms it is still shown; from 1500 ms not.
+        assert!(still_shown(&ClipSource::Ready(packets[60..150].to_vec()), presented_end));
+        assert!(!still_shown(&ClipSource::Ready(packets[90..150].to_vec()), presented_end));
     }
 
     /// Taking a clip again never reaches past where it first ended: not
