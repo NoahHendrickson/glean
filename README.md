@@ -154,9 +154,9 @@ To remove Reverie: untick "Start with Windows", exit, then delete the folder, `%
 
 ### Coming from glean
 
-Reverie doesn't update from glean: glean 0.4.7 only installs a build signed as glean, from the old address. Install Reverie by hand next to it, for example in `C:\Tools\Reverie\`, quit glean (tray icon, Exit), and start `reverie.exe`. On its first start, Reverie:
+Reverie doesn't update from glean: glean 0.4.7 accepts only builds signed as glean or rewind, from glean's or rewind's release address, so it refuses Reverie's address and signature. Install Reverie by hand next to it, for example in `C:\Tools\Reverie\`, quit glean (tray icon, Exit), and start `reverie.exe`. On its first start, Reverie:
 
-- copies `%APPDATA%\glean\glean.toml` to `%APPDATA%\reverie\reverie.toml`, unchanged, unless that file already exists. Your clips folder comes with it, so clips keep going where they did (new installs use `Videos\Reverie`).
+- copies `%APPDATA%\glean\glean.toml` to `%APPDATA%\reverie\reverie.toml`, unchanged, unless that file already exists. Your clips folder comes with it, so clips keep going where they did (new installs use `Videos\Reverie`). A file with no `output.folder` in it, which only a hand-written one can be, saves to Reverie's default, `Videos\Reverie`, not glean's `Videos\glean`.
 - if those settings load: copies glean's gallery thumbnails to `%LOCALAPPDATA%\reverie\thumbs`, never replacing one Reverie has, so the clips glean saved keep their pictures;
 - then, once it is up, turns glean's "Start with Windows" entry into Reverie's, if it was on, so only Reverie starts at sign-in, and says "glean is now Reverie" with a card.
 
@@ -212,7 +212,7 @@ The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in 
 
 The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for Reverie.
 
-The logo is Reverie's: a mark (`Icon::Logo` in `src/icons.rs`, 95 x 50) and the word "Reverie" as outlines (`Icon::Wordmark`, 297 x 52), both exported from the design as SVG paths. The tray icon uses the mark; the panel's header shows the mark beside the wordmark in white, at the design's proportions. The mark's path also generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/Reverie.ico` for Windows, the mark centred at full width in a square. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `reverie.exe`. Both files use the panel's blue accent, `#195EC5`, on a transparent background.
+The logo is Reverie's: a mark (`Icon::Logo` in `src/icons.rs`, 95 x 50) and the word "Reverie" as outlines (`Icon::Wordmark`, 297 x 52), both exported from the design as SVG paths. The tray icon uses the mark; the panel's header shows the mark beside the wordmark in white, at the design's proportions. The mark's path also generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/reverie.ico` for Windows, the mark centred at full width in a square. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `reverie.exe`. Both files use the panel's blue accent, `#195EC5`, on a transparent background.
 
 After changing the logo, regenerate both files on any OS and commit them with the change. `cargo test` checks that they're up to date.
 
