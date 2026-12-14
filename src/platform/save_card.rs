@@ -8,14 +8,17 @@
 //!   writing; until then the card stays "Saving clip";
 //! - an error is shown, and stays its normal time: neither a later start
 //!   nor a success replaces it until then, after which the card is
-//!   "Saving clip" again if saves are still writing. A save that fails
-//!   after its chime also plays the failure sound and leaves its error,
-//!   naming the clip, in the overlay, since over a fullscreen game no card
-//!   can be shown. One refused before it started (no chime) only shows its
-//!   error, as before;
-//! - the failure sound is not cut off: a start chime that would begin
-//!   while it still plays (for its whole length, `Chime::duration`) is
-//!   skipped, though its card still shows.
+//!   "Saving clip" again if saves are still writing, else "Clip saved" if
+//!   a save succeeded meanwhile (the latest, with no second chime). A save
+//!   that fails after its chime also plays the failure sound and leaves
+//!   its error, naming the clip, in the overlay, since over a fullscreen
+//!   game no card can be shown. One refused before it started (no chime)
+//!   only shows its error, as before;
+//! - clip chimes do not cut the failure sound off: a start chime that
+//!   would begin while it still plays (for its whole length,
+//!   `Chime::duration`) is skipped, though its card still shows. Only clip
+//!   chimes are held back; other sounds, such as the recording-saved chime,
+//!   can still cut it off.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -70,13 +73,17 @@ pub struct SaveCards {
     writing: Vec<(u64, PathBuf)>,
     /// Until when the error card that is up must stay.
     error_until: Option<Instant>,
+    /// The latest success while an error was held, to show once that
+    /// error's time is up; forgotten once shown or replaced by a newer
+    /// result.
+    saved_meanwhile: Option<PathBuf>,
     /// Until when the last failure sound plays.
     failure_until: Option<Instant>,
 }
 
 impl SaveCards {
     pub fn new(error_for: Duration) -> Self {
-        Self { error_for, writing: Vec::new(), error_until: None, failure_until: None }
+        Self { error_for, writing: Vec::new(), error_until: None, saved_meanwhile: None, failure_until: None }
     }
 
     /// Save `id`'s event, at `now`.
@@ -93,8 +100,13 @@ impl SaveCards {
             }
             SaveEvent::Finished { result } => {
                 let started = self.writing.iter().position(|(i, _)| *i == id).map(|at| self.writing.remove(at).1);
+                // A newer result replaces a success held back.
+                self.saved_meanwhile = None;
                 match result {
-                    Ok(_) if held => Step::default(),
+                    Ok(path) if held => {
+                        self.saved_meanwhile = Some(path);
+                        Step::default()
+                    }
                     Ok(path) => Step { card: Some(self.working().unwrap_or(Card::Saved(path))), ..Step::default() },
                     Err(e) => {
                         let until = now + self.error_for;
@@ -124,7 +136,10 @@ impl SaveCards {
             Some(until) if now < until => Step { expire_at: Some(until), ..Step::default() },
             Some(_) => {
                 self.error_until = None;
-                Step { card: self.working(), ..Step::default() }
+                // A save still writing wins; its own result replaces the
+                // success held back.
+                let card = self.working().or_else(|| self.saved_meanwhile.take().map(Card::Saved));
+                Step { card, ..Step::default() }
             }
             None => Step::default(),
         }
@@ -242,21 +257,79 @@ mod tests {
         assert_eq!(cards.event(3, saved("c"), t + ERROR_FOR), card(Some(Card::Saved("c".into()))));
     }
 
-    /// With nothing left writing when the error's time is up, the card is
-    /// left to go (it hides itself), and a success during that time isn't
-    /// shown. A later error replaces an earlier one at once.
+    /// With nothing left writing and nothing saved when the error's time
+    /// is up, the card is left to go (it hides itself). A later error
+    /// replaces an earlier one at once.
     #[test]
     fn after_an_error_with_nothing_writing_the_card_is_left_alone() {
         let t = Instant::now();
         let mut cards = SaveCards::new(ERROR_FOR);
         cards.event(1, started("a"), t);
-        cards.event(2, started("b"), t);
         cards.event(1, failed("x"), t);
-        assert_eq!(cards.event(2, saved("b"), t + Duration::from_secs(1)), Step::default());
         assert_eq!(cards.expire(t + ERROR_FOR), Step::default());
         cards.event(3, failed("y"), t + ERROR_FOR);
         let step = cards.event(4, failed("z"), t + ERROR_FOR + Duration::from_secs(1));
         assert_eq!(step.card, Some(Card::Failed("z".into())));
+    }
+
+    /// A is writing, B is refused, A finishes 2 s later while B's error is
+    /// up: "Clip saved" for A once the error's time is up, without a second
+    /// chime, and only once.
+    #[test]
+    fn a_success_held_back_by_an_error_is_shown_when_its_time_is_up() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started("a"), t);
+        cards.event(2, failed("capture isn't running"), t);
+        assert_eq!(cards.event(1, saved("a"), t + Duration::from_secs(2)), Step::default());
+        assert_eq!(cards.expire(t + ERROR_FOR), card(Some(Card::Saved("a".into()))));
+        assert_eq!(cards.expire(t + ERROR_FOR), Step::default());
+        // The same after a failure that chimed, and with two successes the
+        // latest is shown.
+        let mut cards = SaveCards::new(ERROR_FOR);
+        for (id, name) in [(1, "a"), (2, "b"), (3, "c")] {
+            cards.event(id, started(name), t);
+        }
+        cards.event(1, failed("disk full"), t);
+        cards.event(2, saved("b"), t + Duration::from_secs(1));
+        cards.event(3, saved("c"), t + Duration::from_secs(2));
+        assert_eq!(cards.expire(t + ERROR_FOR), card(Some(Card::Saved("c".into()))));
+    }
+
+    /// A save still writing when the error's time is up wins over a
+    /// success held back: "Saving clip", then that save's own result as
+    /// usual, which replaces the held success.
+    #[test]
+    fn a_save_still_writing_wins_over_a_held_back_success() {
+        let t = Instant::now();
+        let ends = [(saved("c"), Card::Saved("c".into())), (failed("disk full"), Card::Failed("disk full".into()))];
+        for (last, shown) in ends {
+            let mut cards = SaveCards::new(ERROR_FOR);
+            cards.event(1, started("a"), t);
+            cards.event(3, started("c"), t);
+            cards.event(2, failed("capture isn't running"), t);
+            cards.event(1, saved("a"), t + Duration::from_secs(2));
+            assert_eq!(cards.expire(t + ERROR_FOR), card(working("c", 1)));
+            let at = t + ERROR_FOR + Duration::from_secs(1);
+            assert_eq!(cards.event(3, last, at).card, Some(shown.clone()));
+            // The held success is gone: nothing comes back at the next end.
+            assert_eq!(cards.expire(at + ERROR_FOR), Step::default());
+        }
+    }
+
+    /// A newer error replaces a success held back: when its own time is up
+    /// with nothing writing, the card is left to go.
+    #[test]
+    fn a_newer_error_replaces_a_held_back_success() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started("a"), t);
+        cards.event(2, failed("x"), t);
+        cards.event(1, saved("a"), t + Duration::from_secs(1));
+        let again = t + Duration::from_secs(2);
+        assert_eq!(cards.event(3, failed("y"), again).card, Some(Card::Failed("y".into())));
+        assert_eq!(cards.expire(t + ERROR_FOR), Step { expire_at: Some(again + ERROR_FOR), ..Step::default() });
+        assert_eq!(cards.expire(again + ERROR_FOR), Step::default());
     }
 
     /// A save's start right after another's failure sound began doesn't

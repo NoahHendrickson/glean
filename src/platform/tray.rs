@@ -163,6 +163,9 @@ thread_local! {
     /// lost while STATE is busy; borrowed only to decide.
     static SAVE_CARDS: RefCell<SaveCards> =
         RefCell::new(SaveCards::new(Duration::from_millis(NoticeKind::Error.show_ms().into())));
+    /// A failed save's note for the overlay that couldn't be set while
+    /// STATE was busy; the housekeeping tick sets it (`set_note`).
+    static UNSET_NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Run `f` with the app state. Returns None if the state is already
@@ -524,7 +527,7 @@ fn remove_icon(hwnd: HWND) {
 /// plays it from glean's own copy of the WAV (`crate::chime`), which must
 /// stay alive while it plays, hence the statics.
 fn chime(chime: Chime) {
-    if !with_state(|st| st.app.cfg.notice.sound).unwrap_or(false) {
+    if !app::NOTICE_SOUND.load(Ordering::Relaxed) {
         return;
     }
     static WAVS: OnceLock<[Box<[u8]>; Chime::ALL.len()]> = OnceLock::new();
@@ -619,7 +622,7 @@ fn save_step(hwnd: HWND, step: Step) {
         chime(sound);
     }
     if let Some(note) = step.note {
-        with_state(|st| st.app.notice = Some(note));
+        set_note(note);
     }
     if let Some(card) = step.card {
         let (title, text, kind) = card.text();
@@ -630,6 +633,18 @@ fn save_step(hwnd: HWND, step: Step) {
         unsafe {
             SetTimer(Some(hwnd), TIMER_SAVE_CARD, ms, None);
         }
+    }
+}
+
+/// Keeps a failed save's error in the overlay's notice, or, while STATE
+/// is busy, leaves it for the housekeeping tick to set; a newer note
+/// replaces one still waiting.
+fn set_note(note: String) {
+    let mut note = Some(note);
+    if with_state(|st| st.app.notice = note.take()).is_none() {
+        UNSET_NOTE.with(|n| *n.borrow_mut() = note);
+    } else {
+        UNSET_NOTE.with(|n| n.borrow_mut().take());
     }
 }
 
@@ -1032,6 +1047,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let unposted = std::mem::take(&mut *UNPOSTED.lock().unwrap_or_else(PoisonError::into_inner));
             for (id, event) in unposted {
                 save_event(hwnd, id, event);
+            }
+            if let Some(note) = UNSET_NOTE.with(|n| n.borrow_mut().take()) {
+                set_note(note);
             }
             tick(hwnd);
             LRESULT(0)
