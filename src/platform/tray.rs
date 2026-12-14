@@ -560,13 +560,23 @@ fn chime(chime: Chime) {
     play_chime(chime, app::NOTICE_VOLUME.load(Ordering::Relaxed));
 }
 
-/// `chime` at `volume` (`crate::chime_volume`): also the Settings slider's
-/// preview, at the volume being chosen, before it is saved. Nothing plays
-/// while `notice.sound` is off or at volume 0. Asynchronous: Windows plays
-/// it from Reverie's own copy of the WAV, scaled to the volume, which must
-/// stay alive while it plays, hence the static. The copies are made again
-/// for another volume, after stopping any chime still playing from the old
-/// ones.
+/// Until when the last failure chime plays.
+static FAILURE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The Settings slider's preview: the clip chime at the volume being
+/// chosen, before it is saved. Not while a failure chime plays, which it
+/// would cut off.
+fn preview_chime(volume: u8) {
+    if FAILURE_UNTIL.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until) {
+        return;
+    }
+    play_chime(Chime::ClipSaved, volume);
+}
+
+/// `chime` at `volume` (`crate::chime_volume`). Silent while `notice.sound`
+/// is off or at 0. Windows plays it asynchronously from the static copies,
+/// so they are rebuilt for a new volume only after stopping any chime still
+/// playing.
 fn play_chime(chime: Chime, volume: u8) {
     if !app::NOTICE_SOUND.load(Ordering::Relaxed) || volume == 0 {
         return;
@@ -574,21 +584,27 @@ fn play_chime(chime: Chime, volume: u8) {
     type Wavs = [Box<[u8]>; Chime::ALL.len()];
     static WAVS: Mutex<Option<(u8, Wavs)>> = Mutex::new(None);
     let mut cache = WAVS.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.as_ref().is_none_or(|(v, _)| *v != volume) {
-        if cache.take().is_some() {
-            // With no sound named, PlaySound stops the one playing.
-            unsafe {
-                let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+    let wavs = match &mut *cache {
+        Some((v, wavs)) if *v == volume => wavs,
+        slot => {
+            // The order matters: Windows may still be reading the old copies,
+            // so they are freed (by `insert`, which drops them) only after
+            // the sound has stopped. With no sound named, PlaySound stops the
+            // one playing. If that fails they stay, and nothing new plays.
+            if slot.is_some() && !unsafe { PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0)) }.as_bool() {
+                log::warn!("chime: couldn't stop the chime playing, so the volume stays as it was");
+                return;
             }
+            &mut slot.insert((volume, Chime::ALL.map(|c| crate::chime_volume::scale_wav(&c.wav(), volume).into_boxed_slice()))).1
         }
-        *cache = Some((volume, Chime::ALL.map(|c| crate::chime_volume::scale_wav(&c.wav(), volume).into_boxed_slice())));
-    }
-    let Some((_, wavs)) = cache.as_ref() else { return };
+    };
     let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
     // SND_MEMORY takes the bytes through the string pointer.
     let ok = unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
     if !ok.as_bool() {
         log::warn!("chime: PlaySound failed");
+    } else if chime == Chime::ClipFailed {
+        *FAILURE_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + chime.duration());
     }
 }
 
@@ -776,7 +792,7 @@ fn toggle_overlay(hwnd: HWND) {
 fn overlay_action(hwnd: HWND, action: Action) {
     match action {
         Action::SaveClip => save_clip(hwnd),
-        Action::PreviewChime(volume) => play_chime(Chime::ClipSaved, volume),
+        Action::PreviewChime(volume) => preview_chime(volume),
         Action::ToggleRecording => toggle_recording(hwnd),
         Action::ToggleReplay => {
             with_state(|st| {

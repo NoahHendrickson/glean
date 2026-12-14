@@ -198,8 +198,9 @@ pub enum Action {
     DeleteClip(PathBuf),
     OpenClipsFolder,
     /// Play the clip-saved chime once at this `notice.volume`, so the
-    /// Settings slider's new level can be heard before it is saved. Silent
-    /// while `notice.sound` is off.
+    /// Settings slider's new level can be heard before it is saved. The
+    /// tray decides whether it plays (`notice.sound`, volume 0, a failure
+    /// chime playing).
     PreviewChime(u8),
     /// Validated settings to save and apply (restarts capture).
     ApplySettings(Box<Config>),
