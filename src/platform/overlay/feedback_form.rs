@@ -170,9 +170,7 @@ impl Panel {
             let sys = (f.read_system)(&self.model.settings);
             f.app = Some(AppInfo::new(&sys, &self.model.settings, self.model.capture_size));
         }
-        if let Phase::Sent { shown, .. } = &mut f.sends.phase {
-            shown.get_or_insert_with(Instant::now);
-        }
+        f.sends.show(Instant::now());
         // A failure from before is at the end of the body: in view.
         f.body_scroll = if matches!(f.phase(), Phase::Failed(_)) { f32::MAX } else { 0.0 };
         let part = if f.locked() { Part::Cancel } else { Part::Text };
@@ -214,8 +212,8 @@ impl Panel {
             Change::Sent => {
                 f.text.clear();
                 f.app = None;
-                if let Phase::Sent { shown, .. } = &mut f.sends.phase {
-                    *shown = f.open.then_some(now);
+                if f.open {
+                    f.sends.show(now);
                 }
             }
             Change::Failed => {

@@ -131,6 +131,8 @@ pub struct Tracker {
     /// The send whose outcome is still to be shown, with when it started,
     /// and whether the form already stopped waiting for it.
     waiting: Option<(u64, Instant, bool)>,
+    /// The send whose success the phase holds, until an open form shows it.
+    unseen: Option<u64>,
     /// The latest send whose outcome this form showed.
     pub seen: Option<u64>,
 }
@@ -138,7 +140,7 @@ pub struct Tracker {
 impl Tracker {
     /// For a form opening on the app's state at `now`.
     pub fn new(app: &Feedback, now: Instant) -> Self {
-        let mut t = Self { phase: Phase::Editing, waiting: None, seen: app.seen };
+        let mut t = Self { phase: Phase::Editing, waiting: None, unseen: None, seen: app.seen };
         if let Some(s) = &app.send {
             match s.view(now) {
                 SendView::Waiting => {
@@ -152,7 +154,7 @@ impl Tracker {
                 // Shown once, then the form is back to editing.
                 SendView::Done(Outcome::Sent { number }) if app.seen != Some(s.id) => {
                     t.phase = Phase::Sent { number, shown: None };
-                    t.seen = Some(s.id);
+                    t.unseen = Some(s.id);
                 }
                 SendView::Done(Outcome::Sent { .. }) => {}
                 SendView::Done(Outcome::Failed(m)) => t.phase = Phase::Failed(m),
@@ -191,18 +193,31 @@ impl Tracker {
             }
             SendView::Done(outcome) => {
                 self.waiting = None;
-                self.seen = Some(id);
                 match outcome {
                     Outcome::Sent { number } => {
                         self.phase = Phase::Sent { number, shown: None };
+                        self.unseen = Some(id);
                         Change::Sent
                     }
                     Outcome::Failed(m) => {
                         self.phase = Phase::Failed(m);
+                        self.seen = Some(id);
                         Change::Failed
                     }
                 }
             }
+        }
+    }
+
+    /// The open form shows its phase at `now`. A success counts as seen from
+    /// the first time, and not before: an overlay that closes without
+    /// opening the form leaves it for the next one.
+    pub fn show(&mut self, now: Instant) {
+        if let Phase::Sent { shown, .. } = &mut self.phase {
+            shown.get_or_insert(now);
+        }
+        if let Some(id) = self.unseen.take() {
+            self.seen = Some(id);
         }
     }
 }
@@ -250,6 +265,7 @@ mod tests {
         assert_eq!(app.draft.text, "", "a success clears the draft");
         assert_eq!(form.update(app.send.as_ref(), late), Change::Sent);
         assert_eq!(form.phase, Phase::Sent { number: Some(9), shown: None });
+        form.show(late);
         assert_eq!(form.seen, Some(1));
         assert_eq!(form.update(app.send.as_ref(), late), Change::None);
         // A late failure is shown as it would have been.
@@ -312,6 +328,7 @@ mod tests {
         let mut form = Tracker::new(&app, t0);
         assert_eq!(form.phase, Phase::Sent { number: Some(9), shown: None });
         assert_eq!(late.update(app.send.as_ref(), t0 + SEND_DEADLINE), Change::Sent);
+        form.show(t0);
         app.keep(draft(""), form.seen);
         form = Tracker::new(&app, t0);
         assert_eq!(form.phase, Phase::Editing);
@@ -319,6 +336,43 @@ mod tests {
         app.begin(2, t0);
         app.finish(2, Outcome::Failed(MSG_NETWORK.into()));
         assert_eq!(Tracker::new(&app, t0).phase, Phase::Failed(MSG_NETWORK.into()));
+    }
+
+    #[test]
+    fn a_success_is_seen_only_once_an_open_form_shows_it() {
+        let t0 = Instant::now();
+        let mut app = Feedback::default();
+        // Sent, then the overlay closed before the outcome came.
+        let mut form = Tracker::new(&app, t0);
+        form.start(1, t0);
+        app.begin(1, t0);
+        app.keep(draft("it froze"), form.seen);
+        assert!(app.finish(1, SENT));
+        // An overlay opened and closed without opening the form.
+        let unopened = Tracker::new(&app, t0 + Duration::from_secs(1));
+        app.keep(draft(""), unopened.seen);
+        // The next form to open shows the confirmation.
+        let t2 = t0 + Duration::from_secs(2);
+        let mut form = Tracker::new(&app, t2);
+        assert_eq!(form.phase, Phase::Sent { number: Some(9), shown: None });
+        form.show(t2);
+        assert_eq!(form.phase, Phase::Sent { number: Some(9), shown: Some(t2) });
+        app.keep(draft(""), form.seen);
+        assert_eq!(Tracker::new(&app, t2).phase, Phase::Editing, "shown once");
+        // The same when the success comes while an overlay is open but its
+        // form is closed: seen only once the form opens.
+        let mut app = Feedback::default();
+        let mut form = Tracker::new(&app, t0);
+        form.start(1, t0);
+        app.begin(1, t0);
+        app.finish(1, SENT);
+        assert_eq!(form.update(app.send.as_ref(), t0), Change::Sent);
+        assert_eq!(form.seen, None);
+        app.keep(draft(""), form.seen);
+        let mut form = Tracker::new(&app, t2);
+        assert!(matches!(form.phase, Phase::Sent { .. }));
+        form.show(t2);
+        assert_eq!(form.seen, Some(1));
     }
 
     #[test]
