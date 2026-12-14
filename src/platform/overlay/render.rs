@@ -568,13 +568,19 @@ impl Target {
     }
 
     /// An icon, `size` DIPs square, with its top-left at (x, y), stroked
-    /// `stroke` units wide in its 24-unit box, or filled (`Icon::filled`).
+    /// `stroke` units wide in its box (`Icon::view_box`), or filled
+    /// (`Icon::filled`).
     pub fn icon(&self, icon: Icon, x: f32, y: f32, size: f32, stroke: f32, c: Color) {
         self.icon_in(icon, Rect::new(x, y, size, size), stroke, c);
     }
 
     /// An icon as big as fits in `r`, centred in it: a square icon in a
-    /// square, a wide one (the logo) at the full width of a square.
+    /// square, a wide one (the logo) at the full width of a square. Stroked
+    /// `stroke` units wide in its box (`Icon::view_box`), or filled
+    /// (`Icon::filled`). The stroke scales with the box, so a stroked icon
+    /// whose box isn't 24 x 24 would look heavier or lighter than the others
+    /// at `Kind::Glyph`'s fixed 2.0 (today only filled icons have another
+    /// box).
     pub fn icon_in(&self, icon: Icon, r: Rect, stroke: f32, c: Color) {
         let Some(Some(geometry)) = self.icons.get(icon as usize) else { return };
         // Scale the path's box; the stroke scales with it, as in the SVG. The matrix is reached through a brush-properties struct
