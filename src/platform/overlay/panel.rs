@@ -2091,6 +2091,33 @@ mod tests {
     }
 
     #[test]
+    fn a_crowded_header_hides_the_wordmark_before_a_chip() {
+        use super::super::view::Icon;
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        let word = |p: &Panel| p.items.iter().any(|i| matches!(i.kind, Kind::Glyph { icon: Icon::Wordmark, .. }));
+        let mark = |p: &Panel| p.items.iter().any(|i| matches!(i.kind, Kind::Glyph { icon: Icon::Logo, .. }));
+        let chips = |p: &Panel| p.items.iter().filter(|i| matches!(i.kind, Kind::Chip { .. })).count();
+        p.relayout(&text);
+        assert!(word(&p) && mark(&p));
+        assert_eq!(chips(&p), 1);
+        // Recording, a game and a blocked update: all three chips fit only
+        // without the word. The mark stays.
+        p.model.recording = Some(Duration::from_secs(754));
+        p.model.game = Some("Destiny 2".into());
+        p.model.update.available = Some(release("9.9.9"));
+        p.relayout(&text);
+        assert!(!word(&p) && mark(&p));
+        assert_eq!(chips(&p), 3);
+        // A game name too long to fit either way: the word stays, as hiding
+        // it would gain nothing.
+        p.model.game = Some("Destiny 2: The Final Shape, Collector's Edition with every season pass".into());
+        p.relayout(&text);
+        assert!(word(&p));
+        assert_eq!(chips(&p), 2);
+    }
+
+    #[test]
     fn the_menu_divider_is_not_a_row() {
         let text = Text::new().unwrap();
         let mut p = panel(Config::default());

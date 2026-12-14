@@ -39,8 +39,8 @@ impl Color {
     }
 }
 
-// The palette matches Clipster's stylesheet, with a green accent in place
-// of its blue.
+// The palette matches Clipster's stylesheet, with Reverie's blue accent in
+// place of its own.
 
 // Surfaces.
 /// The panel itself: solid, never translucent.
@@ -69,14 +69,19 @@ pub const FACE_PRESSED: Color = Color::rgb(0x5b, 0x5b, 0x5b);
 pub const HALO: Color = Color::black(0.2);
 pub const HALO_BLUR: Color = Color::black(0.07);
 
-// The accent. White text on `ACCENT` is 3.5:1, like Clipster's blue.
-pub const ACCENT: Color = Color::rgb(0x1f, 0x9d, 0x57);
-pub const ACCENT_HOVER: Color = Color::rgb(0x27, 0xad, 0x63);
-pub const ACCENT_PRESSED: Color = Color::rgb(0x3d, 0xbb, 0x74);
-/// Links and "changed" states drawn as text.
-pub const ACCENT_TEXT: Color = Color::rgb(0x7f, 0xdc, 0xa5);
+// The accent: Reverie's brand blue, #195EC5. White text on `ACCENT` is
+// 6.1:1. Hover and pressed go darker, not lighter (7.4:1 and 9.0:1 under
+// the white label), by the same OKLCH steps as before: 0.047 and 0.092
+// in L. The text and focus shades are the accent's hue, 259 degrees, at
+// the lightness that reads on the dark panel (0.87 and 0.83 in L), as
+// saturated as sRGB allows there.
+pub const ACCENT: Color = Color::rgb(0x19, 0x5e, 0xc5);
+pub const ACCENT_HOVER: Color = Color::rgb(0x12, 0x51, 0xaf);
+pub const ACCENT_PRESSED: Color = Color::rgb(0x0a, 0x45, 0x9a);
+/// Links and "changed" states drawn as text: 8.4:1 on `PANEL`.
+pub const ACCENT_TEXT: Color = Color::rgb(0xbb, 0xd6, 0xff);
 pub const ACCENT_BORDER: Color = Color::white(0.32);
-pub const FOCUS: Color = Color::rgb(0x5f, 0xd3, 0x94);
+pub const FOCUS: Color = Color::rgb(0xa7, 0xc9, 0xff);
 
 /// Semantic colours, used only for their meaning (recording, warnings,
 /// destructive actions), never as decoration.

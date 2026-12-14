@@ -88,7 +88,7 @@ glean has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table say
 
 ## Using it
 
-1. Copy `glean.exe` anywhere, for example `C:\Tools\glean\`, and run it. glean's logo appears in the tray (white on a dark taskbar, dark on a light one).
+1. Copy `glean.exe` anywhere, for example `C:\Tools\glean\`, and run it. glean's logo appears in the tray, white on a dark taskbar and dark on a light one (amber while something needs attention).
 2. The hotkeys:
 
    | Key | Does |
@@ -212,7 +212,7 @@ The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in 
 
 The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for glean.
 
-The tray and overlay use glean's own logo, `Icon::Logo` in `src/icons.rs`. The same path generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/glean.ico` for Windows. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `glean.exe`. Both files use the panel's green accent on a transparent background.
+The logo is Reverie's: a mark (`Icon::Logo` in `src/icons.rs`, 95 x 50) and the word "Reverie" as outlines (`Icon::Wordmark`, 297 x 52), both exported from the design as SVG paths. The tray icon uses the mark; the panel's header shows the mark beside the wordmark in white, at the design's proportions. The mark's path also generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/glean.ico` for Windows, the mark centred at full width in a square. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `glean.exe`. Both files use the panel's blue accent, `#195EC5`, on a transparent background.
 
 After changing the logo, regenerate both files on any OS and commit them with the change. `cargo test` checks that they're up to date.
 

@@ -324,8 +324,9 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
 
-/// The tray icon: glean's logo at the taskbar's icon size, white on a dark
+/// The tray icon: the logo at the taskbar's icon size, white on a dark
 /// taskbar and near-black on a light one, amber while something is wrong.
+/// The mark is wide: it fills the square's width, centred.
 /// The caller destroys it once the shell has copied it. If drawing it
 /// fails, the stock icons stand in (shared: never destroyed).
 fn icon(problem: bool) -> Option<TrayIcon> {
@@ -356,7 +357,8 @@ impl Drop for TrayIcon {
 
 fn logo_icon(problem: bool) -> windows::core::Result<HICON> {
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.clamp(16, 64) as usize;
-    let alpha = crate::icons::coverage(&crate::icons::Icon::Logo.segments(), size);
+    let logo = crate::icons::Icon::Logo;
+    let alpha = crate::icons::coverage(&logo.segments(), logo.view_box(), size);
     let [r, g, b] = if problem {
         // theme::NOTICE.
         [0xc6, 0x8e, 0x2f]
