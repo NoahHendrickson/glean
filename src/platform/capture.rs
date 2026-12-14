@@ -220,6 +220,17 @@ pub(super) fn display_mode(monitor: HMONITOR) -> Option<(u32, u32, u32)> {
     Some((mode.dmPelsWidth, mode.dmPelsHeight, hz))
 }
 
+/// The size capture of the monitor at `index` (see `monitor`) will have,
+/// in pixels, rounded down to even like the encoder's: its current display
+/// mode, which is what Windows captures, whatever the DPI scaling. None if
+/// Windows doesn't say. Read before capture starts, to size the replay
+/// buffer for an automatic maximum bitrate (`Config::max_mbps`).
+pub fn monitor_size(index: u32) -> Option<(u32, u32)> {
+    let (w, h, _) = display_mode(monitor(index))?;
+    let (w, h) = (w & !1, h & !1);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;

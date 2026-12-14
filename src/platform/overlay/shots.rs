@@ -355,6 +355,36 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.relayout(t);
             hover(p, t, Id::QualityInfo);
         }),
+        // The maximum bitrate. The fixture captures 1440p at 120 fps, where
+        // Auto picks 300 Mbps.
+        ("settings-max-auto", |p, t| {
+            p.tab = Tab::Settings;
+            p.relayout(t);
+        }),
+        ("settings-max-open", |p, t| {
+            p.tab = Tab::Settings;
+            p.relayout(t);
+            click(p, t, Id::Select(Select::MaxBitrate));
+        }),
+        ("settings-max-fixed", |p, t| {
+            p.tab = Tab::Settings;
+            p.model.settings.video.max_mbps = Some(200);
+            p.relayout(t);
+        }),
+        // A number set in glean.toml (or kept from 0.4.6) is listed in
+        // order while it is the one in use.
+        ("settings-max-hand-set-open", |p, t| {
+            p.tab = Tab::Settings;
+            p.model.settings.video.max_mbps = Some(250);
+            p.relayout(t);
+            click(p, t, Id::Select(Select::MaxBitrate));
+        }),
+        ("settings-max-size-unknown", |p, t| {
+            p.tab = Tab::Settings;
+            p.model.capture_size = None;
+            p.model.capture_label = "Starting capture".into();
+            p.relayout(t);
+        }),
     ]
 }
 

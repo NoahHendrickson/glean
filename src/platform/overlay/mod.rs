@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::feedback::{Draft, Feedback, Report};
+use crate::max_bitrate::Running;
 use crate::update::UpdateState;
 
 mod clipboard;
@@ -37,7 +38,7 @@ mod ui;
 mod view;
 
 pub use super::audio::AudioDevices;
-pub use notice::{clip_detail, show_notice};
+pub use notice::{NoticeKind, clip_detail, saving_detail, show_notice};
 pub use ui::{Overlay, ensure_com};
 
 /// A saved clip or recording, newest first in `Model::clips`.
@@ -93,6 +94,9 @@ pub struct Model {
     pub capture_label: String,
     /// The resolution being captured, when capture is running.
     pub capture_size: Option<(u32, u32)>,
+    /// What capture runs with, when it runs (`App::running`): what the
+    /// panel judges whether a settings change restarts capture against.
+    pub running: Option<Running>,
     /// The game glean detected, if any.
     pub game: Option<String>,
     /// Up to 20 most recent clips and recordings.
@@ -141,6 +145,7 @@ fn test_model(settings: Config) -> Model {
         recording: None,
         capture_label: String::new(),
         capture_size: None,
+        running: None,
         game: None,
         clips: Vec::new(),
         clips_bytes: 0,

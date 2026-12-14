@@ -69,7 +69,7 @@ impl AppInfo {
             os: system_field(&sys.os),
             gpu: system_field(&sys.gpu),
             display: field(&display),
-            settings: field(&settings_line(cfg)),
+            settings: field(&settings_line(cfg, capture_size.or(sys.display.map(|(w, h, _)| (w, h))))),
         }
     }
 
@@ -102,12 +102,20 @@ pub fn os_line(build: u32, revision: Option<u32>) -> String {
 }
 
 /// The recording settings in one short line, such as "AV1, 120 fps, High,
-/// Max 150 Mbps, 1 min buffer on the SSD". Only parsed values and numbers
-/// are used, never the text of a setting.
-fn settings_line(cfg: &Config) -> String {
+/// Max 150 Mbps, 1 min buffer on the SSD", or "Max Auto (160 Mbps)" when
+/// the maximum is Auto, resolved for `size` (width, height; see
+/// `Config::max_mbps`). Only parsed values and numbers are used, never the
+/// text of a setting.
+fn settings_line(cfg: &Config, size: Option<(u32, u32)>) -> String {
     let codec = cfg.codec().ok();
     let codec_name = codec.map_or("unknown codec", |c| c.label());
-    let quality = match (cfg.rate_control(), codec) {
+    let max_mbps = cfg.max_mbps(size);
+    let max = match (cfg.video.max_mbps, size) {
+        (Some(mbps), _) => format!("{mbps} Mbps"),
+        (None, Some(_)) => format!("Auto ({max_mbps} Mbps)"),
+        (None, None) => "Auto".to_string(),
+    };
+    let quality = match (cfg.rate_control(max_mbps), codec) {
         (Ok(rate), Some(codec)) => match QualityOption::of(rate, codec) {
             Some(QualityOption::High) => "High".to_string(),
             Some(QualityOption::Ultra) => "Ultra".to_string(),
@@ -122,9 +130,8 @@ fn settings_line(cfg: &Config) -> String {
         Err(_) => "in an unknown place",
     };
     format!(
-        "{codec_name}, {} fps, {quality}, Max {} Mbps, {} buffer {place}",
+        "{codec_name}, {} fps, {quality}, Max {max}, {} buffer {place}",
         cfg.video.fps,
-        cfg.video.bitrate_mbps,
         length(cfg.replay.seconds)
     )
 }
@@ -216,10 +223,20 @@ mod tests {
     #[test]
     fn default_settings_line() {
         let cfg = Config::default();
-        let line = settings_line(&cfg);
+        let line = settings_line(&cfg, None);
         assert!(line.starts_with("AV1, "), "{line}");
         assert!(line.contains(" fps, High, Max "), "{line}");
         assert!(line.ends_with(" buffer on the SSD"), "{line}");
+    }
+
+    #[test]
+    fn auto_maximum_is_named_and_resolved_for_the_size() {
+        let cfg = Config::default();
+        assert_eq!(cfg.video.max_mbps, None);
+        assert!(settings_line(&cfg, None).contains(", Max Auto, "));
+        let mbps = cfg.max_mbps(Some((2560, 1440)));
+        let line = settings_line(&cfg, Some((2560, 1440)));
+        assert!(line.contains(&format!(", Max Auto ({mbps} Mbps), ")), "{line}");
     }
 
     #[test]
@@ -227,21 +244,21 @@ mod tests {
         let mut cfg = Config::default();
         cfg.video.codec = "hevc".into();
         cfg.video.fps = 120;
-        cfg.video.bitrate_mbps = 150;
+        cfg.video.max_mbps = Some(150);
         cfg.replay.seconds = 150;
         cfg.replay.storage = "memory".into();
         cfg.video.rate_control = "flat".into();
-        assert_eq!(settings_line(&cfg), "HEVC, 120 fps, flat bitrate, Max 150 Mbps, 2 min 30 s buffer in RAM");
+        assert_eq!(settings_line(&cfg, None), "HEVC, 120 fps, flat bitrate, Max 150 Mbps, 2 min 30 s buffer in RAM");
         cfg.video.rate_control = "peak".into();
         cfg.video.average_mbps = Some(80);
-        assert!(settings_line(&cfg).contains(", peak, average 80 Mbps, "));
+        assert!(settings_line(&cfg, None).contains(", peak, average 80 Mbps, "));
         cfg.video.rate_control = "quality".into();
         cfg.video.quality = Some(33);
-        assert!(settings_line(&cfg).contains(", quality level 33, "));
+        assert!(settings_line(&cfg, None).contains(", quality level 33, "));
         cfg.video.quality = Some(QualityOption::Ultra.level(crate::media::VideoCodec::Hevc));
-        assert!(settings_line(&cfg).contains(", Ultra, "));
+        assert!(settings_line(&cfg, None).contains(", Ultra, "));
         cfg.replay.seconds = 45;
-        assert!(settings_line(&cfg).contains(", 45 s buffer"));
+        assert!(settings_line(&cfg, None).contains(", 45 s buffer"));
     }
 
     #[test]
@@ -250,7 +267,7 @@ mod tests {
         cfg.video.codec = "C:\\Users\\Noah\\codec".into();
         cfg.video.rate_control = "Noah's mode".into();
         cfg.replay.storage = "D:\\Noah".into();
-        let line = settings_line(&cfg);
+        let line = settings_line(&cfg, None);
         assert!(!line.contains("Noah") && !line.contains('\\'), "{line}");
         assert!(line.contains("unknown codec") && line.contains("unknown rate control") && line.contains("unknown place"));
     }

@@ -6,6 +6,7 @@ mod aac;
 mod app;
 mod audio;
 mod capture;
+mod clip_save;
 mod clock;
 mod crash;
 mod disk;
@@ -19,6 +20,7 @@ mod nvenc_sys;
 mod overlay;
 mod paths;
 mod recording;
+mod save_card;
 mod thumbs;
 mod tray;
 mod updater;
@@ -110,13 +112,16 @@ fn start() -> Result<()> {
     disk::remove_stale(&dirs.replay_buffer);
 
     let (cfg, settings_problem) = paths::load_or_create_config(&dirs.config_file)?;
+    // The size the monitor is captured at, for an automatic maximum; the
+    // replay buffer is sized from the same (`App::start`).
+    let capture = capture::monitor_size(cfg.video.monitor);
     log::info!(
-        "settings: {}, {} fps, {} Mbps, {} s buffer (~{} MB) in {}, save {}, record {}, overlay {}",
+        "settings: {}, {} fps, maximum {}, {} s buffer (~{} MB) in {}, save {}, record {}, overlay {}",
         cfg.video.codec,
         cfg.video.fps,
-        cfg.video.bitrate_mbps,
+        app::max_for_log(&cfg, capture),
         cfg.replay.seconds,
-        cfg.estimated_buffer_mb(),
+        cfg.estimated_buffer_mb(cfg.max_mbps(capture)),
         cfg.replay.storage,
         cfg.hotkeys.save_clip,
         cfg.hotkeys.record,

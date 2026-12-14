@@ -1,0 +1,13 @@
+{
+  "name": "reverie-feedback",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Relay that turns bug reports and feedback from the Reverie app into GitHub issues.",
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
