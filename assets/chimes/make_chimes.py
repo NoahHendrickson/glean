@@ -6,18 +6,18 @@ Writes clip-saved.wav, recording-saved.wav and clip-failed.wav: 48 kHz,
 are (src/chime.rs). The output is deterministic, so running this again
 gives the same bytes:
 
-    python3 assets/chimes/make_chimes.py          # rewrite the files here
+    python3 assets/chimes/make_chimes.py          # rewrite the files next to this script
     python3 assets/chimes/make_chimes.py OUT_DIR  # write them to OUT_DIR
 
-Python 3, standard library only.
+Python 3, standard library only (checked byte for byte with 3.9, 3.12 and
+3.13 on macOS and 3.14 on Windows).
 
 The recipe
   Each note: fundamental (5 ms rise, 0.17 s decay) plus the bar's 4th-ish
   partial (x3.98, -16 dB, gone in 30 ms) and a tiny low "tok" of filtered
-  noise (4 ms). Small dry room (RT60 0.35 s, room about -14 dB under the
-  notes), fed from the mono sum after a 12 ms pre-delay, with slightly
-  different delays left and right. Notes are panned a little with
-  constant-power panning.
+  noise (4 ms). Small dry room (RT60 0.35 s, mixed in at -13 dB), fed from
+  the mono sum after a 12 ms pre-delay, with slightly different delays left
+  and right. Notes are panned a little with constant-power panning.
   clip saved      A4 then D5, 75 ms apart, rising a fourth.
   recording saved D4, A4, D5, 75 ms apart: the clip gesture with a low note
                   in front, a fuller three-step rise.
@@ -42,7 +42,7 @@ SR = 48000
 
 SEMITONES_FROM_A4 = {"D4": -7, "F4": -4, "A4": 0, "D5": 5}
 
-ROOM = {"rt60": 0.35, "wet_db": -13.0, "damp": 0.35, "size": 0.55}
+RT60, WET_DB, DAMP, SIZE = 0.35, -13.0, 0.35, 0.55   # the room
 
 SOUNDS = {
     # notes: (start s, note, velocity 0..1, pan -1..1)
@@ -181,8 +181,8 @@ def render(spec):
             right[s0 + i] += gr * v
     pre = int(0.012 * SR)                # 12 ms pre-delay into the room
     feed = [0.0] * pre + [(l + r) * 0.5 for l, r in zip(left, right)][:n - pre]
-    wl, wr = room(feed, ROOM["rt60"], ROOM["damp"], ROOM["size"])
-    wet = 10.0 ** (ROOM["wet_db"] / 20.0)
+    wl, wr = room(feed, RT60, DAMP, SIZE)
+    wet = 10.0 ** (WET_DB / 20.0)
     for i in range(n):
         left[i] += wet * wl[i]
         right[i] += wet * wr[i]
@@ -216,12 +216,11 @@ def quantize(left, right):
     return bytes(frames)
 
 
-def write_wav(path, frames, channels=2):
+def write_wav(path, frames):
     """A canonical 44-byte header: RIFF, a 16-byte PCM fmt chunk, data."""
     with open(path, "wb") as fh:
         fh.write(b"RIFF" + struct.pack("<I", 36 + len(frames)) + b"WAVE")
-        fh.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, channels, SR,
-                                       SR * channels * 2, channels * 2, 16))
+        fh.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, 2, SR, SR * 4, 4, 16))
         fh.write(b"data" + struct.pack("<I", len(frames)) + frames)
 
 
