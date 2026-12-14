@@ -1,4 +1,4 @@
-//! The short chimes glean plays for a clip save and once a recording is
+//! The short chimes Reverie plays for a clip save and once a recording is
 //! saved, so a save is noticed even when the card is hidden behind other
 //! windows, and the sound of a clip save that failed after its chime.
 //! They are synthesised here as WAV files (two soft sine notes, about a

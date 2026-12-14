@@ -1,15 +1,15 @@
 // The benchmark's source: a full-screen D3D11 window that shows the
 // deterministic scene from bench/lib/scene.cjs, plus the small Windows
-// helpers the runner needs. A lab tool: never shipped, never run by glean.
+// helpers the runner needs. A lab tool: never shipped, never run by Reverie.
 //
 // Written for the C# 5 compiler that ships inside Windows
 // (Microsoft.NET\Framework64\v4.0.30319\csc.exe), so the benchmark needs
 // no toolchain installed. bench/lib/source.cjs compiles every .cs file in
 // this folder into one program:
 //
-//   BenchSource play     show the scene, log every present, post glean's tray commands on schedule  (Play.cs)
+//   BenchSource play     show the scene, log every present, post Reverie's tray commands on schedule  (Play.cs)
 //   BenchSource sample   log CPU, RAM and per-process GPU engine use                                (Sample.cs)
-//   BenchSource tray     post one command to a running glean's tray window
+//   BenchSource tray     post one command to a running Reverie's tray window
 //   BenchSource info     print the display mode and what else holds the desktop
 //   BenchSource markers  print one frame's marker bits, for the self-test                           (Markers.cs)
 //   BenchSource front    try taking the foreground with a small window                              (Foreground.cs)
@@ -112,12 +112,12 @@ static partial class Program
         return result;
     }
 
-    // ---- glean's tray ---------------------------------------------------------
+    // ---- Reverie's tray ---------------------------------------------------------
 
-    static IntPtr GleanTray(uint pid)
+    static IntPtr ReverieTray(uint pid)
     {
         IntPtr window = IntPtr.Zero;
-        while ((window = Native.FindWindowExW(IntPtr.Zero, window, "glean_tray", null)) != IntPtr.Zero)
+        while ((window = Native.FindWindowExW(IntPtr.Zero, window, "reverie_tray", null)) != IntPtr.Zero)
         {
             uint owner;
             Native.GetWindowThreadProcessId(window, out owner);
@@ -141,8 +141,8 @@ static partial class Program
     static int Tray(Dictionary<string, List<string>> options)
     {
         uint pid = (uint)Number(options, "pid", 0);
-        IntPtr window = GleanTray(pid);
-        if (window == IntPtr.Zero) throw new BenchError("glean's tray window was not found for process " + pid);
+        IntPtr window = ReverieTray(pid);
+        if (window == IntPtr.Zero) throw new BenchError("Reverie's tray window was not found for process " + pid);
         int command = TrayCommand(Text(options, "cmd", ""));
         if (!Native.PostMessageW(window, Native.WM_COMMAND, (IntPtr)command, IntPtr.Zero)) throw new BenchError("The tray command was not accepted");
         Console.WriteLine("{\"posted\": true}");
@@ -169,7 +169,7 @@ static partial class Program
         double idle = (Native.GetTickCount() - input.Time) / 1000.0;
         StringBuilder trays = new StringBuilder();
         IntPtr window = IntPtr.Zero;
-        while ((window = Native.FindWindowExW(IntPtr.Zero, window, "glean_tray", null)) != IntPtr.Zero)
+        while ((window = Native.FindWindowExW(IntPtr.Zero, window, "reverie_tray", null)) != IntPtr.Zero)
         {
             uint owner;
             Native.GetWindowThreadProcessId(window, out owner);
@@ -177,7 +177,7 @@ static partial class Program
         }
         Console.WriteLine("{\"display\": {\"width\": " + mode[0] + ", \"height\": " + mode[1] + ", \"hz\": " + mode[2] + "}, \"idleSeconds\": " +
             idle.ToString("F1", Inv) + ", \"foreground\": {\"title\": " + Quote(title.ToString()) + ", \"class\": " + Quote(kind.ToString()) +
-            ", \"pid\": " + frontPid + ", \"fullscreen\": " + Json(fullscreen) + "}, \"gleanTrayPids\": [" + trays + "]}");
+            ", \"pid\": " + frontPid + ", \"fullscreen\": " + Json(fullscreen) + "}, \"reverieTrayPids\": [" + trays + "]}");
         return 0;
     }
 }

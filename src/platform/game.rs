@@ -34,9 +34,7 @@ pub struct Game {
 /// Fullscreen apps that are not games.
 const NOT_GAMES: &[&str] = &[
     "explorer", "chrome", "msedge", "firefox", "opera", "brave", "vlc", "mpc-hc64", "mpv", "discord",
-    "applicationframehost", "searchhost", "startmenuexperiencehost", "shellexperiencehost", "lockapp", "glean",
-    // glean's name before the rename.
-    "rewind",
+    "applicationframehost", "searchhost", "startmenuexperiencehost", "shellexperiencehost", "lockapp", "reverie",
 ];
 
 /// Finds the foreground game, remembering the last process it looked up.

@@ -5,9 +5,9 @@ const { spawn, execFileSync } = require('node:child_process');
 const os = require('node:os');
 
 // How many threads the heavy steps (decoding, VMAF, test encodes) may use.
-// GLEAN_BENCH_THREADS lowers it, for a PC that is busy with something else.
+// REVERIE_BENCH_THREADS lowers it, for a PC that is busy with something else.
 function threads() {
-    const wanted = Number(process.env.GLEAN_BENCH_THREADS);
+    const wanted = Number(process.env.REVERIE_BENCH_THREADS);
     return Number.isInteger(wanted) && wanted > 0 ? wanted : os.cpus().length;
 }
 

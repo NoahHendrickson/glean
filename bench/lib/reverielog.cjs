@@ -1,6 +1,6 @@
 'use strict';
-// glean's log, read in one place. The log's wording is the only interface
-// the benchmark has to what glean did, so every pattern lives here.
+// Reverie's log, read in one place. The log's wording is the only interface
+// the benchmark has to what Reverie did, so every pattern lives here.
 
 const fs = require('node:fs');
 
@@ -10,9 +10,10 @@ const HEALTH = /health: video (\d+) ticks \((\d+) new frames, (\d+) repeats, (\d
 // "started encoder ..., 300 Mbps ceiling, quality 28 rate control, AV1".
 // When the encoder refused the mode in the settings and runs another,
 // the line says so: "flat rate control (asked for quality 20), AV1".
-// The self-test holds this pattern to every wording glean has used.
+// The self-test holds this pattern to every wording Reverie has used.
 const ENCODER = /start(?:ing|ed) encoder (\d+)x(\d+) @ (\d+) fps, (\d+) Mbps(?: ceiling)?(?:, (.+?) rate control(?: \(asked for ([^)]*)\))?)?, ([^,]+)$/;
-const STARTING = /glean (\S+) starting/;
+// Builds before 0.5.0 were called glean.
+const STARTING = /(?:Reverie|glean) (\S+) starting/;
 const REPLAY_SAVED = /INFO\s+saved (.+\.mp4)\s*$/;
 const RECORDING_SAVED = /recording saved (.+\.mp4)\s*$|recording stopped: .*; saved (.+\.mp4)\s*$/;
 const RECORDING_BEGAN = /recording started/;
@@ -25,7 +26,7 @@ const HOTKEY_NOISE = / WARN\s+(hotkey |tray: showing a problem: .*already used)/
 const message = line => line.replace(/^\S+ \S+ \S+\s+/, '');
 
 // What a log says. Everything is about the whole text, except
-// `recordingNow`, which is about the last time glean started.
+// `recordingNow`, which is about the last time Reverie started.
 function parse(text) {
     const lines = text.split(/\r?\n/);
     const find = pattern => {
@@ -42,7 +43,7 @@ function parse(text) {
         }
         return null;
     };
-    // glean writes its counters once a minute, and not when it exits: a
+    // Reverie writes its counters once a minute, and not when it exits: a
     // log from a shorter run has none, which is not the same as zeros.
     let health = null;
     for (const line of lines) {
@@ -55,24 +56,24 @@ function parse(text) {
     const encoder = find(ENCODER);
     const tuning = find(/(NVENC \w+: .+)$/);
     const rejected = last(/settings: .*doesn't load.*$/);
-    const failed = last(/couldn't run.*$|already running.*$/);
+    const failed = last(/couldn't run.*$|already running.*$|not starting: .*$/);
     const replay = last(REPLAY_SAVED);
     const recording = last(RECORDING_SAVED);
     const lockWaits = lines.map(line => /drain avg ([\d.]+) ms, max ([\d.]+) ms/.exec(line)).filter(Boolean);
     const session = lines.slice(Math.max(lines.map(line => STARTING.test(line)).lastIndexOf(true), 0));
     return {
         version: version ? version[1] : null,
-        // The encoder is running: glean is recording into its replay buffer.
+        // The encoder is running: Reverie is recording into its replay buffer.
         started: Boolean(encoder),
         encoder: encoder ? {
             width: Number(encoder[1]), height: Number(encoder[2]), fps: Number(encoder[3]), mbps: Number(encoder[4]),
             rateControl: encoder[5] || null, asked: encoder[6] || null, codec: encoder[7].trim(),
         } : null,
         tuning: tuning ? tuning[1] : null,
-        // glean could not read its settings file (and went on with its
+        // Reverie could not read its settings file (and went on with its
         // defaults): its own complaint, or null.
         rejected: rejected ? message(rejected[0]) : null,
-        // glean gave up starting: its own words, or null.
+        // Reverie gave up starting: its own words, or null.
         failed: failed ? message(failed[0]) : null,
         capture: lines.filter(line => / capture: /.test(line)).map(line => line.replace(/^.*? capture: /, '')),
         // The counters summed over the log's health lines, or null with none.

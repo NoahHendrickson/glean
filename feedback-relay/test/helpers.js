@@ -147,7 +147,7 @@ export function otherIssue(createdMs, extra = {}) {
 export function issueResponse(number, labels = []) {
   return {
     number,
-    html_url: `https://github.com/NoahHendrickson/glean/issues/${number}`,
+    html_url: `https://github.com/NoahHendrickson/reverie/issues/${number}`,
     labels: labels.map((name) => ({ name })),
   };
 }

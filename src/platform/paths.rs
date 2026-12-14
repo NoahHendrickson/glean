@@ -1,9 +1,10 @@
-//! Where glean keeps its files, and small helpers around them.
+//! Where Reverie keeps its files, and small helpers around them.
 //!
-//! - Settings: `%APPDATA%\glean\glean.toml` (created with defaults on first run)
-//! - Log: `%LOCALAPPDATA%\glean\glean.log`
-//! - Replay buffer file (SSD mode): `%LOCALAPPDATA%\glean\replay.buf`,
-//!   deleted when glean closes it, even after a crash
+//! - Settings: `%APPDATA%\reverie\reverie.toml` (created with defaults on
+//!   first run, or copied from glean's: see `crate::rename`)
+//! - Log: `%LOCALAPPDATA%\reverie\reverie.log`
+//! - Replay buffer file (SSD mode): `%LOCALAPPDATA%\reverie\replay.buf`,
+//!   deleted when Reverie closes it, even after a crash
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,10 @@ use windows::core::HSTRING;
 use crate::config::Config;
 
 pub struct Dirs {
+    /// `%APPDATA%\reverie`. Created by `platform::start` once this process
+    /// holds the single-instance lock, so a Reverie that won't start while
+    /// glean runs leaves nothing there.
+    pub settings_dir: PathBuf,
     pub config_file: PathBuf,
     pub log_file: PathBuf,
     /// Gallery thumbnails, one JPEG per clip.
@@ -24,25 +29,18 @@ pub struct Dirs {
 }
 
 impl Dirs {
+    /// Creates the log's folder, not the settings folder (see above).
     pub fn resolve() -> Result<Self> {
-        let roaming = PathBuf::from(expand("%APPDATA%")).join("glean");
-        let local = PathBuf::from(expand("%LOCALAPPDATA%")).join("glean");
-        std::fs::create_dir_all(&roaming).context("creating settings folder")?;
+        let roaming = PathBuf::from(expand("%APPDATA%")).join("reverie");
+        let local = PathBuf::from(expand("%LOCALAPPDATA%")).join("reverie");
         std::fs::create_dir_all(&local).context("creating log folder")?;
         Ok(Self {
-            config_file: roaming.join("glean.toml"),
-            log_file: local.join("glean.log"),
+            config_file: roaming.join("reverie.toml"),
+            settings_dir: roaming,
+            log_file: local.join("reverie.log"),
             thumbs: local.join("thumbs"),
             replay_buffer: local.join("replay.buf"),
         })
-    }
-}
-
-/// The folders glean used under its name before the rename, rewind.
-pub fn legacy() -> crate::rename::Legacy {
-    crate::rename::Legacy {
-        roaming: PathBuf::from(expand("%APPDATA%")).join("rewind"),
-        local: PathBuf::from(expand("%LOCALAPPDATA%")).join("rewind"),
     }
 }
 
@@ -57,23 +55,23 @@ pub fn expand(s: &str) -> String {
 }
 
 const HEADER: &str = "\
-# glean settings. Change them here or in the overlay (Alt+P > Settings).
-# Edits made in this file apply the next time glean starts.
+# Reverie settings. Change them here or in the overlay (Alt+P > Settings).
+# Edits made in this file apply the next time Reverie starts.
 #
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
 # video.max_mbps       maximum bitrate, 1-1000; unset (the default) is Auto, picked from the resolution and
 #                      frame rate (300 at 1440p120). The buffer holds about maximum x replay.seconds / 8.
 #                      Until 0.4.6 this was video.bitrate_mbps: still read, 120 meaning Auto.
-#                      glean 0.4.6 and earlier refuse a file with max_mbps, like the keys below.
+#                      Versions 0.4.6 and earlier refuse a file with max_mbps, like the keys below.
 # video.rate_control   how the bitrate moves under the maximum: \"quality\" (default; holds video.quality),
 #                      or by hand \"flat\" (busy scenes run at the maximum) or \"peak\" (averages
 #                      video.average_mbps, half the maximum unless set, the maximum if set above it,
 #                      and climbs in hard scenes)
 # video.quality        AV1 1-63 / HEVC 1-51, lower is finer. Settings' High = AV1 20 / HEVC 16 (the
 #                      default when unset), Ultra = AV1 15 / HEVC 12; other levels show as Custom.
-#                      glean 0.4.3 and earlier refuse a file with rate_control, quality or average_mbps
-#                      and start from defaults (keeping the old file as glean.toml.bad).
+#                      Versions 0.4.3 and earlier refuse a file with rate_control, quality or average_mbps
+#                      and start from defaults.
 # video.monitor        0 = primary, 1.. = other monitors
 # replay.seconds       how much history the buffer keeps
 # replay.storage       \"disk\" (default): a fixed-size file on the SSD, few MB of RAM; \"memory\": all in RAM
@@ -95,11 +93,13 @@ const HEADER: &str = "\
 ";
 
 /// Also returns a problem to tell the user about: a settings file that
-/// doesn't load (a typo in a hand edit, say) is renamed to `glean.toml.bad`
-/// and replaced with the defaults, so glean still starts.
+/// doesn't load (a typo in a hand edit, or not UTF-8) is renamed to
+/// `reverie.toml.bad` and replaced with the defaults, so Reverie still
+/// starts. The problem is None only if the file loaded as it is or was
+/// missing.
 pub fn load_or_create_config(path: &Path) -> Result<(Config, Option<String>)> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match Config::from_toml(&text) {
+    match std::fs::read(path) {
+        Ok(bytes) => match Config::from_file(&bytes) {
             Ok(cfg) => Ok((cfg, None)),
             Err(e) => {
                 let bad = path.with_extension("toml.bad");
@@ -109,7 +109,7 @@ pub fn load_or_create_config(path: &Path) -> Result<(Config, Option<String>)> {
                 std::fs::write(path, format!("{HEADER}{}", cfg.to_toml()))
                     .with_context(|| format!("writing {}", path.display()))?;
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                Ok((cfg, Some(format!("{} had an error ({e:#}), so glean is using the default settings. The old file is {}.", name(path), name(&bad)))))
+                Ok((cfg, Some(format!("{} had an error ({e:#}), so Reverie is using the default settings. The old file is {}.", name(path), name(&bad)))))
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -146,4 +146,25 @@ pub fn log_timestamp() -> String {
 fn stamp(sep: char) -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:04}-{:02}-{:02} {:02}{sep}{:02}{sep}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_file_that_isnt_utf8_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("reverie-paths-utf16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reverie.toml");
+        // As Notepad saves UTF-16: a byte-order mark, which isn't UTF-8.
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(&path, &utf16).unwrap();
+        let (cfg, problem) = load_or_create_config(&path).unwrap();
+        assert_eq!(cfg, Config::default());
+        assert!(problem.is_some_and(|p| p.contains("reverie.toml.bad")));
+        assert_eq!(std::fs::read(path.with_extension("toml.bad")).unwrap(), utf16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

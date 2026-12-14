@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use glean::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
-use glean::mux::aac::split_adts;
-use glean::mux::av1::{is_sync_sample, split_temporal_units};
-use glean::mux::hevc::split_access_units;
-use glean::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
-use glean::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
-use glean::ring::ReplayRing;
+use reverie::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
+use reverie::mux::aac::split_adts;
+use reverie::mux::av1::{is_sync_sample, split_temporal_units};
+use reverie::mux::hevc::split_access_units;
+use reverie::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
+use reverie::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
+use reverie::ring::ReplayRing;
 
 /// Pretend the clip was captured an arbitrary time after boot, like QPC.
 const CLOCK_OFFSET: i64 = 123_456_789_012;
@@ -47,7 +47,7 @@ const AUDIO_LAG: i64 = HNS_PER_SECOND * 150 / 1000;
 /// In CI always run the real encode, probe and decode commands. A missing
 /// binary, encoder or decoder then fails at the command that needs it.
 fn can_test(codec: VideoCodec) -> bool {
-    if std::env::var("GLEAN_REQUIRE_MEDIA").as_deref() == Ok("1") {
+    if std::env::var("REVERIE_REQUIRE_MEDIA").as_deref() == Ok("1") {
         return true;
     }
     for tool in ["ffmpeg", "ffprobe"] {
@@ -102,7 +102,7 @@ fn tag(codec: VideoCodec) -> &'static str {
 }
 
 fn fixture(name: &str, codec: VideoCodec) -> Fixture {
-    let dir = std::env::temp_dir().join(format!("glean-test-{name}-{}-{}", tag(codec), std::process::id()));
+    let dir = std::env::temp_dir().join(format!("reverie-test-{name}-{}-{}", tag(codec), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("src.mp4");
     let video_args: &[&str] = match codec {
@@ -515,10 +515,10 @@ fn full_clip_decodes_identically(codec: VideoCodec) {
         // and a shown one), others only a show_existing_frame header.
         let units: Vec<&Packet> = fx.packets.iter().filter(|p| p.stream == StreamId::Video).collect();
         let frames = |p: &Packet| {
-            glean::mux::av1::parse_obus(&p.data)
+            reverie::mux::av1::parse_obus(&p.data)
                 .unwrap()
                 .iter()
-                .filter(|o| matches!(o.obu_type, glean::mux::av1::OBU_FRAME | glean::mux::av1::OBU_FRAME_HEADER))
+                .filter(|o| matches!(o.obu_type, reverie::mux::av1::OBU_FRAME | reverie::mux::av1::OBU_FRAME_HEADER))
                 .count()
         };
         assert!(units.iter().any(|p| frames(p) >= 2), "no hidden frames in the fixture");
@@ -694,7 +694,7 @@ fn recorder_writes_moov_after_mdat(codec: VideoCodec) {
 
     // The overlay's duration reader finds moov after mdat and agrees with
     // ffprobe (which reports the same mvhd value, rounded to microseconds).
-    let read = glean::mux::mp4_duration(&out).expect("duration").as_secs_f64();
+    let read = reverie::mux::mp4_duration(&out).expect("duration").as_secs_f64();
     let probed: f64 = run(Command::new("ffprobe")
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
         .arg(&out))
@@ -806,7 +806,7 @@ fn av1_regrouping_restores_temporal_units() {
     if !can_test(VideoCodec::Av1) {
         return;
     }
-    use glean::mux::av1::{OBU_FRAME, OBU_FRAME_HEADER, TemporalUnits, parse_obus};
+    use reverie::mux::av1::{OBU_FRAME, OBU_FRAME_HEADER, TemporalUnits, parse_obus};
     let fx = fixture("regroup", VideoCodec::Av1);
     let units = fx.raw.clone();
 
@@ -964,7 +964,7 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     let recover = |part: &Path| {
         let journal = std::fs::read(&journal_path).unwrap();
         let mut file = std::fs::OpenOptions::new().read(true).write(true).open(part).unwrap();
-        let r = glean::mux::recover_recording(&mut file, &journal, recorded()).unwrap().expect("video was kept");
+        let r = reverie::mux::recover_recording(&mut file, &journal, recorded()).unwrap().expect("video was kept");
         file.set_len(r.len).unwrap();
         r
     };
@@ -990,7 +990,7 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     assert_eq!(frames[..], src_frames[..frames.len()]);
     // The length reported kept is what the file plays (its mvhd), not the
     // video journaled: it ends with the audio, inside the last shown frame.
-    assert_eq!(Some(r.duration), glean::mux::mp4_duration(&part));
+    assert_eq!(Some(r.duration), reverie::mux::mp4_duration(&part));
     let kept = r.duration.as_secs_f64();
     let shown = frames.len() as f64 / 120.0;
     assert!(kept > shown - 1.0 / 120.0 && kept <= shown + 0.001, "{kept} s for {} frames", frames.len());
@@ -1048,7 +1048,7 @@ fn recording_cut_short_is_recovered(codec: VideoCodec) {
     std::mem::forget(rec);
     let journal = std::fs::read(&journal_path).unwrap();
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&empty).unwrap();
-    assert_eq!(glean::mux::recover_recording(&mut file, &journal, recorded()).unwrap(), None);
+    assert_eq!(reverie::mux::recover_recording(&mut file, &journal, recorded()).unwrap(), None);
 
     let _ = std::fs::remove_dir_all(&fx.dir);
 }

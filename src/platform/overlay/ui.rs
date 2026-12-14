@@ -59,7 +59,7 @@ use super::thumbnails::Thumbnails;
 use super::{Action, Model, clipboard, dialogs};
 use crate::config::OverlayMonitor;
 
-const CLASS_NAME: PCWSTR = w!("glean_overlay");
+const CLASS_NAME: PCWSTR = w!("reverie_overlay");
 const TIMER_REFRESH: usize = 1;
 /// Model refresh interval: often enough for the buffer and recording
 /// clocks to tick smoothly by the second.
@@ -175,7 +175,7 @@ fn create_window(instance: HINSTANCE, r: RECT) -> Result<HWND> {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS_NAME,
-            w!("glean"),
+            w!("Reverie"),
             WS_POPUP,
             r.left,
             r.top,

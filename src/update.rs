@@ -2,15 +2,15 @@
 //! any OS.
 //!
 //! Releases are published on GitHub (see `scripts/release.sh`) with three
-//! files: `glean.exe`, its minisign signature, and `latest.json`, which
+//! files: `reverie.exe`, its minisign signature, and `latest.json`, which
 //! names the version, the download URL, the signature and the SHA-256.
-//! glean reads `latest.json` from the "latest release" link, and installs
+//! Reverie reads `latest.json` from the "latest release" link, and installs
 //! a download only if all of these hold:
 //! - the minisign signature verifies against the public key built into
 //!   this binary;
-//! - the signature's trusted comment is exactly `glean <version>` (or
-//!   `rewind <version>`, the name before the rename), so an older signed
-//!   build can't be passed off as a newer one;
+//! - the signature's trusted comment is exactly `reverie <version>`, so an
+//!   older signed build can't be passed off as a newer one (and a build
+//!   signed under the old name, glean, isn't installed);
 //! - the version is strictly newer than the running one;
 //! - the SHA-256 matches, and the file is at most `MAX_EXE_BYTES`.
 //!
@@ -25,27 +25,29 @@ use sha2::{Digest, Sha256};
 /// The version of this build.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The project's GitHub repository, `owner/name`. The one place the app
+/// names it; the addresses below are built from it.
+macro_rules! repo {
+    () => {
+        "NoahHendrickson/reverie"
+    };
+}
+
 /// Where the newest release's `latest.json` lives. GitHub redirects this to
 /// the newest non-draft, non-prerelease release's asset.
-pub const FEED_URL: &str = "https://github.com/NoahHendrickson/glean/releases/latest/download/latest.json";
+pub const FEED_URL: &str = concat!("https://github.com/", repo!(), "/releases/latest/download/latest.json");
 
 /// Every download URL must start with this: the project's own releases.
-pub const DOWNLOAD_PREFIX: &str = "https://github.com/NoahHendrickson/glean/releases/download/";
+pub const DOWNLOAD_PREFIX: &str = concat!("https://github.com/", repo!(), "/releases/download/");
 
-/// The same releases under the repo's name before it was renamed to glean.
-/// GitHub redirects it; the bridge release, 0.4.0, uses it, since copies of
-/// rewind accept no other address.
-pub const LEGACY_DOWNLOAD_PREFIX: &str = "https://github.com/NoahHendrickson/rewind/releases/download/";
-
-/// The names a release can be signed as (`<name> <version>`): glean, and
-/// rewind before the rename.
-const SIGNED_NAMES: [&str; 2] = ["glean", "rewind"];
+/// The name a release is signed as: `reverie <version>`.
+const SIGNED_NAME: &str = "reverie";
 
 /// The release signing key (minisign key ID E2283F2416F3455C). Only the
-/// matching secret key can sign an update glean will install.
+/// matching secret key can sign an update Reverie will install.
 pub const PUBLIC_KEY: &str = "RWRcRfMWJD8o4jnOWLeVc+doBZEN3cl0GKRxGwM7T2JhEgA1ppSnBQ0Q";
 
-/// The largest `glean.exe` accepted. The real one is a few MB.
+/// The largest `reverie.exe` accepted. The real one is a few MB.
 pub const MAX_EXE_BYTES: usize = 50 * 1024 * 1024;
 
 /// The largest `latest.json` accepted.
@@ -57,7 +59,7 @@ pub const AFTER_UPDATE_ARG: &str = "--after-update";
 
 /// A generic User-Agent with nothing about the user or the PC in it.
 pub fn user_agent() -> String {
-    format!("glean-updater/{CURRENT_VERSION}")
+    format!("reverie-updater/{CURRENT_VERSION}")
 }
 
 /// A `major.minor.patch` version. Nothing else (no pre-release or build
@@ -104,9 +106,9 @@ pub struct Release {
     #[serde(default)]
     pub pub_date: String,
     pub url: String,
-    /// The whole `glean.exe.minisig` file.
+    /// The whole `reverie.exe.minisig` file.
     pub signature: String,
-    /// SHA-256 of `glean.exe`, as hex.
+    /// SHA-256 of `reverie.exe`, as hex.
     pub sha256: String,
 }
 
@@ -121,11 +123,8 @@ impl Release {
         if Version::parse(&r.version).is_none() {
             bail!("the update feed has an invalid version {:?}", r.version);
         }
-        let ours = [DOWNLOAD_PREFIX, LEGACY_DOWNLOAD_PREFIX]
-            .iter()
-            .any(|prefix| r.url.starts_with(prefix) && r.url.len() > prefix.len());
-        if !ours {
-            bail!("the update feed points somewhere other than glean's GitHub releases");
+        if !(r.url.starts_with(DOWNLOAD_PREFIX) && r.url.len() > DOWNLOAD_PREFIX.len()) {
+            bail!("the update feed points somewhere other than Reverie's GitHub releases");
         }
         if parse_hex32(&r.sha256).is_none() {
             bail!("the update feed has an invalid SHA-256");
@@ -164,7 +163,7 @@ pub fn check(json: &[u8], current: &str) -> Result<Option<Release>> {
     Ok(release.is_newer_than(current).then_some(release))
 }
 
-/// Checks a downloaded `glean.exe` against its release entry. Every check
+/// Checks a downloaded `reverie.exe` against its release entry. Every check
 /// must pass; see the module docs.
 pub fn verify(exe: &[u8], release: &Release, current: &str, public_key: &str) -> Result<()> {
     if exe.len() > MAX_EXE_BYTES {
@@ -191,8 +190,9 @@ pub fn verify(exe: &[u8], release: &Release, current: &str, public_key: &str) ->
     // The trusted comment is covered by the signature, so this ties the
     // signed file to the version it claims to be.
     let comment = sig.trusted_comment();
-    if !SIGNED_NAMES.iter().any(|name| comment == format!("{name} {}", release.version)) {
-        bail!("the signature is for {comment:?}, not \"glean {}\"", release.version);
+    let expected = format!("{SIGNED_NAME} {}", release.version);
+    if comment != expected {
+        bail!("the signature is for {comment:?}, not {expected:?}");
     }
     Ok(())
 }
@@ -358,12 +358,14 @@ impl UpdateState {
 mod tests {
     use super::*;
 
+    /// Its text still says "rewind.exe": the glean signature below covers
+    /// these bytes, and that throwaway key is gone, so they can't change.
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/update/fixture.bin");
-    /// Signed by a throwaway test key with trusted comment "rewind 0.2.0",
-    /// the name before the rename.
+    /// Signed by a throwaway test key with trusted comment "reverie 0.2.0".
     const FIXTURE_SIG: &str = include_str!("../tests/fixtures/update/fixture.bin.minisig");
     const TEST_KEY_FILE: &str = include_str!("../tests/fixtures/update/test.pub");
-    /// The same file signed by another throwaway key as "glean 0.2.0".
+    /// The same file signed by another throwaway key as "glean 0.2.0", the
+    /// name before the rename.
     const GLEAN_SIG: &str = include_str!("../tests/fixtures/update/fixture.bin.glean.minisig");
     const GLEAN_KEY_FILE: &str = include_str!("../tests/fixtures/update/test-glean.pub");
 
@@ -380,7 +382,7 @@ mod tests {
             version: version.into(),
             notes: String::new(),
             pub_date: "2026-12-10T12:00:00Z".into(),
-            url: format!("{DOWNLOAD_PREFIX}v{version}/glean.exe"),
+            url: format!("{DOWNLOAD_PREFIX}v{version}/reverie.exe"),
             signature: FIXTURE_SIG.into(),
             sha256: sha256_hex(bytes),
         }
@@ -428,7 +430,7 @@ mod tests {
     #[test]
     fn parses_feed() {
         let sha = sha256_hex(FIXTURE);
-        let url = format!("{DOWNLOAD_PREFIX}v0.2.0/glean.exe");
+        let url = format!("{DOWNLOAD_PREFIX}v0.2.0/reverie.exe");
         let r = Release::parse(feed("0.2.0", &url, &sha).as_bytes()).unwrap();
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.signature, FIXTURE_SIG);
@@ -444,14 +446,17 @@ mod tests {
 
         assert!(Release::parse(b"not json").is_err());
         assert!(Release::parse(feed("0.2", &url, &sha).as_bytes()).is_err());
-        assert!(Release::parse(feed("0.2.0", "http://github.com/NoahHendrickson/glean/releases/download/v0.2.0/glean.exe", &sha).as_bytes()).is_err());
-        assert!(Release::parse(feed("0.2.0", "https://example.com/glean.exe", &sha).as_bytes()).is_err());
-        assert!(Release::parse(feed("0.2.0", "https://github.com/someone/else/releases/download/v0.2.0/glean.exe", &sha).as_bytes()).is_err());
+        assert_eq!(DOWNLOAD_PREFIX, "https://github.com/NoahHendrickson/reverie/releases/download/");
+        assert!(Release::parse(feed("0.2.0", &url.replacen("https:", "http:", 1), &sha).as_bytes()).is_err());
+        assert!(Release::parse(feed("0.2.0", "https://example.com/reverie.exe", &sha).as_bytes()).is_err());
+        assert!(Release::parse(feed("0.2.0", "https://github.com/someone/else/releases/download/v0.2.0/reverie.exe", &sha).as_bytes()).is_err());
         assert!(Release::parse(feed("0.2.0", DOWNLOAD_PREFIX, &sha).as_bytes()).is_err());
-        // The bridge release's address, under the old repo name.
-        let legacy = format!("{LEGACY_DOWNLOAD_PREFIX}v0.4.0/glean.exe");
-        assert!(Release::parse(feed("0.4.0", &legacy, &sha).as_bytes()).is_ok());
-        assert!(Release::parse(feed("0.2.0", LEGACY_DOWNLOAD_PREFIX, &sha).as_bytes()).is_err());
+        // The repository's old names: GitHub redirects them, but Reverie
+        // asks only its own address.
+        for old in ["glean", "rewind"] {
+            let url = format!("https://github.com/NoahHendrickson/{old}/releases/download/v0.2.0/reverie.exe");
+            assert!(Release::parse(feed("0.2.0", &url, &sha).as_bytes()).is_err(), "{url}");
+        }
         assert!(Release::parse(feed("0.2.0", &url, "abc").as_bytes()).is_err());
         assert!(Release::parse(feed("0.2.0", &url, &"g".repeat(64)).as_bytes()).is_err());
         let huge = " ".repeat(MAX_FEED_BYTES + 1);
@@ -468,16 +473,11 @@ mod tests {
     }
 
     #[test]
-    fn accepts_both_names() {
-        // "rewind 0.2.0" above; "glean 0.2.0" here.
+    fn refuses_the_old_name() {
+        // A valid signature, but as "glean 0.2.0": glean's build, not Reverie's.
         let r = Release { signature: GLEAN_SIG.into(), ..release("0.2.0", FIXTURE) };
-        verify(FIXTURE, &r, "0.1.0", glean_key()).unwrap();
-        // Still bound to its version and key.
-        let r = Release { signature: GLEAN_SIG.into(), ..release("0.3.0", FIXTURE) };
         let e = verify(FIXTURE, &r, "0.1.0", glean_key()).unwrap_err();
-        assert!(e.to_string().contains("glean 0.2.0"), "{e}");
-        let r = Release { signature: GLEAN_SIG.into(), ..release("0.2.0", FIXTURE) };
-        assert!(verify(FIXTURE, &r, "0.1.0", test_key()).is_err());
+        assert!(e.to_string().contains("\"glean 0.2.0\", not \"reverie 0.2.0\""), "{e}");
     }
 
     #[test]
@@ -509,7 +509,7 @@ mod tests {
         // doesn't match.
         let r = release("0.3.0", FIXTURE);
         let e = verify(FIXTURE, &r, "0.1.0", test_key()).unwrap_err();
-        assert!(e.to_string().contains("rewind 0.2.0"), "{e}");
+        assert!(e.to_string().contains("reverie 0.2.0"), "{e}");
         // And a signed build that isn't newer than what's running.
         let r = release("0.2.0", FIXTURE);
         assert!(verify(FIXTURE, &r, "0.2.0", test_key()).is_err());
@@ -526,21 +526,21 @@ mod tests {
         let garbled = Release { signature: "untrusted comment: x\nnot base64\n".into(), ..r.clone() };
         assert!(verify(FIXTURE, &garbled, "0.1.0", test_key()).is_err());
         // A signature with its trusted comment edited no longer verifies.
-        let edited = Release { signature: FIXTURE_SIG.replace("rewind 0.2.0", "rewind 0.3.0"), ..release("0.3.0", FIXTURE) };
+        let edited = Release { signature: FIXTURE_SIG.replace("reverie 0.2.0", "reverie 0.3.0"), ..release("0.3.0", FIXTURE) };
         let e = verify(FIXTURE, &edited, "0.1.0", test_key()).unwrap_err();
         assert!(e.to_string().contains("signature is invalid"), "{e}");
     }
 
     #[test]
     fn urls() {
-        assert_eq!(split_https_url(FEED_URL), Some(("github.com", "/NoahHendrickson/glean/releases/latest/download/latest.json")));
+        assert_eq!(split_https_url(FEED_URL), Some(("github.com", "/NoahHendrickson/reverie/releases/latest/download/latest.json")));
         assert_eq!(split_https_url("https://example.com"), Some(("example.com", "/")));
         assert_eq!(split_https_url("https://a.b/c?d=e"), Some(("a.b", "/c?d=e")));
         assert_eq!(split_https_url("http://example.com/x"), None);
         assert_eq!(split_https_url("https://user@example.com/x"), None);
         assert_eq!(split_https_url("https://example.com:8443/x"), None);
         assert_eq!(split_https_url("https:///x"), None);
-        assert!(user_agent().starts_with("glean-updater/"));
+        assert!(user_agent().starts_with("reverie-updater/"));
     }
 
     #[test]
@@ -549,8 +549,8 @@ mod tests {
         assert_eq!(r.summary(), None);
         r.notes = "\n\n  - Faster saves\n- Other\n".into();
         assert_eq!(r.summary().as_deref(), Some("Faster saves"));
-        r.notes = "# glean 0.2.0".into();
-        assert_eq!(r.summary().as_deref(), Some("glean 0.2.0"));
+        r.notes = "# Reverie 0.2.0".into();
+        assert_eq!(r.summary().as_deref(), Some("Reverie 0.2.0"));
     }
 
     #[test]
@@ -587,9 +587,9 @@ mod tests {
         assert_eq!(s.status_line(), Some(("Not updated: a recording started".into(), Tone::Error)));
         assert_eq!(s.available, Some(r.clone()), "still offered after a failure");
         assert!(s.error_details().is_empty());
-        s.install_failed("the folder isn't writable\nMove glean.exe.\n".into());
+        s.install_failed("the folder isn't writable\nMove reverie.exe.\n".into());
         assert_eq!(s.status_line().unwrap().0, "Not updated: the folder isn't writable");
-        assert_eq!(s.error_details(), vec!["Move glean.exe."]);
+        assert_eq!(s.error_details(), vec!["Move reverie.exe."]);
 
         // A check that finds the same release clears it too.
         assert!(s.begin_check());

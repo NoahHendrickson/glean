@@ -70,7 +70,7 @@ pub struct StorageInfo {
     /// The SSD was chosen but the buffer is in RAM.
     pub fallback: bool,
     /// Bytes written to the SSD buffer file today (local time) and since
-    /// glean started.
+    /// Reverie started.
     pub written_today: u64,
     pub written_session: u64,
 }
@@ -97,7 +97,7 @@ pub struct Model {
     /// What capture runs with, when it runs (`App::running`): what the
     /// panel judges whether a settings change restarts capture against.
     pub running: Option<Running>,
-    /// The game glean detected, if any.
+    /// The game Reverie detected, if any.
     pub game: Option<String>,
     /// Up to 20 most recent clips and recordings.
     pub clips: Vec<ClipEntry>,
@@ -110,7 +110,7 @@ pub struct Model {
     /// Saved capture settings (video, replay buffer, audio) that apply once
     /// the recording in progress stops: restarting capture would end it.
     pub settings_pending: bool,
-    /// glean starts when you sign in to Windows (its per-user Run entry).
+    /// Reverie starts when you sign in to Windows (its per-user Run entry).
     /// Not part of `settings`: it lives in the registry, and the tray menu
     /// changes it too.
     pub autostart: bool,
@@ -209,7 +209,7 @@ pub enum Action {
     /// Look for a new version now (the "Check for updates" button).
     CheckForUpdates,
     /// Download, verify and install the offered update, then restart
-    /// glean. Only ever sent from a click on "Update to X.Y.Z".
+    /// Reverie. Only ever sent from a click on "Update to X.Y.Z".
     InstallUpdate,
     /// Send a feedback report on a worker thread: send `id`, pressed at
     /// `started`. Its outcome comes back to `Model::feedback`.

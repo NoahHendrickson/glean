@@ -86,7 +86,7 @@ when present, and wait about 10 minutes when it is not.
 
 ## The issue it creates
 
-- Repository: `GITHUB_REPO`, default `NoahHendrickson/glean`.
+- Repository: `GITHUB_REPO`, default `NoahHendrickson/reverie`.
 - Title: `Bug: <first line>` or `Feedback: <first line>`. The first non-empty
   line is cut at 80 characters, at a word boundary when there is one in the
   second half, and `...` marks the cut.
@@ -272,7 +272,7 @@ logged.
 | Name | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `GITHUB_TOKEN` | yes, to switch it on | none | Fine-grained token with Issues read and write on the one repository. Without it the relay answers 503. |
-| `GITHUB_REPO` | no | `NoahHendrickson/glean` | `owner/name` of the repository that gets the issues. |
+| `GITHUB_REPO` | no | `NoahHendrickson/reverie` | `owner/name` of the repository that gets the issues. |
 | `RATE_LIMIT_PER_HOUR` | no | `5` | Reports per caller per hour (1 to 1000). |
 | `DAILY_CAP` | no | `50` | Issues per UTC day for everyone (1 to 100). |
 

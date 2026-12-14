@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build glean.exe
+      - name: Build reverie.exe
         run: cargo build --locked
 
       - name: Install FFmpeg and FFprobe
@@ -41,11 +41,11 @@ jobs:
 
       - name: Run Rust tests including HEVC and AV1 round trips
         env:
-          GLEAN_REQUIRE_MEDIA: '1'
+          REVERIE_REQUIRE_MEDIA: '1'
         run: cargo test --locked
 
       # The part of bench/ that needs no GPU: the analysis must measure
-      # software-encoded clips with known faults correctly, and glean's
+      # software-encoded clips with known faults correctly, and Reverie's
       # replay ring and MP4 writers must pass its checks on the same stream.
       - name: Run the benchmark's self-test
         run: node bench/bench.cjs selftest --pipeline

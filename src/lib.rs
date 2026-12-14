@@ -1,4 +1,4 @@
-//! glean: an always-on, low-overhead replay buffer for Windows.
+//! Reverie: an always-on, low-overhead replay buffer for Windows.
 //!
 //! The platform-independent core (settings, the replay buffer in RAM or on
 //! the SSD, the MP4 writer and the update checks) lives here and is tested on any OS.

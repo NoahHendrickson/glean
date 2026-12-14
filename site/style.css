@@ -186,7 +186,7 @@ body {
 
 .scene { display: contents; }
 
-/* Settings panel: an SVG drawn by glean's own overlay paint code (920 x 784, the real window) */
+/* Settings panel: an SVG drawn by Reverie's own overlay paint code (920 x 784, the real window) */
 
 /* The panel sits in a translucent window held --pad from the top, bottom and right of
    the browser window at any size: the script sets --g and --v, the spare stage pixels

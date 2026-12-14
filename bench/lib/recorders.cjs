@@ -2,7 +2,7 @@
 // The recorders a run can measure, each behind the same few calls, so the
 // runner (run.cjs) is one path whichever it has:
 //
-//   kind             'glean', 'nvidia' or 'off'
+//   kind             'reverie', 'nvidia' or 'off'
 //   name             prefix of its columns in the resource samples, or null
 //                    when nothing records
 //   sessions         video encoder sessions it holds while it runs
@@ -18,27 +18,27 @@
 //                             { replay, recording }, either may be missing
 //   stop(runDir)              stops it; safe to call whatever start() did
 //
-// Also here: glean as a program on the PC (which gleans are running,
-// closing one from its tray) and the settings a glean under test starts on.
+// Also here: Reverie as a program on the PC (which ones are running,
+// closing one from its tray) and the settings a Reverie under test starts on.
 
 const { execFileSync, spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const gleanlog = require('./gleanlog.cjs');
+const reverielog = require('./reverielog.cjs');
 const nvidia = require('./nvidia.cjs');
 const { describeProfile } = require('./compare.cjs');
 const { Refusal } = require('./refusal.cjs');
 const { sleep, waitFor, alive } = require('./tools.cjs');
 
-// ---- settings for the glean under test -------------------------------------
+// ---- settings for the Reverie under test -----------------------------------
 
 // The recorder settings every run uses, whatever the owner's are.
 const PROFILE = { codec: 'av1', fps: 120, bitrateMbps: 150, replaySeconds: 20 };
 
 // The same, with settings from the command line on top: a map of
-// glean.toml keys, `<table>.<key>`, to values. Keys the profile already
+// reverie.toml keys, `<table>.<key>`, to values. Keys the profile already
 // names change it; any other is written to the recorder's settings as it
 // is and listed under `set`, so results taken on different settings are
 // never compared as if they were the same.
@@ -70,7 +70,7 @@ const OPTIONAL_SETTINGS = {
     updates: { check_automatically: false },
 };
 
-// The glean.toml a run's recorder starts on.
+// The reverie.toml a run's recorder starts on.
 function settings(profile, clips, optional) {
     const tables = {
         video: { codec: profile.codec, fps: profile.fps, bitrate_mbps: profile.bitrateMbps, monitor: 0 },
@@ -92,13 +92,13 @@ function settings(profile, clips, optional) {
     return lines.join('\n');
 }
 
-// ---- glean as a program on the PC --------------------------------------------
+// ---- Reverie as a program on the PC ------------------------------------------
 
-// Every glean.exe running: [{ pid, path }]. `path` is empty for one this
-// account can't look into (one running as administrator, say).
-function runningGleans() {
+// Every running program named `exe`: [{ pid, path }]. `path` is empty for
+// one this account can't look into (one running as administrator, say).
+function running(exe) {
     const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-        "Get-CimInstance Win32_Process -Filter \"Name='glean.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)\" }"],
+        `Get-CimInstance Win32_Process -Filter "Name='${exe}'" | ForEach-Object { "$($_.ProcessId)|$($_.ExecutablePath)" }`],
     { encoding: 'utf8', windowsHide: true });
     return out.split(/\r?\n/).filter(Boolean).map(line => {
         const [pid, exe = ''] = line.split('|');
@@ -106,29 +106,35 @@ function runningGleans() {
     });
 }
 
-// True when the owner's glean is in the middle of a recording.
+const runningReveries = () => running('reverie.exe');
+
+// glean, Reverie's name until 0.5.0, running: [{ pid, path }]. It holds
+// the lock Reverie also takes, so a Reverie under test would not start.
+const runningGleans = () => running('glean.exe');
+
+// True when the owner's Reverie is in the middle of a recording.
 function ownerRecording() {
-    return gleanlog.read(path.join(process.env.LOCALAPPDATA || '', 'glean', 'glean.log'), 400000).recordingNow;
+    return reverielog.read(path.join(process.env.LOCALAPPDATA || '', 'reverie', 'reverie.log'), 400000).recordingNow;
 }
 
-// Asks a glean to exit through its tray, and waits until it has.
-async function closeGlean(player, pid) {
+// Asks a Reverie to exit through its tray, and waits until it has.
+async function closeReverie(player, pid) {
     try {
         execFileSync(player, ['tray', '--pid', String(pid), '--cmd', 'exit'], { windowsHide: true, stdio: 'ignore' });
-        await waitFor(() => !alive(pid), 20, 'glean to exit');
+        await waitFor(() => !alive(pid), 20, 'Reverie to exit');
     } catch (error) {
         if (!alive(pid)) return;
-        throw new Error(`glean (process ${pid}) did not exit from its tray: ${error.message}`);
+        throw new Error(`Reverie (process ${pid}) did not exit from its tray: ${error.message}`);
     }
 }
 
-// Starts a glean for the owner and checks that it stayed up; returns its
-// process. A glean that finds another one holding its lock exits at once
-// ("already running"), and a glean that was ended rather than closed can
+// Starts a Reverie for the owner and checks that it stayed up; returns its
+// process. A Reverie that finds another one holding its lock exits at once
+// ("already running"), and a Reverie that was ended rather than closed can
 // hold the lock for a moment after its process has gone. So a start that
 // doesn't last is tried again, and one that never lasts is an error: the
 // owner must not be left without their recorder and not be told.
-async function startGlean(exe) {
+async function startReverie(exe) {
     for (let attempt = 0; attempt < 5; attempt++) {
         const child = spawn(exe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(exe) });
         child.on('error', () => { /* it could not be started: seen below as not alive */ });
@@ -139,40 +145,40 @@ async function startGlean(exe) {
     throw new Error(`${exe} did not stay running when it was started again. Start it by hand.`);
 }
 
-// The lock that makes glean a single instance (`single_instance` in
-// src/platform/tray.rs). True while some glean holds it.
-const LOCK = 'Local\\glean-replay-buffer';
+// The lock that makes Reverie a single instance (`single_instance` in
+// src/platform/tray.rs). True while some Reverie holds it.
+const LOCK = 'Local\\reverie-replay-buffer';
 function lockHeld() {
     const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
         `$lock = $null; [System.Threading.Mutex]::TryOpenExisting('${LOCK}', [ref]$lock)`], { encoding: 'utf8', windowsHide: true });
     return /True/i.test(out);
 }
 
-// Ends a glean without asking, and waits until it has gone and has let go
+// Ends a Reverie without asking, and waits until it has gone and has let go
 // of the lock: Windows releases that a moment after the process ends, and
-// a glean started in between would exit as "already running".
+// a Reverie started in between would exit as "already running".
 async function kill(pid) {
     if (!alive(pid)) return;
     try {
         process.kill(pid);
     } catch { /* it went on its own */ }
     await waitFor(() => !alive(pid), 10, `process ${pid} to end`).catch(() => { });
-    await waitFor(() => !lockHeld(), 10, "glean's lock to be free").catch(() => { });
+    await waitFor(() => !lockHeld(), 10, "Reverie's lock to be free").catch(() => { });
 }
 
 const sha256 = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 // Which recorder a pass measures, as it is written into the result.
-function target(kind, gleanPath) {
+function target(kind, reveriePath) {
     if (kind === 'off') return { kind, path: null };
     if (kind === 'nvidia') {
         if (!fs.existsSync(nvidia.AGENT)) throw new Refusal(`The NVIDIA app's agent is not installed (${nvidia.AGENT})`);
         return { kind, path: nvidia.AGENT, version: 'Instant Replay' };
     }
-    let exe = gleanPath;
+    let exe = reveriePath;
     if (!exe) {
-        const running = runningGleans().filter(glean => glean.path);
-        if (!running.length) throw new Refusal('No glean is running that this account can look into. Pass --glean <path to glean.exe>.');
+        const running = runningReveries().filter(reverie => reverie.path);
+        if (!running.length) throw new Refusal('No Reverie is running that this account can look into. Pass --reverie <path to reverie.exe>.');
         exe = running[0].path;
     }
     exe = path.resolve(exe);
@@ -182,21 +188,23 @@ function target(kind, gleanPath) {
 
 // ---- the recorders ---------------------------------------------------------------
 
-// The glean under test, on settings and folders of its own. glean finds
-// its files through %APPDATA% and %LOCALAPPDATA%, so pointing those at the
-// run folder gives it a private settings file, log and replay buffer
-// without any change to glean, and leaves the owner's alone.
-function glean(ctx) {
+// The Reverie under test, on settings and folders of its own. Reverie
+// finds its files through %APPDATA% and %LOCALAPPDATA%, so pointing those
+// at the run folder gives it a private settings file, log and replay
+// buffer without any change to Reverie, and leaves the owner's alone.
+// (Its settings file is written before it starts, and that %APPDATA% has
+// no glean folder, so it never copies anything of glean's.)
+function reverie(ctx) {
     let pid = null;
     let logFile = null;
-    const log = () => gleanlog.read(logFile);
+    const log = () => reverielog.read(logFile);
     const end = async () => {
         if (pid !== null) await kill(pid);
         pid = null;
     };
     return {
-        kind: 'glean',
-        name: 'glean',
+        kind: 'reverie',
+        name: 'reverie',
         sessions: 1,
         settleMs: 5000,
         commands: { save: 'save', 'record-start': 'record', 'record-stop': 'record' },
@@ -209,25 +217,25 @@ function glean(ctx) {
             const roaming = path.join(sandbox, 'Roaming');
             const local = path.join(sandbox, 'Local');
             const clips = path.join(runDir, 'clips');
-            logFile = path.join(local, 'glean', 'glean.log');
+            logFile = path.join(local, 'reverie', 'reverie.log');
             let rejection = null;
             for (const optional of [true, false]) {
                 fs.rmSync(sandbox, { recursive: true, force: true });
-                fs.mkdirSync(path.join(roaming, 'glean'), { recursive: true });
-                fs.mkdirSync(path.join(local, 'glean'), { recursive: true });
+                fs.mkdirSync(path.join(roaming, 'reverie'), { recursive: true });
+                fs.mkdirSync(path.join(local, 'reverie'), { recursive: true });
                 fs.mkdirSync(clips, { recursive: true });
-                fs.writeFileSync(path.join(roaming, 'glean', 'glean.toml'), settings(profile, clips, optional));
+                fs.writeFileSync(path.join(roaming, 'reverie', 'reverie.toml'), settings(profile, clips, optional));
                 const child = spawn(ctx.target.path, [], {
                     detached: true, stdio: 'ignore', cwd: path.dirname(ctx.target.path),
                     env: { ...process.env, APPDATA: roaming, LOCALAPPDATA: local },
                 });
-                // A file Windows won't run (--glean names any file) would
+                // A file Windows won't run (--reverie names any file) would
                 // otherwise end Node before the PC is handed back.
                 child.on('error', () => { /* it could not be started: seen below as not alive */ });
                 child.unref();
                 pid = child.pid;
                 // From here on, any way out that is not success ends the
-                // process: a glean left running would hold the encoder and
+                // process: a Reverie left running would hold the encoder and
                 // be mistaken for the owner's by the next run.
                 try {
                     await waitFor(() => {
@@ -236,7 +244,7 @@ function glean(ctx) {
                     }, 40, 'the recorder to start');
                     const started = log();
                     if (started.rejected) {
-                        // glean says this while it loads its settings, before
+                        // Reverie says this while it loads its settings, before
                         // it has a tray to take an exit command.
                         rejection = started.rejected;
                         await end();
@@ -254,26 +262,26 @@ function glean(ctx) {
                     if (e.fps !== profile.fps || e.mbps !== profile.bitrateMbps || e.codec.toLowerCase() !== profile.codec) {
                         throw new Error(`The recorder started ${e.codec} ${e.fps} fps ${e.mbps} Mbps, not the ${describeProfile(profile)} it was asked for`);
                     }
-                    // glean goes on in another mode when the encoder refuses
+                    // Reverie goes on in another mode when the encoder refuses
                     // the one in its settings; that is not the run asked for.
                     if (e.asked) throw new Error(`The recorder runs ${e.rateControl} rate control, not the ${e.asked} its settings ask for`);
                     this.version = started.version;
-                    say(`recorder: glean ${started.version}${e.rateControl ? `, ${e.rateControl} rate control` : ''}, ${started.tuning || e.codec}`);
+                    say(`recorder: Reverie ${started.version}${e.rateControl ? `, ${e.rateControl} rate control` : ''}, ${started.tuning || e.codec}`);
                     return;
                 } catch (error) {
                     // Through its tray if it has one, so that it lets go
                     // of its lock and its files itself.
-                    if (alive(pid)) await closeGlean(ctx.player, pid).catch(() => { });
+                    if (alive(pid)) await closeReverie(ctx.player, pid).catch(() => { });
                     await end();
                     throw error;
                 }
             }
-            // glean falls back to its defaults when it can't read its
+            // Reverie falls back to its defaults when it can't read its
             // settings, so going on would measure the wrong thing.
-            throw new Refusal(`This glean does not accept the settings for the run (${describeProfile(profile)}): ${rejection}`);
+            throw new Refusal(`This Reverie does not accept the settings for the run (${describeProfile(profile)}): ${rejection}`);
         },
 
-        saveDue() { /* the source sends glean its commands */ },
+        saveDue() { /* the source sends Reverie its commands */ },
 
         async collect(runDir, scenario) {
             const wanted = (scenario.record ? 1 : 0) + (scenario.save ? 1 : 0);
@@ -284,9 +292,9 @@ function glean(ctx) {
         },
 
         async stop(runDir) {
-            if (pid !== null && alive(pid)) await closeGlean(ctx.player, pid).catch(() => { });
+            if (pid !== null && alive(pid)) await closeReverie(ctx.player, pid).catch(() => { });
             await end();
-            if (logFile && fs.existsSync(logFile)) fs.copyFileSync(logFile, path.join(runDir, 'glean.log'));
+            if (logFile && fs.existsSync(logFile)) fs.copyFileSync(logFile, path.join(runDir, 'reverie.log'));
         },
     };
 }
@@ -369,9 +377,9 @@ const nothing = () => ({
 });
 
 function create(kind, ctx, options) {
-    if (kind === 'glean') return glean(ctx);
+    if (kind === 'reverie') return reverie(ctx);
     if (kind === 'nvidia') return instantReplay(ctx, options);
     return nothing();
 }
 
-module.exports = { create, target, profileWith, settings, runningGleans, ownerRecording, closeGlean, startGlean, PROFILE, KINDS: ['glean', 'nvidia', 'off'] };
+module.exports = { create, target, profileWith, settings, runningReveries, runningGleans, ownerRecording, closeReverie, startReverie, PROFILE, KINDS: ['reverie', 'nvidia', 'off'] };

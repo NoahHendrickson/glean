@@ -93,12 +93,17 @@ const ID_OVERLAY: usize = 9;
 const ID_UPDATE: usize = 10;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("glean");
-/// The Run entry's name before the rename to glean.
-const LEGACY_RUN_VALUE: PCWSTR = w!("rewind");
+/// Reverie's value under it.
+pub(super) const RUN_VALUE: &str = "Reverie";
 
-/// The single-instance lock: glean's mutex and the one rewind (glean's name
-/// before the rename) used, so a rewind and a glean never run together.
+/// The single-instance lock's name.
+const LOCK: &str = "Local\\reverie-replay-buffer";
+/// glean's lock (Reverie's name until 0.5.0). Reverie holds it too, so
+/// glean and Reverie never run together: they would fight over the
+/// hotkeys and the encoder.
+const GLEAN_LOCK: &str = "Local\\glean-replay-buffer";
+
+/// The single-instance lock: Reverie's mutex and glean's.
 pub struct Instance([HANDLE; 2]);
 
 impl Drop for Instance {
@@ -111,34 +116,48 @@ impl Drop for Instance {
     }
 }
 
-/// Returns None if another glean, or a rewind, is already running. With a
-/// `wait`, keeps trying for that long first: right after an update, the
+/// Who holds the lock when `single_instance` can't take it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Holder {
+    Reverie,
+    Glean,
+}
+
+/// Takes the lock, or says who has it: another Reverie, or a glean. With
+/// a `wait`, keeps trying for that long first: right after an update, the
 /// previous version is still exiting and holds the lock for a moment.
-pub fn single_instance(wait: Duration) -> Result<Option<Instance>> {
+pub fn single_instance(wait: Duration) -> Result<std::result::Result<Instance, Holder>> {
+    take_lock(LOCK, GLEAN_LOCK, wait)
+}
+
+fn take_lock(own: &str, glean: &str, wait: Duration) -> Result<std::result::Result<Instance, Holder>> {
     let deadline = Instant::now() + wait;
     loop {
-        if let Some(glean) = mutex(w!("Local\\glean-replay-buffer"))? {
-            match mutex(w!("Local\\rewind-replay-buffer")) {
-                Ok(Some(rewind)) => return Ok(Some(Instance([glean, rewind]))),
+        let holder = match mutex(own)? {
+            None => Holder::Reverie,
+            Some(mine) => match mutex(glean) {
+                Ok(Some(gleans)) => return Ok(Ok(Instance([mine, gleans]))),
                 result => {
                     unsafe {
-                        let _ = CloseHandle(glean);
+                        let _ = CloseHandle(mine);
                     }
                     result?;
+                    Holder::Glean
                 }
-            }
-        }
+            },
+        };
         if Instant::now() >= deadline {
-            return Ok(None);
+            return Ok(Err(holder));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
 /// Creates and owns the named mutex, or None if it already exists.
-fn mutex(name: PCWSTR) -> Result<Option<HANDLE>> {
+fn mutex(name: &str) -> Result<Option<HANDLE>> {
+    let name = HSTRING::from(name);
     unsafe {
-        let h = CreateMutexW(None, true, name)?;
+        let h = CreateMutexW(None, true, &name)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(h);
             return Ok(None);
@@ -182,11 +201,13 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 /// Runs the tray until Exit. `updated` is true when this process was just
-/// installed by an update, so it says so once.
-pub fn run(app: App, updated: bool) -> Result<()> {
+/// installed by an update, so it says so once. `ready` runs once the
+/// tray's window exists, the last step that can stop the start, before the
+/// first tick shows the notes queued so far.
+pub fn run(app: App, updated: bool, ready: impl FnOnce(&App)) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = w!("glean_tray");
+        let class = w!("reverie_tray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
         if RegisterClassW(&wc) == 0 {
             bail!("RegisterClassW failed");
@@ -194,7 +215,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("glean"),
+            w!("Reverie"),
             WS_OVERLAPPED,
             0,
             0,
@@ -205,6 +226,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
             Some(instance.into()),
             None,
         )?;
+        ready(&app);
 
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
@@ -221,7 +243,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
         try_add_icon(hwnd);
         register_hotkeys(hwnd);
         if updated {
-            notify(hwnd, "glean updated", &format!("Now running glean {CURRENT_VERSION}."), false);
+            notify(hwnd, "Reverie updated", &format!("Now running Reverie {CURRENT_VERSION}."), false);
         }
         // Checks run only if enabled when the timer fires, so turning them
         // on or off needs no timer changes.
@@ -324,8 +346,9 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
 
-/// The tray icon: glean's logo at the taskbar's icon size, white on a dark
+/// The tray icon: the logo at the taskbar's icon size, white on a dark
 /// taskbar and near-black on a light one, amber while something is wrong.
+/// The mark is wide: it fills the square's width, centred.
 /// The caller destroys it once the shell has copied it. If drawing it
 /// fails, the stock icons stand in (shared: never destroyed).
 fn icon(problem: bool) -> Option<TrayIcon> {
@@ -356,7 +379,8 @@ impl Drop for TrayIcon {
 
 fn logo_icon(problem: bool) -> windows::core::Result<HICON> {
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.clamp(16, 64) as usize;
-    let alpha = crate::icons::coverage(&crate::icons::Icon::Logo.segments(), size);
+    let logo = crate::icons::Icon::Logo;
+    let alpha = crate::icons::coverage(&logo.segments(), logo.view_box(), size);
     let [r, g, b] = if problem {
         // theme::NOTICE.
         [0xc6, 0x8e, 0x2f]
@@ -502,17 +526,17 @@ fn tick(hwnd: HWND) {
 fn tooltip() -> String {
     with_state(|st| {
         if let Some(p) = &st.problem {
-            return format!("glean: {p}");
+            return format!("Reverie: {p}");
         }
         let recording = st.app.is_recording();
         let h = &st.app.cfg.hotkeys;
         match (st.app.paused(), recording) {
-            (_, true) => format!("glean: recording. {} stops", h.record),
-            (true, false) => "glean: replay paused".to_string(),
-            (false, false) => format!("glean: {} saves a clip, {} opens the overlay", h.save_clip, h.overlay),
+            (_, true) => format!("Reverie: recording. {} stops", h.record),
+            (true, false) => "Reverie: replay paused".to_string(),
+            (false, false) => format!("Reverie: {} saves a clip, {} opens the overlay", h.save_clip, h.overlay),
         }
     })
-    .unwrap_or_else(|| "glean".to_string())
+    .unwrap_or_else(|| "Reverie".to_string())
 }
 
 fn update_tip(hwnd: HWND) {
@@ -532,7 +556,7 @@ fn remove_icon(hwnd: HWND) {
 }
 
 /// A chime for a save, unless `notice.sound` is off. Asynchronous: Windows
-/// plays it from glean's own copy of the WAV (`crate::chime`), which must
+/// plays it from Reverie's own copy of the WAV (`crate::chime`), which must
 /// stay alive while it plays, hence the statics.
 fn chime(chime: Chime) {
     if !app::NOTICE_SOUND.load(Ordering::Relaxed) {
@@ -1124,53 +1148,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 // ---------------------------------------------------------------------------
 // Start with Windows: a per-user Run entry (no admin, no service).
 
-fn exe_command() -> Result<String> {
+pub(super) fn exe_command() -> Result<String> {
     let exe = std::env::current_exe()?;
     Ok(format!("\"{}\"", exe.display()))
 }
 
-fn open_run_key(access: REG_SAM_FLAGS) -> Result<HKEY> {
-    let mut key = HKEY::default();
-    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, access, &mut key) }.ok()?;
-    Ok(key)
+/// The per-user Run key, open for reading or changing.
+pub(super) struct RunKey(pub(super) HKEY);
+
+impl RunKey {
+    pub(super) fn open(access: REG_SAM_FLAGS) -> Result<Self> {
+        let mut key = HKEY::default();
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, access, &mut key) }.ok()?;
+        Ok(Self(key))
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        let mut size = 0u32;
+        unsafe { RegQueryValueExW(self.0, &HSTRING::from(name), None, None, None, Some(&mut size)) }.is_ok()
+    }
+
+    /// Makes the value run `command`.
+    pub(super) fn set(&mut self, name: &str, command: &str) -> Result<()> {
+        let cmd: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = unsafe { std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2) };
+        Ok(unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_SZ, Some(bytes)) }.ok()?)
+    }
+
+    pub(super) fn delete(&mut self, name: &str) -> Result<()> {
+        Ok(unsafe { RegDeleteValueW(self.0, &HSTRING::from(name)) }.ok()?)
+    }
+}
+
+impl Drop for RunKey {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
 }
 
 /// Whether the Run entry exists. Read from the registry each time, so the
 /// tray menu and the overlay agree even if it was removed elsewhere (Task
 /// Manager's Startup apps).
 pub(super) fn autostart_enabled() -> bool {
-    let Ok(key) = open_run_key(KEY_READ) else { return false };
-    let mut size = 0u32;
-    let ok = unsafe { RegQueryValueExW(key, RUN_VALUE, None, None, None, Some(&mut size)) }.is_ok();
-    unsafe {
-        let _ = RegCloseKey(key);
-    }
-    ok
-}
-
-/// A "Start with Windows" entry from before the rename to glean becomes
-/// glean's, pointing at this exe. Call once glean runs under its new name.
-pub fn migrate_autostart() {
-    let Ok(key) = open_run_key(KEY_READ) else { return };
-    let legacy = unsafe { RegQueryValueExW(key, LEGACY_RUN_VALUE, None, None, None, None) }.is_ok();
-    unsafe {
-        let _ = RegCloseKey(key);
-    }
-    if !legacy {
-        return;
-    }
-    let result = set_autostart(true).and_then(|()| {
-        let key = open_run_key(KEY_SET_VALUE)?;
-        let deleted = unsafe { RegDeleteValueW(key, LEGACY_RUN_VALUE) }.ok();
-        unsafe {
-            let _ = RegCloseKey(key);
-        }
-        Ok(deleted?)
-    });
-    match result {
-        Ok(()) => log::info!("rename: the rewind startup entry is now glean's"),
-        Err(e) => log::error!("rename: moving the rewind startup entry to glean failed: {e:#}"),
-    }
+    RunKey::open(KEY_READ).is_ok_and(|key| key.exists(RUN_VALUE))
 }
 
 /// From the tray menu or the overlay's Settings.
@@ -1185,16 +1207,74 @@ fn change_autostart(hwnd: HWND, on: bool) {
 }
 
 fn set_autostart(on: bool) -> Result<()> {
-    let key = open_run_key(KEY_SET_VALUE)?;
-    let result = if on {
-        let cmd: Vec<u16> = exe_command()?.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = unsafe { std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2) };
-        unsafe { RegSetValueExW(key, RUN_VALUE, None, REG_SZ, Some(bytes)) }.ok()
-    } else {
-        unsafe { RegDeleteValueW(key, RUN_VALUE) }.ok()
-    };
-    unsafe {
-        let _ = RegCloseKey(key);
+    // While glean's startup entry is there, turning this on moves it over
+    // instead, so the two never both start (see `super::rename`).
+    if on && let Some(result) = super::rename::enable_autostart() {
+        return result;
     }
-    Ok(result?)
+    let mut key = RunKey::open(KEY_SET_VALUE)?;
+    if on { key.set(RUN_VALUE, &exe_command()?) } else { key.delete(RUN_VALUE) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lock names of this test's own, so a Reverie or glean running on the
+    /// PC doesn't change the outcome.
+    fn names(test: &str) -> (String, String) {
+        let id = std::process::id();
+        (format!("Local\\reverie-test-{test}-{id}"), format!("Local\\glean-test-{test}-{id}"))
+    }
+
+    #[test]
+    fn a_second_reverie_finds_the_lock_taken() {
+        let (own, glean) = names("second");
+        let first = take_lock(&own, &glean, Duration::ZERO).unwrap().expect("the lock is free");
+        assert_eq!(take_lock(&own, &glean, Duration::ZERO).unwrap().err(), Some(Holder::Reverie));
+        // glean, which takes only its own lock, can't start either.
+        assert!(mutex(&glean).unwrap().is_none());
+        drop(first);
+        assert!(take_lock(&own, &glean, Duration::ZERO).unwrap().is_ok(), "free again once dropped");
+    }
+
+    #[test]
+    fn a_running_glean_keeps_reverie_from_starting() {
+        let (own, glean) = names("glean");
+        let gleans = mutex(&glean).unwrap().expect("glean's lock is free");
+        assert_eq!(take_lock(&own, &glean, Duration::ZERO).unwrap().err(), Some(Holder::Glean));
+        // Refusing let go of Reverie's own lock.
+        let own_free = mutex(&own).unwrap().expect("Reverie's lock was let go");
+        unsafe {
+            let _ = CloseHandle(own_free);
+        }
+        // Still glean after a wait, so the wait ends.
+        let started = Instant::now();
+        assert_eq!(take_lock(&own, &glean, Duration::from_millis(500)).unwrap().err(), Some(Holder::Glean));
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        unsafe {
+            let _ = CloseHandle(gleans);
+        }
+        assert!(take_lock(&own, &glean, Duration::ZERO).unwrap().is_ok());
+    }
+
+    #[test]
+    fn waiting_takes_the_lock_once_let_go() {
+        let (own, glean) = names("wait");
+        // The previous version, exiting: it holds the lock for a moment.
+        let (taken, wait_for_it) = std::sync::mpsc::channel();
+        let previous = {
+            let (own, glean) = (own.clone(), glean.clone());
+            std::thread::spawn(move || {
+                let lock = take_lock(&own, &glean, Duration::ZERO).unwrap().expect("the lock is free");
+                taken.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                drop(lock);
+            })
+        };
+        wait_for_it.recv().unwrap();
+        assert_eq!(take_lock(&own, &glean, Duration::ZERO).unwrap().err(), Some(Holder::Reverie));
+        assert!(take_lock(&own, &glean, Duration::from_secs(5)).unwrap().is_ok());
+        previous.join().unwrap();
+    }
 }

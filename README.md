@@ -1,6 +1,6 @@
-# glean
+# Reverie
 
-glean was called rewind until 0.4.0.
+Reverie was called glean until 0.5.0, and rewind before 0.4.0.
 
 An always-on replay buffer and recorder for Windows and NVIDIA GPUs. It sits in the tray from login, keeps the last N seconds of your screen in a fixed-size file on the SSD (or in RAM, if you prefer), and saves them as an MP4 when you press a hotkey. It can also record full-length videos, and Alt+P opens a panel over whatever you're doing.
 
@@ -23,11 +23,11 @@ It is built to fix three problems with NVIDIA Instant Replay:
   - The replay buffer keeps only the Clip audio tracks, captured all the time. Tracks only recordings use, and any capture only they need (with the defaults: Game, PC sounds and Mic, and the two per-process captures), start with a recording and stop with it. They can begin a few tens of ms after the recording's first frame; they stay in sync, starting with that much silence. Settings files from 0.2.x (`mix_track`, `system_track` and so on) still load: a Two tracks setup carries over to Clip audio, and recordings get Mix + separate.
 - **The buffer barely touches RAM.** By default it lives in one preallocated file on the SSD that loops in place, with only a small index in RAM (a few MB). If you'd rather not write to the SSD, `replay.storage = "memory"` keeps it all in RAM instead. See [Where the buffer lives](#where-the-buffer-lives).
 
-Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), with a maximum bitrate that Auto picks for the resolution and frame rate unless you set one. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), glean falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
+Video is AV1 from NVENC by default, at native resolution and a constant frame rate (120 fps by default), with a maximum bitrate that Auto picks for the resolution and frame rate unless you set one. AV1 gives smaller files than HEVC at the same quality, and it plays everywhere on Windows 11 and in Discord. HEVC is still available (`video.codec = "hevc"`). On a GPU without AV1 encoding (anything before the RTX 40 series), Reverie falls back to HEVC on its own and logs a warning. Video is 8-bit SDR, like NVIDIA's own SDR capture; HDR capture is not supported.
 
-For AV1 at 120 fps or more with at least one bit per three pixels per frame (for example, 1440p120 at 150 Mbps), glean uses NVENC P3 HQ without B-frames and reads output five ticks later so capture doesn't have to wait for a group of frames. This favors smoother motion over some fine texture detail at the same bitrate. A single encoder above 4K100 throughput always uses P4 HQ instead. Other recordings use P5 HQ, which glean also retries if P3 initialization fails. The startup log shows the preset and B-frame count.
+For AV1 at 120 fps or more with at least one bit per three pixels per frame (for example, 1440p120 at 150 Mbps), Reverie uses NVENC P3 HQ without B-frames and reads output five ticks later so capture doesn't have to wait for a group of frames. This favors smoother motion over some fine texture detail at the same bitrate. A single encoder above 4K100 throughput always uses P4 HQ instead. Other recordings use P5 HQ, which Reverie also retries if P3 initialization fails. The startup log shows the preset and B-frame count.
 
-The maximum bitrate (`video.max_mbps`, "Max" in Settings) is the ceiling every mode stays under. By default glean holds a constant quality and spends only what the scene needs, up to that maximum. Settings offers two quality options:
+The maximum bitrate (`video.max_mbps`, "Max" in Settings) is the ceiling every mode stays under. By default Reverie holds a constant quality and spends only what the scene needs, up to that maximum. Settings offers two quality options:
 
 - **High** (the default): clean in fast action, smaller files. AV1 level 20 (HEVC 16).
 - **Ultra**: finest detail for editing, larger files. AV1 level 15 (HEVC 12).
@@ -38,13 +38,13 @@ The maximum is **Auto** by default: it follows the resolution being captured and
 
 Up to 0.4.6 the setting was `video.bitrate_mbps`, always written, 120 by default. Such a file still loads: 120 becomes Auto, and any other number stays as a fixed maximum, saved from then on as `max_mbps` (a fixed 120 chosen later stays fixed). glean 0.4.6 and earlier refuse a file with `max_mbps` on a downgrade, the same way as below; with Auto, nothing is written for it.
 
-How the bitrate moves under the maximum is `video.rate_control` in `glean.toml`. Picking High or Ultra writes `rate_control = "quality"` (the default, so it isn't written out) and the level for the codec in use; a codec change keeps the option. Other modes and levels are set by hand in `glean.toml`, and Settings shows them as "Custom" without changing them:
+How the bitrate moves under the maximum is `video.rate_control` in `reverie.toml`. Picking High or Ultra writes `rate_control = "quality"` (the default, so it isn't written out) and the level for the codec in use; a codec change keeps the option. Other modes and levels are set by hand in `reverie.toml`, and Settings shows them as "Custom" without changing them:
 
 - `"quality"` (the default): holds a constant quality, `video.quality` (1-63 for AV1, 1-51 for HEVC, lower is finer; unset means High), and spends only what the scene needs, up to the maximum.
 - `"flat"` (how 0.4.3 and earlier work): busy scenes run at the maximum, easy ones like the desktop use less.
 - `"peak"`: averages `video.average_mbps` (half the ceiling unless set; one above the ceiling, say after lowering it, runs at the ceiling, where peak is the same as flat, and comes back when the ceiling is raised) and climbs toward the ceiling in hard scenes. NVENC keeps the average over the whole stream, not over a few seconds: after easy scenes it spends what they saved, at up to the ceiling, then settles back to the average while the scene stays hard.
 
-A glean.toml with any of `rate_control`, `quality` or `average_mbps` is refused by 0.4.3 and earlier on a downgrade: they set the file aside as `glean.toml.bad` and start with every setting at its default. A file that was never changed from the defaults doesn't contain them; picking High or Ultra in Settings writes `quality`.
+A settings file with any of `rate_control`, `quality` or `average_mbps` is refused by glean 0.4.3 and earlier on a downgrade: they set the file aside as `glean.toml.bad` and start with every setting at its default. A file that was never changed from the defaults doesn't contain them; picking High or Ultra in Settings writes `quality`.
 
 On a synthetic scene, measured on an RTX 5090 at 1440p120 with a 300 Mbps maximum: 4 s of a still picture, then 4 s of full-screen moving fine detail (harder than a game; flat needs all of 300 Mbps for it), each measured without its first second:
 
@@ -59,14 +59,14 @@ Peak stays near the ceiling for about as long as the still picture saved, then s
 
 These are one GPU's results on one synthetic scene, not guarantees. There, no second went more than about 15% over the ceiling, inside the replay buffer's 25% margin, so the buffer sized for the ceiling held all three modes. If a burst ever does outrun the margin, the buffer drops its oldest history early: a clip reaches back less far, and nothing it holds is damaged. In the variable modes, the replay length and size estimates are for running at the ceiling: the buffer usually holds more, though it drops history a whole keyframe interval (a second) at a time, so it can briefly hold up to about a second less. The health line in the log shows the bitrate actually encoded each minute.
 
-**Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what glean never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
+**Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what Reverie never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
 - No input simulation, no admin rights, no drivers.
 - No in-game overlay. The Alt+P panel is an ordinary window, like alt-tabbing to another app. It is never drawn into the game, never kept on top, and uses the normal Windows cursor.
 
 ## Status
 
-glean has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table says what has been checked there and what is only tested on macOS.
+Reverie has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table says what has been checked there and what is only tested on macOS.
 
 | Part | State |
 |---|---|
@@ -88,105 +88,105 @@ glean has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table say
 
 ## Using it
 
-1. Copy `glean.exe` anywhere, for example `C:\Tools\glean\`, and run it. glean's logo appears in the tray (white on a dark taskbar, dark on a light one).
+1. Copy `reverie.exe` anywhere, for example `C:\Tools\Reverie\`, and run it. Reverie's logo appears in the tray, white on a dark taskbar and dark on a light one (amber while something needs attention).
 2. The hotkeys:
 
    | Key | Does |
    |---|---|
-   | **Alt+F10** | Save the last minute (or the length you set) to `Videos\glean\` |
+   | **Alt+F10** | Save the last minute (or the length you set) to `Videos\Reverie\` |
    | **Alt+F9** | Start or stop a full-length recording |
    | **Alt+P** | Open or close the overlay |
 
-   If NVIDIA's overlay still owns one of these, glean shows a notification; change it in Settings.
+   If NVIDIA's overlay still owns one of these, Reverie shows a notification; change it in Settings.
 
-   Saves and recordings are confirmed with a short, quiet chime and a small card in a corner of a monitor glean isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, glean confirms with a tray notification when nothing is fullscreen, and over a game only the chime plays: the clip appears in the overlay. The chime plays once the file is written, so it is never in the clip it confirms, but the PC sound tracks of a later clip or of a running recording can pick it up. Turn it off with `notice.sound = false` in the settings file.
+   Saves and recordings are confirmed with a short, quiet chime and a small card in a corner of a monitor Reverie isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, Reverie confirms with a tray notification when nothing is fullscreen, and over a game only the chime plays: the clip appears in the overlay. The chime plays once the file is written, so it is never in the clip it confirms, but the PC sound tracks of a later clip or of a running recording can pick it up. Turn it off with `notice.sound = false` in the settings file.
 3. **The overlay (Alt+P)** is a panel centered on your primary monitor (or, under Settings > Screens, on the monitor you're using) with:
-   - a header with a pause/resume button for the replay buffer, its status and how much is buffered, and the game glean detected;
+   - a header with a pause/resume button for the replay buffer, its status and how much is buffered, and the game Reverie detected;
    - a Save clip button;
    - Start/Stop recording with the running time;
    - your recent clips with thumbnails (click to play; right-click to show in folder or delete to the Recycle Bin);
    - a settings menu (the gear beside the close button) with a "Start with Windows" checkbox (it changes at once and the menu stays open), then, below a divider, the clips folder and one updates row: "Check for updates", which turns into "Update to X.Y.Z" in place when a check finds a new version;
    - quick settings: Quality (the frame rate, High or Ultra, and the maximum bitrate, Auto by default, in one row; hover the info button at its end for what High and Ultra do, about how big a busy game's clips get, and what Auto does), the codec (AV1 or HEVC, beside the resolution being captured), the replay buffer (its length, 1 minute by default: step it with - and +, or click it and type any length up to 30 min, like 3:30 or 90s; and where it lives, SSD or Memory; hover the info button to see its size and how much it has written), the audio tracks of clips and of recordings, the microphone and the output whose sound is recorded (each "Windows default" or a specific device), hotkeys (click one and press the new combo), and which monitor the overlay and the "Clip saved" card use. Changes save on their own a moment after you make them ("Saved" shows beside the tabs); capture settings (video, audio, the replay buffer) restart capture when they save, which clears the buffer. During a recording, or while a clip is being saved, that restart waits until it's done ("Saved. Applies when the recording stops."), so a settings change never ends a recording. Hotkeys, the clips folder, the notice and overlay settings and the update settings apply without a restart.
 
-   The replay buffer's length costs space: about 0.9 GB per minute for each 120 Mbps of maximum bitrate, so about 2.25 GB per minute at Auto's 300 Mbps for 1440p120 (up to that in the variable rate-control modes, which size it for the ceiling). On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and glean never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
+   The replay buffer's length costs space: about 0.9 GB per minute for each 120 Mbps of maximum bitrate, so about 2.25 GB per minute at Auto's 300 Mbps for 1440p120 (up to that in the variable rate-control modes, which size it for the ceiling). On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and Reverie never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
 
    It takes focus like any window, so press Alt+P or Esc, or click back into the game, to close it.
-4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it; replay is on from the moment glean starts), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
-5. **Updates.** About 30 s after startup and then once a day, glean quietly checks GitHub for a new version (to turn this off, set `updates.check_automatically = false` in the settings file). When one is out, the overlay header shows "Update to X.Y.Z" (click it to install), the updates row in the overlay's settings menu reads "Update to X.Y.Z" instead of "Check for updates", and the tray menu offers it too. A check you start from the menu keeps the menu open, so the result shows where you clicked; for half a second after the row changes, clicks on it are ignored, so a double-click on "Check for updates" can't start an install. If an install fails, the row says why and turns back into "Check for updates", which fetches fresh release details (and finds a newer version, if one is out) before you try again. Nothing installs until you click it, and never during a recording (the header and the menu say "stop recording first"). Updating restarts glean, which clears the replay buffer. glean must be in a folder your account can write to (not Program Files); it never asks for admin rights.
-6. Settings live in `%APPDATA%\glean\glean.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time glean starts.
-7. The log is at `%LOCALAPPDATA%\glean\glean.log`.
+4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it; replay is on from the moment Reverie starts), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
+5. **Updates.** About 30 s after startup and then once a day, Reverie quietly checks GitHub for a new version (to turn this off, set `updates.check_automatically = false` in the settings file). When one is out, the overlay header shows "Update to X.Y.Z" (click it to install), the updates row in the overlay's settings menu reads "Update to X.Y.Z" instead of "Check for updates", and the tray menu offers it too. A check you start from the menu keeps the menu open, so the result shows where you clicked; for half a second after the row changes, clicks on it are ignored, so a double-click on "Check for updates" can't start an install. If an install fails, the row says why and turns back into "Check for updates", which fetches fresh release details (and finds a newer version, if one is out) before you try again. Nothing installs until you click it, and never during a recording (the header and the menu say "stop recording first"). Updating restarts Reverie, which clears the replay buffer. Reverie must be in a folder your account can write to (not Program Files); it never asks for admin rights.
+6. Settings live in `%APPDATA%\reverie\reverie.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time Reverie starts.
+7. The log is at `%LOCALAPPDATA%\reverie\reverie.log`.
 
 ## When something goes wrong
 
-glean watches itself, so a failure shows up in the tray instead of in a clip you needed.
+Reverie watches itself, so a failure shows up in the tray instead of in a clip you needed.
 
 - **The tray icon turns amber** while something is wrong, and its tooltip and the overlay say what: capture restarting or not started, audio off, the buffer in RAM instead of on the SSD, a chosen audio device missing, or a hotkey taken by another app. It goes back to normal by itself once the problem clears. Nothing pops up for these.
 - **Capture restarts on its own.** If the recorded monitor goes away (powered off, unplugged, a display mode change), or the GPU or driver resets, capture starts again every 2 seconds until it works. If another monitor stood in as the primary meanwhile, capture moves back to the right one within 2 seconds of it returning. The replay buffer starts over from then.
-- **A crashed thread is restarted.** If the video or audio thread crashes, glean restarts capture within a few seconds and says so with a card. If it crashes again within 10 minutes, glean tries once a minute instead, without more cards, and the tray icon shows capture is down. If glean itself crashes, it starts again, and so does Windows after a hard crash or a hang (`RegisterApplicationRestart`). Neither happens if it crashed within a minute of starting, so a crash at startup can't loop. Crashes are logged with a backtrace.
-- **A recording survives a crash or a power cut.** While recording, glean keeps a small journal next to the file (`<name>.mp4.journal`) with each sample's place in it, updated every second. If the recording never finishes, glean makes it playable at the next start, up to the last second or so it wrote, and says so with a card. A recording that hits a write error is saved the same way right away.
+- **A crashed thread is restarted.** If the video or audio thread crashes, Reverie restarts capture within a few seconds and says so with a card. If it crashes again within 10 minutes, Reverie tries once a minute instead, without more cards, and the tray icon shows capture is down. If Reverie itself crashes, it starts again, and so does Windows after a hard crash or a hang (`RegisterApplicationRestart`). Neither happens if it crashed within a minute of starting, so a crash at startup can't loop. Crashes are logged with a backtrace.
+- **A recording survives a crash or a power cut.** While recording, Reverie keeps a small journal next to the file (`<name>.mp4.journal`) with each sample's place in it, updated every second. If the recording never finishes, Reverie makes it playable at the next start, up to the last second or so it wrote, and says so with a card. A recording that hits a write error is saved the same way right away.
 - **A recording stops before the drive fills up.** A recording needs at least 5 GB free on the clips folder's drive to start, and it stops and saves itself if free space falls below 2 GB, with a card saying why.
 - **A recording stops if the drive can't keep up.** Video and audio waiting to be written to a recording are capped (16,384 packets, over a minute at 120 fps). If the drive falls that far behind, the recording stops and saves what it has, with a card saying why, instead of filling RAM. The replay buffer carries on.
 - **Stuck capture and GPU resets show up.** If the video loop stops running for 5 seconds, the tray icon and overlay say capture is stuck. A GPU or driver reset (TDR) is caught within 2 seconds and capture restarts.
-- **Audio after sleep.** When the PC wakes from sleep, or the audio thread was held up, glean skips the audio it missed instead of filling the gap with minutes of silence, and logs how much it skipped. A gap in the audio itself is never filled with more than a second of silence.
-- **A broken settings file doesn't stop glean.** If `glean.toml` can't be read, glean moves it to `glean.toml.bad`, starts with the default settings, and says so with a card. Settings also refuses hotkeys that would fire while typing (a letter without a modifier) or close windows (Alt+F4), and a clips folder that isn't a full path.
-- **A missing clips folder doesn't stop glean.** If the clips folder is on a drive that isn't there yet, the replay buffer still starts, a card says saves will fail, and each save or recording tries to create the folder again. If glean can't start at all, the log says why.
+- **Audio after sleep.** When the PC wakes from sleep, or the audio thread was held up, Reverie skips the audio it missed instead of filling the gap with minutes of silence, and logs how much it skipped. A gap in the audio itself is never filled with more than a second of silence.
+- **A broken settings file doesn't stop Reverie.** If `reverie.toml` can't be read, Reverie moves it to `reverie.toml.bad`, starts with the default settings, and says so with a card. Settings also refuses hotkeys that would fire while typing (a letter without a modifier) or close windows (Alt+F4), and a clips folder that isn't a full path.
+- **A missing clips folder doesn't stop Reverie.** If the clips folder is on a drive that isn't there yet, the replay buffer still starts, a card says saves will fail, and each save or recording tries to create the folder again. If Reverie can't start at all, the log says why.
 - **Files are never overwritten.** A clip or recording that would get the name of an existing file gets " (2)", " (3)" and so on, and so does a recovered recording.
 - **Deleting a clip from the overlay sends it to the Recycle Bin.** If it can't (a network drive, or a full bin), Windows asks before deleting it for good.
 - **The log has a health line once a minute**: how many frames were new, repeated, late or skipped, the video bitrate actually encoded, encoder and capture restarts, audio buffers that arrived too late, clock drift corrections and lost audio captures, and where the buffer is. For example: `health: video 7200 ticks (6950 new frames, 250 repeats, 0 late, 0 skips), 112.8 Mbps encoded, 0 encoder starts, 0 pipeline restarts; audio 0 late buffers, 12 drift fixes, 0 captures lost; buffer on the SSD (2316 MB file)`.
 
 ## Where the buffer lives
 
-`replay.storage` in Settings ("Replay buffer: SSD / Memory") or in `glean.toml`:
+`replay.storage` in Settings ("Replay buffer: SSD / Memory") or in `reverie.toml`:
 
-- **SSD (`"disk"`, the default).** The buffer is one file, `%LOCALAPPDATA%\glean\replay.buf`, created at capture start and used as a loop: new video overwrites the oldest in place.
-  - Its size is the same formula as the automatic RAM limit, 1.25x the estimate plus 64 MB. The encoder holds to the bitrate you set as a ceiling in every rate-control mode (in one GPU's tests a single second ran up to about 15% over on a cut to a hard scene; in "flat" mode busy scenes run at the ceiling, and in the default quality mode most scenes use less), so the margin mainly covers the extra keyframe interval kept and audio. A burst that outran it would cost the oldest history early, not corrupt the buffer. At 120 Mbps and 1 minute, that is about a 1.2 GB file (2.4 GB for 2 minutes); at Auto's 300 Mbps for 1440p120, about 2.9 GB (5.7 GB for 2 minutes). There is no half-of-RAM cap, but glean refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
+- **SSD (`"disk"`, the default).** The buffer is one file, `%LOCALAPPDATA%\reverie\replay.buf`, created at capture start and used as a loop: new video overwrites the oldest in place.
+  - Its size is the same formula as the automatic RAM limit, 1.25x the estimate plus 64 MB. The encoder holds to the bitrate you set as a ceiling in every rate-control mode (in one GPU's tests a single second ran up to about 15% over on a cut to a hard scene; in "flat" mode busy scenes run at the ceiling, and in the default quality mode most scenes use less), so the margin mainly covers the extra keyframe interval kept and audio. A burst that outran it would cost the oldest history early, not corrupt the buffer. At 120 Mbps and 1 minute, that is about a 1.2 GB file (2.4 GB for 2 minutes); at Auto's 300 Mbps for 1440p120, about 2.9 GB (5.7 GB for 2 minutes). There is no half-of-RAM cap, but Reverie refuses to create the file (and uses RAM, with a notice) if it would leave less than 20 GB, or 10% of the drive, free.
   - RAM use is the packet index (about 40 bytes per packet, roughly 0.7 MB for a minute at 120 fps) plus a 1 MB staging block and a couple of spare blocks: about 5 MB at the defaults. If the SSD is briefly slow, up to 32 MB more queues while it catches up.
-  - Writes are whole 1 MB blocks, unbuffered (they bypass the Windows file cache, so the buffer doesn't come back as cached RAM). The file is deleted when glean closes it, crash or not; a leftover from a power cut is deleted at the next start.
+  - Writes are whole 1 MB blocks, unbuffered (they bypass the Windows file cache, so the buffer doesn't come back as cached RAM). The file is deleted when Reverie closes it, crash or not; a leftover from a power cut is deleted at the next start.
   - It writes continuously while the buffer runs: at most the maximum bitrate, so 15 MB/s, or 54 GB an hour, at 120 Mbps (37.5 MB/s at 300 Mbps), and less on easy scenes like the desktop. Settings shows "Replay buffer: SSD (2.4 GB file) · X written today, Y this session", and the log has a summary every hour. Pausing the replay stops the writes.
   - Saving a clip reads it back from the file on the save's own thread, through a second handle, so capture never waits. It streams the clip straight into the MP4 through a cache of a few 1 MB blocks (8 MB, up to 32 MB at very high bitrates), so a save adds only that much RAM however long the clip. Saving from Memory writes straight from the buffer, without a second copy.
 - **Memory (`"memory"`).** Everything in RAM, as before 0.2.0: nothing is written to the SSD until you save. `replay.max_ram_mb` caps it (0 = automatic, never more than half the RAM).
 
-The SSD can never stop the buffer. If a write or read fails, the disk fills up, or the SSD falls more than 32 MB behind, glean moves the buffer to RAM at the RAM limit, logs why, and shows a notice (in the overlay and as a tray notification). The stream carries on; only the history from before the switch is lost. Every minute it tries the SSD again; when the file works, it fills alongside the RAM buffer and takes over once it holds the full replay length, so switching back loses nothing. Saving settings or restarting glean also starts on the SSD again.
+The SSD can never stop the buffer. If a write or read fails, the disk fills up, or the SSD falls more than 32 MB behind, Reverie moves the buffer to RAM at the RAM limit, logs why, and shows a notice (in the overlay and as a tray notification). The stream carries on; only the history from before the switch is lost. Every minute it tries the SSD again; when the file works, it fills alongside the RAM buffer and takes over once it holds the full replay length, so switching back loses nothing. Saving settings or restarting Reverie also starts on the SSD again.
 
-Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which glean will never do.
+Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which Reverie will never do.
 
-To remove glean: untick "Start with Windows", exit, then delete the folder, `%APPDATA%\glean` and `%LOCALAPPDATA%\glean`.
+To remove Reverie: untick "Start with Windows", exit, then delete the folder, `%APPDATA%\reverie` and `%LOCALAPPDATA%\reverie`.
 
-### Coming from rewind
+### Coming from glean
 
-Updating rewind 0.3.x installs glean 0.4.0. On its first start, glean:
+Reverie doesn't update from glean: glean 0.4.7 accepts only builds signed as glean or rewind, from glean's or rewind's release address, so it refuses Reverie's address and signature. Install Reverie by hand next to it, for example in `C:\Tools\Reverie\`, quit glean (tray icon, Exit), and start `reverie.exe`. On its first start, Reverie:
 
-- renames its exe from `rewind.exe` to `glean.exe`, in the same folder, and restarts from it (the folder keeps its name). If `glean.exe` already exists there, or the folder can't be written, it stays `rewind.exe` and runs as normal.
-- copies `%APPDATA%\rewind\rewind.toml` to `%APPDATA%\glean\glean.toml`, unless glean already has settings. Your clips folder comes with it, so clips keep going to `Videos\rewind` (new installs use `Videos\glean`). The old file stays as a backup.
-- moves the gallery thumbnails to `%LOCALAPPDATA%\glean`, and deletes a replay buffer file a power cut left in `%LOCALAPPDATA%\rewind`.
-- turns rewind's "Start with Windows" entry into glean's, if it was on.
-- says "rewind is now glean" with a card.
+- copies `%APPDATA%\glean\glean.toml` to `%APPDATA%\reverie\reverie.toml`, unchanged, unless that file already exists. Your clips folder comes with it, so clips keep going where they did (new installs use `Videos\Reverie`). A file with no `output.folder` in it, which only a hand-written one can be, saves to Reverie's default, `Videos\Reverie`, not glean's `Videos\glean`.
+- if those settings load: copies glean's gallery thumbnails to `%LOCALAPPDATA%\reverie\thumbs`, never replacing one Reverie has, so the clips glean saved keep their pictures;
+- then, once it is up, turns glean's "Start with Windows" entry into Reverie's, if it was on, so only Reverie starts at sign-in, and says "glean is now Reverie" with a card.
 
-rewind and glean never run at the same time. Once glean is running, `%APPDATA%\rewind` and `%LOCALAPPDATA%\rewind` (the old settings and log) can be deleted.
+`%APPDATA%\reverie\glean-import` records how far that got, so a first start that's cut short (a crash, a power cut) is finished by the next one, as long as `reverie.toml` is still glean's file unchanged; otherwise Reverie keeps it and leaves "Start with Windows" with glean. If the copied settings don't load, Reverie treats them like any settings file with an error: it sets the file aside as `reverie.toml.bad`, starts on the defaults, says so, and leaves "Start with Windows" with glean. If the copy itself fails, Reverie says so and starts on the defaults; to try again, quit Reverie, delete `%APPDATA%\reverie` and start it. Turning on "Start with Windows" in Reverie while glean's entry is still there moves that entry over too.
+
+Nothing of glean's is moved or deleted (its log isn't copied), so glean still works if you go back to it. Reverie and glean never run at the same time: Reverie says so and exits while glean is running, and glean exits while Reverie is. Once you're settled on Reverie, delete glean's folder, `%APPDATA%\glean` and `%LOCALAPPDATA%\glean`.
 
 ## Staying out of the game's way
 
-- **Capture takes every frame the screen produces.** Each recorded frame is the newest one capture has delivered at that moment. On a monitor faster than the recording (240 Hz and 120 fps, say) the frames in between are thrown away. Asking Windows for only as many frames as are recorded was tried and removed: it saved about 2 points of GPU use in one synthetic test (a 240 fps scene on a 240 Hz monitor, RTX 5090), but frames then arrived roughly once per recorded frame, and some were missed in bursts when they lined up with glean's timer. The log says what capture asked for (`capture:` lines).
+- **Capture takes every frame the screen produces.** Each recorded frame is the newest one capture has delivered at that moment. On a monitor faster than the recording (240 Hz and 120 fps, say) the frames in between are thrown away. Asking Windows for only as many frames as are recorded was tried and removed: it saved about 2 points of GPU use in one synthetic test (a 240 fps scene on a 240 Hz monitor, RTX 5090), but frames then arrived roughly once per recorded frame, and some were missed in bursts when they lined up with Reverie's timer. The log says what capture asked for (`capture:` lines).
 - **Chores run in background mode.** Saving clips, update checks and downloads, and re-creating the SSD buffer run at Windows' background priority: low CPU, disk and memory priority. Writing a recording runs one step below normal. Capture, encoding and audio stay at normal priority, so frames are never dropped.
 
-Measured in Destiny 2 with v0.1.0 (PresentMon, 1440p, 120 fps AV1, NVIDIA Instant Replay also running): average and 1% low frame rates with glean on and off were within run-to-run noise. glean used about 14 points of the video encoder, about 6 points of GPU, and 5-7% of one CPU core.
+Measured in Destiny 2 with v0.1.0 (PresentMon, 1440p, 120 fps AV1, NVIDIA Instant Replay also running): average and 1% low frame rates with Reverie on and off were within run-to-run noise. Reverie used about 14 points of the video encoder, about 6 points of GPU, and 5-7% of one CPU core.
 
 ## Building
 
 From macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
 
     cargo xwin build --release --target x86_64-pc-windows-msvc
-    # -> target/x86_64-pc-windows-msvc/release/glean.exe
+    # -> target/x86_64-pc-windows-msvc/release/reverie.exe
 
 On Windows: `cargo build --release`.
 
 Run the tests on any OS with `cargo test --locked`. Local runs skip MP4 round trips when `ffmpeg` or `ffprobe` is missing and skip AV1 checks without `libsvtav1`.
 
-Every pull request and push to `main` builds `glean.exe` and runs the tests on Windows. CI requires the media checks to run. To reproduce that locally, install FFmpeg with `libx265`, `libsvtav1`, HEVC and AV1 decoding, and put both `ffmpeg` and `ffprobe` on PATH.
+Every pull request and push to `main` builds `reverie.exe` and runs the tests on Windows. CI requires the media checks to run. To reproduce that locally, install FFmpeg with `libx265`, `libsvtav1`, HEVC and AV1 decoding, and put both `ffmpeg` and `ffprobe` on PATH.
 
-    GLEAN_REQUIRE_MEDIA=1 cargo test --locked
+    REVERIE_REQUIRE_MEDIA=1 cargo test --locked
 
-In PowerShell, set `$env:GLEAN_REQUIRE_MEDIA = '1'` before running `cargo test --locked`. The tests use software codecs and need no NVIDIA GPU.
+In PowerShell, set `$env:REVERIE_REQUIRE_MEDIA = '1'` before running `cargo test --locked`. The tests use software codecs and need no NVIDIA GPU.
 
 The NVENC bindings in `src/platform/nvenc_sys.rs` are generated from `third_party/nvenc/nvEncodeAPI.h`. To regenerate them, run `scripts/gen-nvenc-bindings.sh`.
 
@@ -197,22 +197,22 @@ To publish a release:
 1. Bump `version` in `Cargo.toml`, commit and push.
 2. Run `scripts/release.sh notes.md` (or pass the notes as text: `scripts/release.sh "Fixes audio drift."`).
 
-The script refuses if the tree is dirty, the commit isn't pushed, or the tag `v<version>` already exists. It runs the tests, builds `dist/glean.exe`, signs it with the minisign key at `~/.config/rewind-release/rewind.key` (trusted comment `glean <version>`), checks the signature against the public key in `src/update.rs`, writes `dist/latest.json`, and creates the GitHub release with all three files.
+The script refuses if the tree is dirty, the commit isn't pushed, or the tag `v<version>` already exists. It runs the tests, builds `dist/reverie.exe`, signs it with the minisign key at `~/.config/rewind-release/rewind.key` (trusted comment `reverie <version>`; the key keeps the app's first name), checks the signature against the public key in `src/update.rs`, writes `dist/latest.json`, and creates the GitHub release with all three files.
 
-0.4.0 is the bridge from rewind: copies of rewind only install a download from `github.com/NoahHendrickson/rewind/releases/download/` signed `rewind <version>`. So the script signs 0.4.0 that way and gives it a URL under the old repo name, which GitHub redirects to the renamed repo. glean accepts both forms.
+The repository, `NoahHendrickson/reverie`, is named once in the app (`repo!` in `src/update.rs`), once in `scripts/release.sh` and once in the feedback relay (`DEFAULT_REPO` in `feedback-relay/lib/relay.js`).
 
-How a running glean updates (`src/update.rs`, `src/platform/updater.rs`):
+How a running Reverie updates (`src/update.rs`, `src/platform/updater.rs`):
 
-1. It fetches `https://github.com/NoahHendrickson/glean/releases/latest/download/latest.json` over HTTPS (WinHTTP, User-Agent `glean-updater/<version>`).
-2. If that version is newer than its own, it offers the update. On your click it downloads `glean.exe` (at most 50 MB) and checks it: the SHA-256 must match, the minisign signature must verify against the key built into glean, and the signature's trusted comment must be exactly `glean <version>` (or `rewind <version>`, from before the rename), so an old signed build can't pose as a new one. Only then is it written to `glean.exe.new`.
-3. It stops capture, renames the running `glean.exe` to `glean.exe.old`, moves `glean.exe.new` into place, starts it with `--after-update`, and exits. The new version waits up to 30 s for the old one to exit, then deletes `glean.exe.old` (and a `rewind.exe.old` the update from rewind left).
+1. It fetches `https://github.com/NoahHendrickson/reverie/releases/latest/download/latest.json` over HTTPS (WinHTTP, User-Agent `reverie-updater/<version>`).
+2. If that version is newer than its own, it offers the update. On your click it downloads `reverie.exe` from `https://github.com/NoahHendrickson/reverie/releases/download/` (at most 50 MB) and checks it: the SHA-256 must match, the minisign signature must verify against the key built into Reverie, and the signature's trusted comment must be exactly `reverie <version>`, so an old signed build can't pose as a new one. Only then is it written to `reverie.exe.new`.
+3. It stops capture, renames the running `reverie.exe` to `reverie.exe.old`, moves `reverie.exe.new` into place, starts it with `--after-update`, and exits. The new version waits up to 30 s for the old one to exit, then deletes `reverie.exe.old`.
 4. If any step fails, the renames are undone and the old version keeps running, with a notice. Every step is logged.
 
 The overlay panel's font, Cinnabar Interface (a modified Geist), is embedded in the .exe from `third_party/fonts/` (the Regular, Medium and SemiBold static instances, about 300 KB). It is licensed under the SIL Open Font License 1.1; see `third_party/fonts/OFL.txt`. If it fails to load, the panel falls back to Segoe UI Variable Text, then Segoe UI.
 
-The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for glean.
+The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stroke Rounded), MIT-licensed (see `third_party/hugeicons/LICENSE.md`), drawn from their SVG path data in `src/icons.rs`. The pause icon was drawn for Reverie.
 
-The tray and overlay use glean's own logo, `Icon::Logo` in `src/icons.rs`. The same path generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/glean.ico` for Windows. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `glean.exe`. Both files use the panel's green accent on a transparent background.
+The logo is Reverie's: a mark (`Icon::Logo` in `src/icons.rs`, 95 x 50) and the word "Reverie" as outlines (`Icon::Wordmark`, 297 x 52), both exported from the design as SVG paths. The tray icon uses the mark; the panel's header shows the mark beside the wordmark in white, at the design's proportions. The mark's path also generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/reverie.ico` for Windows, the mark centred at full width in a square. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `reverie.exe`. Both files use the panel's blue accent, `#195EC5`, on a transparent background.
 
 After changing the logo, regenerate both files on any OS and commit them with the change. `cargo test` checks that they're up to date.
 
@@ -235,6 +235,6 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
    - your password manager
    - the lock screen
 5. **Game and PC sounds tracks.** Record in a borderless game with Discord or a browser playing: the Game track should contain only the game, and PC sounds everything but the game. Switch to another game during the recording; both should follow it.
-6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then glean. Once a minute the `nvenc: lock wait` log reports average and maximum waits per output, then the time to drain a whole batch, including sample conversion and input unmapping. A batch can contain several outputs when B-frames are enabled.
+6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then Reverie. Once a minute the `nvenc: lock wait` log reports average and maximum waits per output, then the time to drain a whole batch, including sample conversion and input unmapping. A batch can contain several outputs when B-frames are enabled.
 7. **Recording.** Press Alt+F9, play for a few minutes with an alt-tab in the middle, then press Alt+F9 again. The file should play from start to end with its audio, and the replay buffer should keep working throughout.
 8. **Overlay and the mouse.** In a game's menus, open and close Alt+P a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.

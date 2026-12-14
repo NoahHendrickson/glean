@@ -1,10 +1,11 @@
 //! The overlay's icons: path data from the free Hugeicons set (Stroke
 //! Rounded, MIT; see `third_party/hugeicons/LICENSE.md`), the same paths
-//! Clipster uses, plus a few drawn for glean in its Figma file, and a
+//! Clipster uses, plus a few drawn for Reverie in its Figma file, and a
 //! parser for the SVG path syntax they're written in.
 //!
-//! Every icon is drawn in a 24 x 24 box: stroked with round caps and joins,
-//! or filled (`Icon::filled`).
+//! Every icon is drawn in a 24 x 24 box, stroked with round caps and joins
+//! or filled (`Icon::filled`), except the logo's two parts, which keep the
+//! boxes they were drawn in (`Icon::view_box`).
 //! The renderer turns each path into a Direct2D geometry once; this module
 //! stays platform-independent so the parser is tested on any OS.
 //!
@@ -31,7 +32,7 @@ pub enum Icon {
     /// A beetle, for feedback and bug reports. Drawn for the app in the
     /// set's stroke style (not from Hugeicons).
     Bug,
-    /// Two solid rounded bars, drawn for glean (not from Hugeicons). Filled,
+    /// Two solid rounded bars, drawn for Reverie (not from Hugeicons). Filled,
     /// not stroked: see `filled`.
     Pause,
     /// `PlayIcon`'s rounded triangle, filled to match `Pause`.
@@ -40,12 +41,21 @@ pub enum Icon {
     Info,
     /// A handheld console, for the game chip. Drawn in the Figma file. Filled.
     Gameboy,
-    /// The app's mark: two chevrons pointing apart. Filled.
+    /// The app's mark, from the Reverie design: 95 x 50. Filled.
     Logo,
+    /// The word "Reverie" as outlines, from the same design: 297 x 52, its
+    /// baseline at `WORDMARK_BASELINE`. Drawn only next to the mark, never
+    /// as text. Filled.
+    Wordmark,
 }
 
+/// The wordmark's baseline (the bottom of its "R"), in its box.
+pub const WORDMARK_BASELINE: f32 = 50.4718;
+/// The design's gap between the mark and the word, in the same units.
+pub const LOCKUP_GAP: f32 = 24.0;
+
 impl Icon {
-    pub const ALL: [Icon; 13] = [
+    pub const ALL: [Icon; 14] = [
         Icon::Close,
         Icon::Minus,
         Icon::Plus,
@@ -59,9 +69,19 @@ impl Icon {
         Icon::Info,
         Icon::Gameboy,
         Icon::Logo,
+        Icon::Wordmark,
     ];
 
-    /// The icon's SVG path data, in its 24 x 24 box.
+    /// The width and height of the box the icon's path is drawn in.
+    pub fn view_box(self) -> [f32; 2] {
+        match self {
+            Icon::Logo => [95.0, 50.0],
+            Icon::Wordmark => [297.0, 52.0],
+            _ => [24.0, 24.0],
+        }
+    }
+
+    /// The icon's SVG path data, in its box (`view_box`).
     pub fn path(self) -> &'static str {
         match self {
             Icon::Close => "M18.9991 19L5 5.00098 M19 5L5.00092 18.999",
@@ -103,7 +123,7 @@ impl Icon {
                  M12 12V20.5 M10.4 5.9L8.8 3.5 M13.6 5.9L15.2 3.5\
                  M7 11.5L4 9.5 M7 15H3.5 M7.5 18.5L4.5 20.5 M17 11.5L20 9.5 M17 15H20.5 M16.5 18.5L19.5 20.5"
             }
-            // Drawn for glean in its Figma file (16 x 16), scaled to the 24 grid.
+            // Drawn for Reverie in its Figma file (16 x 16), scaled to the 24 grid.
             Icon::Pause => {
                 "M8.25 4.5C9.3105 4.5 9.8409 4.4999 10.1704 4.9116C10.4999 5.3235 10.5 5.9867 10.5 7.3125\
                  V16.6875C10.5 18.0134 10.4999 18.6765 10.1704 19.0884C9.8409 19.5 9.3105 19.5 8.25 19.5\
@@ -152,14 +172,94 @@ impl Icon {
                  C17.0004 9.665 16.9995 9.2766 16.9995 8.5005C16.9995 7.7239 17.0004 7.3346 16.8735 7.0283\
                  C16.7045 6.6202 16.3794 6.2966 15.9713 6.1274C15.6651 6.0006 15.2767 6 14.5005 6H9.4995Z"
             }
+            // Exported from the design as is: one path each, holes by even-odd.
             Icon::Logo => {
-                "M9.98147 4.83203C9.98162 4.04101 10.857 3.56251 11.5225 3.99023L22.6729 11.1592\
-                 C23.2849 11.5528 23.2848 12.4471 22.6729 12.8408L11.5225 20.0098C10.857 20.4376 9.98147 19.9591 9.98147 19.168\
-                 V15.125L11.4512 16.0439C12.1172 16.4602 12.9815 15.9807 12.9815 15.1953V8.80469\
-                 C12.9815 8.01925 12.1172 7.53977 11.4512 7.95605L9.98147 8.87402V4.83203Z\
-                 M6.4512 7.95605C7.11718 7.53994 7.98133 8.01941 7.98147 8.80469V10.124L6.33792 11.1523\
-                 C5.71167 11.5441 5.71166 12.4559 6.33792 12.8477L7.98147 13.875V15.1953C7.98147 15.9807 7.11725 16.4602 6.4512 16.0439\
-                 L1.33792 12.8477C0.711728 12.4559 0.711687 11.544 1.33792 11.1523L6.4512 7.95605Z"
+                "M75.8145 46.1585C81.7667 43.7767 86.602 40.677 89.9334 37.1075C93.2649 33.5381 95 29.5978 95 25.6022\
+                 C95 18.812 89.9956 12.3 81.0876 7.4987C72.1796 2.69736 60.0978 0 47.5 0\
+                 C34.9022 0 22.8204 2.69736 13.9124 7.4987C5.00445 12.3 0 18.812 0 25.6022\
+                 C-4.22672e-06 29.5978 1.73513 33.5381 5.06658 37.1075C8.39802 40.677 13.2333 43.7767 19.1855 46.1585\
+                 C19.3502 46.2244 19.5285 46.2489 19.7049 46.2297C19.8812 46.2106 20.0502 46.1485 20.1971 46.0488\
+                 C20.3439 45.9491 20.4642 45.8149 20.5473 45.6579C20.6304 45.5009 20.6738 45.3258 20.6738 45.1481\
+                 V28.1712C20.6738 28.0725 20.647 27.9757 20.5963 27.8911\
+                 C20.5456 27.8065 20.4729 27.7373 20.3859 27.6909C16.7885 25.7737 14.6388 23.5122 14.1737 21.1556\
+                 C13.7086 18.7991 14.9462 16.4389 17.75 14.3353C20.5539 12.2316 24.8152 10.4661 30.0645 9.23319\
+                 C35.3137 8.0003 41.3471 7.34792 47.5 7.34792C53.6529 7.34792 59.6863 8.0003 64.9355 9.23319\
+                 C70.1848 10.4661 74.4461 12.2316 77.25 14.3353C80.0538 16.4389 81.2914 18.7991 80.8263 21.1556\
+                 C80.3612 23.5122 78.2115 25.7737 74.6141 27.6909C74.5271 27.7373 74.4544 27.8065 74.4037 27.8911\
+                 C74.353 27.9757 74.3262 28.0725 74.3262 28.1712V45.1481\
+                 C74.3262 45.3258 74.3696 45.5009 74.4527 45.6579C74.5359 45.8149 74.6561 45.9491 74.8029 46.0488\
+                 C74.9498 46.1485 75.1188 46.2106 75.2951 46.2297C75.4715 46.2489 75.6498 46.2244 75.8145 46.1585Z\
+                 M60.7186 32.8929V48.9121C60.7186 49.0706 60.7531 49.2272 60.8198 49.3709\
+                 C60.8865 49.5146 60.9838 49.642 61.1048 49.7441C61.2257 49.8462 61.3675 49.9206 61.5202 49.9621\
+                 C61.6728 50.0036 61.8327 50.0111 61.9886 49.9842C64.9326 49.476 67.7775 48.8141 70.4828 48.0079\
+                 C70.7071 47.9411 70.9038 47.8035 71.0436 47.6156C71.1835 47.4277 71.259 47.1996 71.259 46.9652\
+                 V30.769C71.259 30.5957 71.2177 30.425 71.1386 30.271C71.0594 30.1169 70.9447 29.9841 70.8039 29.8835\
+                 C70.6632 29.7828 70.5005 29.7173 70.3294 29.6924C70.1583 29.6675 69.9837 29.6839 69.8202 29.7403\
+                 C67.3668 30.5858 64.6012 31.2872 61.6134 31.8218C61.3625 31.8667 61.1354 31.9986 60.9718 32.1945\
+                 C60.8082 32.3903 60.7186 32.6375 60.7186 32.8929ZM34.2814 32.8929V48.9121\
+                 C34.2814 49.0706 34.2469 49.2272 34.1802 49.3709C34.1135 49.5146 34.0162 49.642 33.8952 49.7441\
+                 C33.7743 49.8462 33.6325 49.9206 33.4798 49.9621C33.3272 50.0036 33.1673 50.0111 33.0114 49.9842\
+                 C30.0674 49.476 27.2225 48.8141 24.5171 48.0079C24.2929 47.9411 24.0962 47.8035 23.9564 47.6156\
+                 C23.8165 47.4277 23.741 47.1996 23.741 46.9652V30.769C23.741 30.5957 23.7823 30.425 23.8614 30.271\
+                 C23.9406 30.1169 24.0553 29.9841 24.1961 29.8835C24.3368 29.7828 24.4995 29.7173 24.6706 29.6924\
+                 C24.8417 29.6675 25.0163 29.6839 25.1798 29.7403C27.6332 30.5858 30.3987 31.2872 33.3866 31.8218\
+                 C33.6375 31.8667 33.8646 31.9986 34.0282 32.1945C34.1918 32.3903 34.2814 32.6375 34.2814 32.8929Z"
+            }
+            Icon::Wordmark => {
+                "M-4.07696e-05 0.827808H22.176C25.032 0.851807 27.66 1.31981 30.06 2.2318\
+                 C32.46 3.11981 34.38 4.58381 35.82 6.62381C37.284 8.63981 38.016 11.3278 38.016 14.6878\
+                 C38.016 17.5198 37.464 19.8838 36.36 21.7798C35.28 23.6518 33.792 25.1158 31.896 26.1718\
+                 C30.024 27.2278 27.9 27.9358 25.524 28.2958L37.872 50.4718H28.548L16.56 28.6198H8.35196V50.4718\
+                 H-4.07696e-05V0.827808ZM8.35196 22.3558H20.052C21.708 22.3558 23.256 21.9958 24.696 21.2758\
+                 C26.16 20.5558 27.336 19.6078 28.224 18.4318C29.136 17.2558 29.58 15.9838 29.556 14.6158\
+                 C29.58 13.4158 29.196 12.2638 28.404 11.1598C27.636 10.0558 26.58 9.15581 25.236 8.45981\
+                 C23.892 7.73981 22.392 7.3798 20.736 7.3798H8.35196V22.3558ZM43.9998 31.8238\
+                 C44.0478 25.8478 45.7038 21.1078 48.9678 17.6038C52.2318 14.0998 56.7198 12.3478 62.4318 12.3478\
+                 C66.3198 12.3478 69.5958 13.1878 72.2598 14.8678C74.9238 16.5238 76.9398 18.8038 78.3078 21.7078\
+                 C79.6758 24.5878 80.3598 27.8758 80.3598 31.5718V33.1198H52.5678\
+                 C52.6878 35.1118 53.2278 37.0198 54.1878 38.8438C55.1718 40.6438 56.4078 42.1078 57.8958 43.2358\
+                 C59.4078 44.3638 61.0158 44.9158 62.7198 44.8918C64.0158 44.8918 65.3118 44.6638 66.6078 44.2078\
+                 C67.9278 43.7278 69.0318 43.1038 69.9198 42.3358C70.8078 41.5438 71.2638 40.6918 71.2878 39.7798\
+                 L79.5318 39.6358C79.3158 42.2758 78.3678 44.4598 76.6878 46.1878\
+                 C75.0078 47.9158 72.9078 49.2118 70.3878 50.0758C67.8918 50.9158 65.2998 51.3358 62.6118 51.3358\
+                 C58.7718 51.3358 55.4598 50.4958 52.6758 48.8158C49.8918 47.1118 47.7438 44.7958 46.2318 41.8678\
+                 C44.7438 38.9158 43.9998 35.5678 43.9998 31.8238ZM71.8278 27.6118\
+                 C71.6598 24.9718 70.7838 22.7758 69.1998 21.0238C67.6158 19.2718 65.3598 18.3958 62.4318 18.3958\
+                 C60.5118 18.3958 58.8438 18.8398 57.4278 19.7278C56.0118 20.6158 54.8838 21.7678 54.0438 23.1838\
+                 C53.2278 24.5758 52.7238 26.0518 52.5318 27.6118H71.8278ZM86.5237 13.2118H95.1637L105.352 42.5878\
+                 L115.54 13.2118H124.18L110.428 50.4718H100.24L86.5237 13.2118ZM130.344 31.8238\
+                 C130.392 25.8478 132.048 21.1078 135.312 17.6038C138.576 14.0998 143.064 12.3478 148.776 12.3478\
+                 C152.664 12.3478 155.94 13.1878 158.604 14.8678C161.268 16.5238 163.284 18.8038 164.652 21.7078\
+                 C166.02 24.5878 166.704 27.8758 166.704 31.5718V33.1198H138.912\
+                 C139.032 35.1118 139.572 37.0198 140.532 38.8438C141.516 40.6438 142.752 42.1078 144.24 43.2358\
+                 C145.752 44.3638 147.36 44.9158 149.064 44.8918C150.36 44.8918 151.656 44.6638 152.952 44.2078\
+                 C154.272 43.7278 155.376 43.1038 156.264 42.3358C157.152 41.5438 157.608 40.6918 157.632 39.7798\
+                 L165.876 39.6358C165.66 42.2758 164.712 44.4598 163.032 46.1878\
+                 C161.352 47.9158 159.252 49.2118 156.732 50.0758C154.236 50.9158 151.644 51.3358 148.956 51.3358\
+                 C145.116 51.3358 141.804 50.4958 139.02 48.8158C136.236 47.1118 134.088 44.7958 132.576 41.8678\
+                 C131.088 38.9158 130.344 35.5678 130.344 31.8238ZM158.172 27.6118\
+                 C158.004 24.9718 157.128 22.7758 155.544 21.0238C153.96 19.2718 151.704 18.3958 148.776 18.3958\
+                 C146.856 18.3958 145.188 18.8398 143.772 19.7278C142.356 20.6158 141.228 21.7678 140.388 23.1838\
+                 C139.572 24.5758 139.068 26.0518 138.876 27.6118H158.172ZM183.271 13.2118H190.867L191.191 22.4998\
+                 L191.155 23.2198C191.659 20.3158 192.799 18.0478 194.575 16.4158\
+                 C196.351 14.7598 199.171 13.6918 203.035 13.2118L206.815 12.8878V19.9798H203.611\
+                 C201.259 20.2438 199.171 20.9638 197.347 22.1398C195.523 23.3158 194.083 24.7558 193.027 26.4598\
+                 C191.995 28.1398 191.479 29.8798 191.479 31.6798V43.5598H198.607V50.4718H177.007V43.5598H183.271\
+                 V13.2118ZM221.907 19.0798V13.2118H240.771V43.5598H249.123V50.4718H220.611V43.5598H232.419V19.0798\
+                 H221.907ZM232.311 -0.000192642H240.879V7.05581H232.311V-0.000192642ZM259.859 31.8238\
+                 C259.907 25.8478 261.563 21.1078 264.827 17.6038C268.091 14.0998 272.579 12.3478 278.291 12.3478\
+                 C282.179 12.3478 285.455 13.1878 288.119 14.8678C290.783 16.5238 292.799 18.8038 294.167 21.7078\
+                 C295.535 24.5878 296.219 27.8758 296.219 31.5718V33.1198H268.427\
+                 C268.547 35.1118 269.087 37.0198 270.047 38.8438C271.031 40.6438 272.267 42.1078 273.755 43.2358\
+                 C275.267 44.3638 276.875 44.9158 278.579 44.8918C279.875 44.8918 281.171 44.6638 282.467 44.2078\
+                 C283.787 43.7278 284.891 43.1038 285.779 42.3358C286.667 41.5438 287.123 40.6918 287.147 39.7798\
+                 L295.391 39.6358C295.175 42.2758 294.227 44.4598 292.547 46.1878\
+                 C290.867 47.9158 288.767 49.2118 286.247 50.0758C283.751 50.9158 281.159 51.3358 278.471 51.3358\
+                 C274.631 51.3358 271.319 50.4958 268.535 48.8158C265.751 47.1118 263.603 44.7958 262.091 41.8678\
+                 C260.603 38.9158 259.859 35.5678 259.859 31.8238ZM287.687 27.6118\
+                 C287.519 24.9718 286.643 22.7758 285.059 21.0238C283.475 19.2718 281.219 18.3958 278.291 18.3958\
+                 C276.371 18.3958 274.703 18.8398 273.287 19.7278C271.871 20.6158 270.743 21.7678 269.903 23.1838\
+                 C269.087 24.5758 268.583 26.0518 268.391 27.6118H287.687Z"
             }
         }
     }
@@ -167,7 +267,7 @@ impl Icon {
     /// Filled instead of stroked: solid shapes like Clipster's play and
     /// pause buttons.
     pub fn filled(self) -> bool {
-        matches!(self, Icon::Pause | Icon::Play | Icon::Info | Icon::Gameboy | Icon::Logo)
+        matches!(self, Icon::Pause | Icon::Play | Icon::Info | Icon::Gameboy | Icon::Logo | Icon::Wordmark)
     }
 
     /// The parsed path. The paths above are known to parse (see the tests).
@@ -342,19 +442,24 @@ impl Tokens<'_> {
 /// Fills a filled icon's path at `size` x `size` pixels: one coverage value
 /// per pixel (0 to 255, row by row from the top), with the even-odd rule
 /// Direct2D uses for these paths. 4 x 4 samples per pixel smooth the edges.
-/// For images that aren't drawn by Direct2D, like the tray icon.
-pub fn coverage(segs: &[Seg], size: usize) -> Vec<u8> {
+/// The path's box (`view_box`, width and height) is scaled to fit the
+/// square and centred in it: a wide box fills the width, with space above
+/// and below. For images that aren't drawn by Direct2D, like the tray icon.
+pub fn coverage(segs: &[Seg], view_box: [f32; 2], size: usize) -> Vec<u8> {
     const SAMPLES: usize = 4;
     let edges = flatten(segs);
-    let scale = 24.0 / size as f32;
+    let [w, h] = view_box;
+    // Pixels per path unit, and where the box's corner lands.
+    let k = size as f32 / w.max(h);
+    let (ox, oy) = ((size as f32 - w * k) / 2.0, (size as f32 - h * k) / 2.0);
     let mut out = vec![0u8; size * size];
     let mut hits = vec![0u16; size];
     let mut xs: Vec<f32> = Vec::new();
     for row in 0..size {
         hits.fill(0);
         for sub in 0..SAMPLES {
-            // The sample row's height, in the icon's 24-unit box.
-            let y = (row as f32 + (sub as f32 + 0.5) / SAMPLES as f32) * scale;
+            // The sample row's height, in the icon's box.
+            let y = (row as f32 + (sub as f32 + 0.5) / SAMPLES as f32 - oy) / k;
             xs.clear();
             for &([x0, y0], [x1, y1]) in &edges {
                 if (y0 <= y) != (y1 <= y) {
@@ -364,8 +469,8 @@ pub fn coverage(segs: &[Seg], size: usize) -> Vec<u8> {
             xs.sort_by(f32::total_cmp);
             for span in xs.as_chunks::<2>().0 {
                 // Sample columns whose centres fall inside the span.
-                let first = (span[0] / scale * SAMPLES as f32 - 0.5).ceil().max(0.0) as usize;
-                let end = ((span[1] / scale * SAMPLES as f32 - 0.5).floor() + 1.0).clamp(0.0, (size * SAMPLES) as f32) as usize;
+                let first = ((span[0] * k + ox) * SAMPLES as f32 - 0.5).ceil().max(0.0) as usize;
+                let end = (((span[1] * k + ox) * SAMPLES as f32 - 0.5).floor() + 1.0).clamp(0.0, (size * SAMPLES) as f32) as usize;
                 for col in first..end {
                     hits[col / SAMPLES] += 1;
                 }
@@ -448,8 +553,11 @@ mod tests {
                 Seg::Quad(a, b) => vec![a, b],
                 Seg::Close => vec![],
             });
+            // The design's export leaves a few points, control points mostly, a
+            // hair outside the box.
+            let [w, h] = icon.view_box();
             for [x, y] in points {
-                assert!((0.0..=24.0).contains(&x) && (0.0..=24.0).contains(&y), "{icon:?} point {x},{y}");
+                assert!((-0.05..=w + 0.05).contains(&x) && (-0.05..=h + 0.05).contains(&y), "{icon:?} point {x},{y}");
             }
         }
     }
@@ -492,34 +600,58 @@ mod tests {
     fn coverage_fills_inside_and_smooths_edges() {
         // A square from 6 to 18: the middle half of a 24-pixel image.
         let square = parse("M6 6H18V18H6Z").unwrap();
-        let px = coverage(&square, 24);
+        let px = coverage(&square, [24.0, 24.0], 24);
         assert_eq!(px[12 * 24 + 12], 255);
         assert_eq!(px[2 * 24 + 2], 0);
         assert_eq!(px.iter().filter(|&&a| a == 255).count(), 12 * 12);
         // Half a pixel in from each side at 48 pixels: an edge straddling
         // pixels comes out half covered.
         let half = parse("M6.25 6.25H17.75V17.75H6.25Z").unwrap();
-        let px = coverage(&half, 48);
+        let px = coverage(&half, [24.0, 24.0], 48);
         assert_eq!(px[24 * 48 + 12], 127);
         // Even-odd: a hole stays empty.
         let ring = parse("M2 2H22V22H2Z M8 8H16V16H8Z").unwrap();
-        let px = coverage(&ring, 24);
+        let px = coverage(&ring, [24.0, 24.0], 24);
         assert_eq!(px[12 * 24 + 12], 0);
         assert_eq!(px[4 * 24 + 4], 255);
     }
 
     #[test]
+    fn a_wide_box_fills_the_width_and_is_centred() {
+        // A 48 x 24 box filled solid, in 16 pixels: 16 wide, 8 tall, rows
+        // 4 to 11.
+        let full = parse("M0 0H48V24H0Z").unwrap();
+        let px = coverage(&full, [48.0, 24.0], 16);
+        for row in 0..16 {
+            let want = if (4..12).contains(&row) { 255 } else { 0 };
+            assert!(px[row * 16..][..16].iter().all(|&a| a == want), "row {row}");
+        }
+    }
+
+    #[test]
     fn the_logo_rasterizes() {
-        for size in [16, 20, 24, 32, 48] {
-            let px = coverage(&Icon::Logo.segments(), size);
+        let [w, h] = Icon::Logo.view_box();
+        for size in [16, 20, 24, 32, 48, 256] {
+            let px = coverage(&Icon::Logo.segments(), [w, h], size);
             let covered: u32 = px.iter().map(|&a| a as u32).sum::<u32>() / 255;
             let share = covered as f32 / (size * size) as f32;
-            // The two chevrons cover roughly a third of the box.
-            assert!((0.2..0.45).contains(&share), "{size}: {share}");
-            // The big chevron's solid middle; the notch between the two.
-            let at = |x: f32, y: f32| px[(y / 24.0 * size as f32) as usize * size + (x / 24.0 * size as f32) as usize];
-            assert!(at(16.0, 12.0) > 200, "{size}");
-            assert!(at(10.5, 12.0) < 60, "{size}");
+            // The arch and its three legs cover about a quarter of the
+            // square (the mark is half as tall as it is wide).
+            assert!((0.18..0.32).contains(&share), "{size}: {share}");
+            // Full width: the arch's sides reach the first and last
+            // columns. Centred: the rows above and below it are empty.
+            let k = size as f32 / w;
+            let top = ((size as f32 - h * k) / 2.0) as usize;
+            let column = |x: usize| (0..size).map(|y| px[y * size + x] as u32).sum::<u32>();
+            assert!(column(0) > 0 && column(size - 1) > 0, "{size}");
+            assert!(px[..top * size].iter().all(|&a| a == 0), "{size}: above");
+            assert!(px[(size - top) * size..].iter().all(|&a| a == 0), "{size}: below");
+            if size >= 32 {
+                // The arch's band at the top middle; the hollow under it.
+                let at = |x: f32, y: f32| px[((size as f32 - h * k) / 2.0 + y * k) as usize * size + (x * k) as usize];
+                assert!(at(47.5, 3.6) > 200, "{size}");
+                assert!(at(47.5, 20.0) < 60, "{size}");
+            }
         }
     }
 }

@@ -107,8 +107,8 @@ static partial class Program
         }
         if (trayPid != 0)
         {
-            o.Tray = GleanTray(trayPid);
-            if (o.Tray == IntPtr.Zero) throw new BenchError("glean's tray window was not found for process " + trayPid);
+            o.Tray = ReverieTray(trayPid);
+            if (o.Tray == IntPtr.Zero) throw new BenchError("Reverie's tray window was not found for process " + trayPid);
         }
         return o;
     }
@@ -217,7 +217,7 @@ static partial class Program
         wc.Size = (uint)Marshal.SizeOf(typeof(Native.WNDCLASSEX));
         wc.WndProc = Marshal.GetFunctionPointerForDelegate(windowProc);
         wc.Instance = Native.GetModuleHandleW(IntPtr.Zero);
-        wc.ClassName = "GleanBenchSource";
+        wc.ClassName = "ReverieBenchSource";
         if (Native.RegisterClassExW(ref wc) == 0) throw new BenchError("Could not register the window class");
         IntPtr window = Native.CreateWindowExW(0, wc.ClassName, title, Native.WS_POPUP, x, y, width, height,
             IntPtr.Zero, IntPtr.Zero, wc.Instance, IntPtr.Zero);
@@ -230,7 +230,7 @@ static partial class Program
     static Screen OpenScreen(int width, int height, int sync)
     {
         Screen s = new Screen();
-        s.Window = CreatePopup("glean bench - Q to exit", 0, 0, width, height);
+        s.Window = CreatePopup("Reverie bench - Q to exit", 0, 0, width, height);
 
         IntPtr adapter = PrimaryAdapter(out s.Adapter);
         const int bgra = 87;

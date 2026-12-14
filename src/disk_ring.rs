@@ -159,7 +159,7 @@ pub fn check_free_space(file: u64, free: u64, total: u64) -> Result<(), String> 
     let left = free.saturating_sub(file);
     if free < file || left < keep {
         return Err(format!(
-            "a {} buffer file would leave {} free on the drive, and glean keeps at least {} free",
+            "a {} buffer file would leave {} free on the drive, and Reverie keeps at least {} free",
             gb(file),
             gb(left),
             gb(keep)
@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
 
     #[test]
     fn file_store_round_trip() {
-        let path = std::env::temp_dir().join(format!("glean-filestore-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("reverie-filestore-{}", std::process::id()));
         let capacity = 16 * BLK as u64;
         let w = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
         let r = File::open(&path).unwrap();

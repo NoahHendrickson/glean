@@ -18,7 +18,7 @@ pub fn clock_secs(total: u64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// The game name from a clip's file stem. glean names files
+/// The game name from a clip's file stem. Reverie names files
 /// "<game> <YYYY-MM-DD HH-MM-SS>" and recordings
 /// "<game> <YYYY-MM-DD HH-MM-SS> recording" (see `App::new_path`). Any
 /// other stem is returned whole.
@@ -169,7 +169,7 @@ pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String>
     let most = bytes(clip_bytes(f64::from(max_mbps), replay_secs));
     let bound = format!("up to {max_mbps} Mbps a {length} clip is never more than about {most}.");
     if custom {
-        lines.push("Now a custom setting from glean.toml; picking one replaces it.".into());
+        lines.push("Now a custom setting from reverie.toml; picking one replaces it.".into());
         lines.push(format!("At {bound}"));
     } else {
         lines.push(format!("Quieter scenes are much smaller; at {bound}"));
@@ -191,7 +191,7 @@ pub fn megabytes(mb: u64) -> String {
 }
 
 /// The key part of a hotkey, spelled the way `Hotkey::parse` accepts it.
-/// Returns None for keys glean can't register (see `hotkey::Key`).
+/// Returns None for keys Reverie can't register (see `hotkey::Key`).
 pub fn key_name(vk: u16) -> Option<String> {
     Some(match vk {
         // VK_F1..VK_F24
@@ -343,7 +343,7 @@ mod tests {
             [
                 "High: clean in fast action, smaller files.",
                 "Ultra: finest detail, for editing or zooming in, larger files.",
-                "Now a custom setting from glean.toml; picking one replaces it.",
+                "Now a custom setting from reverie.toml; picking one replaces it.",
                 "At up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
             ]
         );

@@ -7,7 +7,7 @@
 //! has to measure.
 //!
 //! The look follows Clipster's stylesheet (raised `.btn` faces, `.seg`
-//! segmented controls, `kbd` pills, `.vcard` thumbnails) with a green
+//! segmented controls, `kbd` pills, `.vcard` thumbnails) with a blue
 //! accent. Layout runs on the 8 DIP grid where it can: `PAD` (24) around
 //! the panel, 8 between related controls, 40 per settings row; control
 //! internals use Clipster's exact paddings (10 in buttons, 2 in segmented
@@ -62,8 +62,8 @@ pub enum Kind {
         align: Align,
         color: Color,
     },
-    /// An icon on its own, not interactive, as big as its rectangle's
-    /// shorter side.
+    /// An icon on its own, not interactive, as big as fits its rectangle,
+    /// centred in it.
     Glyph {
         icon: Icon,
         color: Color,
@@ -252,6 +252,10 @@ const CARD_OVERLAY_INSET: f32 = 6.0;
 
 /// The header (logo, status, close) and its bottom hairline.
 const HEADER_H: f32 = 64.0;
+/// The logo in the header: the mark beside the wordmark, both scaled by
+/// the same factor from the design, so the mark is 16 tall (as the old
+/// logo was) and the word and the gap keep the design's proportions.
+const LOGO_H: f32 = 16.0;
 /// The top of the header's buttons, and where the feedback form starts:
 /// 4 DIPs under the bug button.
 const HEADER_BUTTON_Y: f32 = HEADER_H / 2.0 - 16.0;
@@ -394,7 +398,7 @@ fn lines(b: &mut Builder, y: &mut f32, x: f32, w: f32, lines: Vec<(String, Color
     *y += ROW_GAP;
 }
 
-/// The last two components of a folder path, as in "Videos\glean".
+/// The last two components of a folder path, as in "Videos\Reverie".
 pub(super) fn short_folder(path: &str) -> String {
     let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
     parts[parts.len().saturating_sub(2)..].join("\\")
@@ -426,7 +430,7 @@ impl Panel {
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
             Id::Feedback => Some(vec!["Send feedback or report a bug".into()]),
             Id::UpdateLink => {
-                let mut lines = vec!["Downloads the update and restarts glean.".to_string()];
+                let mut lines = vec!["Downloads the update and restarts Reverie.".to_string()];
                 if let Some(first) = self.model.update.install_error_line() {
                     lines.push(format!("Not updated last time: {first}"));
                 }
@@ -535,10 +539,16 @@ impl Panel {
     fn build_header(&self, b: &mut Builder, text: &Text) -> f32 {
         let (w, _) = self.size;
         let mid = HEADER_H / 2.0;
-        b.push(Rect::new(PAD, mid - 12.0, 24.0, 24.0), None, true, Kind::Glyph { icon: Icon::Logo, color: TEXT });
-        let name_w = text.measure("glean", Font::ControlMedium);
-        let name = Rect::new(PAD + 24.0 + GRID, mid - 16.0, name_w + 1.0, CONTROL_H);
-        b.label(name, "glean", Font::ControlMedium, Align::Leading, TEXT);
+        // The mark's bottom edge and the word's baseline share a whole DIP,
+        // so the flat bottoms stay crisp at 125% and 150% too.
+        let [mark_w, mark_h] = Icon::Logo.view_box();
+        let [word_w, word_h] = Icon::Wordmark.view_box();
+        let k = LOGO_H / mark_h;
+        let base = mid + LOGO_H / 2.0;
+        let mark = Rect::new(PAD, base - LOGO_H, mark_w * k, LOGO_H);
+        b.push(mark, None, true, Kind::Glyph { icon: Icon::Logo, color: TEXT });
+        let word_x = mark.right() + crate::icons::LOCKUP_GAP * k;
+        let name = Rect::new(word_x, base - crate::icons::WORDMARK_BASELINE * k, word_w * k, word_h * k);
 
         // The close button's icon lines up with content at PAD.
         let close = Rect::new(w - PAD + GRID - CONTROL_H, HEADER_BUTTON_Y, CONTROL_H, CONTROL_H);
@@ -583,9 +593,10 @@ impl Panel {
         }
 
         // The pause button and the chips, centred in the panel. Chips that
-        // don't fit between the name and the right side are dropped whole
-        // (the game first), and the group moves right if it must.
-        let left = name.right() + 2.0 * GRID;
+        // don't fit between the logo and the right side are dropped whole
+        // (the game first), and the group moves right if it must. When
+        // hiding the wordmark (the mark stays) lets more chips fit, it is
+        // hidden.
         let mut chips: Vec<(f32, Kind)> = self
             .chips()
             .into_iter()
@@ -608,9 +619,18 @@ impl Panel {
             })
             .collect();
         let group_w = |chips: &[(f32, Kind)]| CONTROL_H + chips.iter().map(|(cw, _)| GRID + cw).sum::<f32>();
-        while !chips.is_empty() && group_w(&chips) > right - left {
-            chips.pop();
+        let fitting = |logo: Rect| {
+            let left = logo.right() + 2.0 * GRID;
+            let n = (0..=chips.len()).rev().find(|&n| group_w(&chips[..n]) <= right - left).unwrap_or(0);
+            (left, n)
+        };
+        let (with_word, without) = (fitting(name), fitting(mark));
+        let hide_word = without.1 > with_word.1;
+        let (left, n) = if hide_word { without } else { with_word };
+        if !hide_word {
+            b.push(name, None, true, Kind::Glyph { icon: Icon::Wordmark, color: TEXT });
         }
+        chips.truncate(n);
         let mut x = ((w - group_w(&chips)) / 2.0).round().min(right - group_w(&chips)).max(left);
         let icon = if self.model.replay_on { Icon::Pause } else { Icon::Play };
         b.push(Rect::new(x, close.y, CONTROL_H, CONTROL_H), Some(Id::PauseReplay), true, Kind::IconButton { icon, framed: true });
@@ -700,7 +720,7 @@ impl Panel {
         let (bw, kind) = button(text, "Open folder", None, ButtonStyle::Secondary, None, Some(Icon::Folder));
         b.push(Rect { x: (w - PAD - bw).max(x), w: bw, ..row }, Some(Id::OpenFolder), true, kind);
 
-        // "Recent clips in Videos\glean · 48.2 GB", the size of every clip
+        // "Recent clips in Videos\Reverie · 48.2 GB", the size of every clip
         // in the folder, listed or not.
         let heading = Rect::new(PAD, row.bottom() + 20.0, 0.0, 16.0);
         let folder = short_folder(&crate::platform::paths::expand(&s.output.folder));
@@ -842,7 +862,7 @@ impl Panel {
         y += pitch;
 
         // Codec, with the resolution being captured beside it (read-only:
-        // glean records the monitor as it is).
+        // Reverie records the monitor as it is).
         row_label(b, y, "Codec");
         let codec = control(y, SHORT_SELECT_W);
         self.select(b, codec, Select::Codec, false);
@@ -1059,9 +1079,9 @@ impl Panel {
         }
         // Not blocking: the app still runs, with a shorter buffer.
         let why = if cfg.replay.max_ram_mb == 0 {
-            "Needs more RAM than glean will use (half of this PC's).".to_string()
+            "Needs more RAM than Reverie will use (half of this PC's).".to_string()
         } else {
-            format!("Needs more RAM than the {} limit set in glean.toml.", format::megabytes(cfg.replay.max_ram_mb as u64))
+            format!("Needs more RAM than the {} limit set in reverie.toml.", format::megabytes(cfg.replay.max_ram_mb as u64))
         };
         vec![
             (why, AMBER),
@@ -1148,10 +1168,7 @@ impl Panel {
                 }
             }
             Kind::Label { text: s, font, align, color } => t.text(text, s, r, *font, *align, *color),
-            Kind::Glyph { icon, color } => {
-                let size = r.w.min(r.h);
-                t.icon(*icon, r.x + (r.w - size) / 2.0, r.center_y() - size / 2.0, size, 2.0, *color);
-            }
+            Kind::Glyph { icon, color } => t.icon_in(*icon, r, 2.0, *color),
             Kind::Notice { lines } => {
                 t.fill_round(r, RADIUS, NOTICE);
                 t.border(r, RADIUS, ACCENT_BORDER);
@@ -1419,8 +1436,8 @@ fn raised(t: &Target, r: Rect, radius: f32, fill: Color, border: Color, k: f32) 
 }
 
 /// A 16 DIP checkbox: an empty box with a well and a border when off,
-/// accent-filled with a white check when on. Lighter while its row is
-/// highlighted (by the pointer or the keyboard), lighter again while
+/// accent-filled with a white check when on. Darker while its row is
+/// highlighted (by the pointer or the keyboard), darker again while
 /// pressed; faded whole when disabled.
 fn checkbox(t: &Target, r: Rect, on: bool, highlighted: bool, s: State) {
     let k = if s.enabled { 1.0 } else { DISABLED };
