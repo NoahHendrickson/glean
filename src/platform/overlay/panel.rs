@@ -368,6 +368,17 @@ pub enum Effect {
     Cut,
 }
 
+/// What `ui.rs` does after the pointer moves.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Redraw {
+    None,
+    /// Paint again: the hover or the highlight changed.
+    Paint,
+    /// Lay out again, then paint: a drag moved the volume slider, and its
+    /// thumb and its reading are placed at layout.
+    Layout,
+}
+
 pub enum Status {
     Error(String),
     Info(String),
@@ -436,9 +447,6 @@ pub struct Panel {
     /// While the volume slider's thumb is dragged: where on the thumb it
     /// was taken, from its centre, so it doesn't jump under the pointer.
     pub volume_grab: Option<f32>,
-    /// A held arrow, Home or End key stepped the volume: its preview plays
-    /// once, when the key is let go.
-    volume_held: bool,
 }
 
 impl Panel {
@@ -474,7 +482,6 @@ impl Panel {
             install_armed_at: None,
             feedback,
             volume_grab: None,
-            volume_held: false,
         }
     }
 
@@ -882,8 +889,13 @@ impl Panel {
         self.scroll_dropdown_to_highlight();
     }
 
+    /// The settings differ from what the app will have once a save in
+    /// flight lands, not just from the model: a change back to the model's
+    /// settings after a save was sent still has to be sent, or the app
+    /// ends on the one sent.
     pub fn dirty(&self) -> bool {
-        self.draft.as_ref().is_some_and(|d| *d != self.model.settings)
+        let applied = self.sent.as_ref().map_or(&self.model.settings, |s| &s.settings);
+        self.settings() != applied
     }
 
     /// A change is waiting to be saved.
@@ -971,11 +983,15 @@ impl Panel {
     }
 
     /// Not while something is half-done: a hotkey field listening, a length
-    /// being typed, a list open. Nor while the feedback form is open: saving
-    /// registers the global hotkeys again, which the form keeps suspended.
-    /// Those save once finished.
+    /// being typed, a list open, the volume slider being dragged. Nor while
+    /// the feedback form is open: saving registers the global hotkeys again,
+    /// which the form keeps suspended. Those save once finished.
     pub(super) fn save_held(&self) -> bool {
-        self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some() || self.feedback.open
+        self.capture.is_some()
+            || self.length_edit.is_some()
+            || self.dropdown.is_some()
+            || self.volume_grab.is_some()
+            || self.feedback.open
     }
 
     /// Saves a pending change now, unless something holds it (`save_held`).
@@ -1092,18 +1108,15 @@ impl Panel {
         self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y))
     }
 
-    /// Returns true if the hover changed and the panel needs a repaint.
-    pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+    /// The pointer moved; what the window has to draw again.
+    pub fn mouse_move(&mut self, x: f32, y: f32) -> Redraw {
         self.pointer = Some((x, y));
         if self.feedback.open && self.form_mouse_move(x, y) {
-            return true;
+            return Redraw::Paint;
         }
-        if let Some(grab) = self.volume_grab {
-            if let Some(r) = self.rect_of(Id::Volume) {
-                self.set_volume(slider_value(r, x - grab));
-            }
+        if self.volume_grab.is_some() {
             self.hover = self.hit(x, y);
-            return true;
+            return if self.drag_volume(x) { Redraw::Layout } else { Redraw::None };
         }
         let hover = self.hit(x, y);
         let changed = hover != self.hover;
@@ -1113,19 +1126,15 @@ impl Panel {
             && d.highlight != i
         {
             d.highlight = i;
-            return true;
+            return Redraw::Paint;
         }
-        changed
+        if changed { Redraw::Paint } else { Redraw::None }
     }
 
     pub fn mouse_leave(&mut self) {
         self.pointer = None;
         self.hover = None;
-        // A drag of the volume slider goes on outside the window (`ui.rs`
-        // captures the mouse for it) until the button is let go.
-        if self.volume_grab.is_none() {
-            self.pressed = None;
-        }
+        self.pressed = None;
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Vec<Effect> {
@@ -1158,14 +1167,12 @@ impl Panel {
         if id == Some(Id::Volume)
             && let Some(r) = self.rect_of(Id::Volume)
         {
-            let thumb = slider_x(r, self.settings().notice.volume);
-            let grab = x - thumb;
-            if grab.abs() <= super::view::SLIDER_THUMB / 2.0 {
-                self.volume_grab = Some(grab);
-            } else {
-                self.volume_grab = Some(0.0);
+            let mut grab = x - slider_x(r, self.settings().notice.volume);
+            if grab.abs() > super::view::SLIDER_THUMB / 2.0 {
                 self.set_volume(slider_value(r, x));
+                grab = 0.0;
             }
+            self.volume_grab = Some(grab);
         }
         // A click anywhere else ends hotkey capture and commits the length
         // being typed, like leaving a text box.
@@ -1184,6 +1191,7 @@ impl Panel {
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Vec<Effect> {
         self.feedback.text.end_drag();
         if self.volume_grab.is_some() {
+            self.drag_volume(x);
             return self.end_volume_drag();
         }
         let id = self.hit(x, y);
@@ -1222,11 +1230,19 @@ impl Panel {
         if self.feedback.open {
             return Some(self.form_key(vk, mods, false));
         }
-        let out = self.panel_key(vk, mods);
+        let mut out = self.panel_key(vk, mods);
         if self.feedback.open {
             // This press opened the form: its character and its repeats
             // aren't typed into it.
             self.feedback.opening_key = Some(vk);
+        }
+        // A key that takes the focus off the volume slider (Tab, a list or
+        // the feedback form opening) ends a drag of it there, so the volume
+        // never changes behind them.
+        if let Some(out) = &mut out
+            && self.focus != Some(Id::Volume)
+        {
+            out.extend(self.end_volume_drag());
         }
         out
     }
@@ -1299,12 +1315,9 @@ impl Panel {
                     out = self.activate(id);
                 }
             }
-            // Each step is heard at once.
-            _ if self.volume_key(vk) => {
-                if self.step_volume(vk) {
-                    out.extend(self.preview_chime());
-                }
-            }
+            // Heard when the key is let go (`key_up`); held, it steps
+            // silently until then.
+            _ if self.volume_key(vk) => self.step_volume(vk),
             _ => return None,
         }
         Some(out)
@@ -1316,24 +1329,29 @@ impl Panel {
         matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END)
             && self.focus == Some(Id::Volume)
             && !self.feedback.open
-            && self.capture.is_none()
-            && self.dropdown.is_none()
-            && self.length_edit.is_none()
             && self.is_present(Id::Volume)
     }
 
-    /// Moves the volume for a `volume_key`. True if it changed.
-    fn step_volume(&mut self, vk: u16) -> bool {
+    /// Moves the volume for a `volume_key`.
+    fn step_volume(&mut self, vk: u16) {
         self.focus_visible = true;
         let v = self.settings().notice.volume;
-        let max = crate::chime_volume::MAX;
         let next = match vk {
             VK_LEFT => v.saturating_sub(VOLUME_STEP),
-            VK_RIGHT => v.saturating_add(VOLUME_STEP).min(max),
+            VK_RIGHT => v.saturating_add(VOLUME_STEP).min(100),
             VK_HOME => 0,
-            _ => max,
+            _ => 100,
         };
-        self.set_volume(next)
+        self.set_volume(next);
+    }
+
+    /// The volume slider's thumb dragged to `x`, from where it was taken.
+    /// True if the volume changed.
+    fn drag_volume(&mut self, x: f32) -> bool {
+        match (self.volume_grab, self.rect_of(Id::Volume)) {
+            (Some(grab), Some(r)) => self.set_volume(slider_value(r, x - grab)),
+            _ => false,
+        }
     }
 
     /// Sets the chime volume in the draft. True if it changed.
@@ -1345,8 +1363,9 @@ impl Panel {
         true
     }
 
-    /// The volume slider's drag ends (the button let go, or the mouse
-    /// capture lost): the chime plays once at the level it ended on.
+    /// The volume slider's drag ends (the button let go, the mouse capture
+    /// lost, or the focus taken by the keyboard): the chime plays once at
+    /// the level it ended on.
     pub fn end_volume_drag(&mut self) -> Vec<Effect> {
         if self.volume_grab.take().is_none() {
             return Vec::new();
@@ -1376,13 +1395,6 @@ impl Panel {
         }
         match vk {
             VK_RETURN | VK_SPACE => Some(Vec::new()),
-            // A held key keeps stepping the volume; it is heard once, at
-            // the level it ends on, when the key is let go (`key_up`).
-            _ if self.volume_key(vk) => {
-                self.step_volume(vk);
-                self.volume_held = true;
-                Some(Vec::new())
-            }
             _ => self.key_down(vk, mods),
         }
     }
@@ -1392,8 +1404,9 @@ impl Panel {
         if self.feedback.opening_key == Some(vk) {
             self.feedback.opening_key = None;
         }
-        if self.volume_held && matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) {
-            self.volume_held = false;
+        // The volume a key set is heard once it is let go, while the focus
+        // is still on the slider.
+        if self.volume_key(vk) {
             return Some(self.preview_chime().into_iter().collect());
         }
         match self.capture {
@@ -2633,8 +2646,27 @@ mod tests {
         effects.iter().filter_map(|e| if let Effect::Send(Action::PreviewChime(v)) = e { Some(*v) } else { None }).collect()
     }
 
-    fn volume_rect(p: &Panel) -> super::super::theme::Rect {
-        p.rect_of(Id::Volume).expect("the volume slider")
+    /// Says `s` somewhere on the panel.
+    fn shows(p: &Panel, s: &str) -> bool {
+        p.items.iter().any(|i| matches!(&i.kind, Kind::Label { text, .. } if text == s))
+    }
+
+    /// The volume slider's value and drag state, as laid out to be painted.
+    fn slider_shown(p: &Panel) -> (u8, bool) {
+        p.items
+            .iter()
+            .find_map(|i| match i.kind {
+                Kind::Slider { value, dragging } if i.id == Some(Id::Volume) => Some((value, dragging)),
+                _ => None,
+            })
+            .expect("the volume slider")
+    }
+
+    /// A pointer move as `ui.rs` handles it.
+    fn move_to(p: &mut Panel, text: &Text, x: f32, y: f32) {
+        if p.mouse_move(x, y) == Redraw::Layout {
+            p.relayout(text);
+        }
     }
 
     #[test]
@@ -2651,56 +2683,144 @@ mod tests {
     }
 
     #[test]
-    fn the_volume_slider_follows_the_mouse_and_previews_on_release() {
+    fn a_click_on_the_volume_track_jumps_there_and_is_heard_once_let_go() {
         let text = Text::new().unwrap();
         let mut p = panel(Config::default());
         p.relayout(&text);
-        let r = volume_rect(&p);
+        let r = p.rect_of(Id::Volume).unwrap();
         let y = r.center_y();
-        assert_eq!(p.settings().notice.volume, 67);
-
-        // A click on the track jumps there, and is heard once let go.
-        let at = |v: u8| slider_x(r, v);
-        assert!(previews(&p.mouse_down(at(25), y)).is_empty());
+        assert!(previews(&p.mouse_down(slider_x(r, 25), y)).is_empty());
         assert_eq!(p.settings().notice.volume, 25);
-        assert_eq!(previews(&p.mouse_up(at(25), y)), [25]);
+        assert_eq!(previews(&p.mouse_up(slider_x(r, 25), y)), [25]);
         assert!(p.volume_grab.is_none());
+        assert!(p.dirty());
+    }
 
-        // The thumb, taken off-centre, doesn't jump; it moves in steps of
-        // 1, silently, and is heard once at the end, even let go outside
-        // the window (the mouse is captured).
+    #[test]
+    fn the_volume_thumb_and_its_reading_follow_a_drag() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
         p.relayout(&text);
-        p.mouse_down(at(25) + 5.0, y);
-        assert_eq!(p.settings().notice.volume, 25);
-        assert!(p.mouse_move(at(40) + 5.0, y + 30.0));
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
+
+        // Taken off-centre, the thumb doesn't jump.
+        p.mouse_down(at(67) + 5.0, y);
+        assert_eq!(p.settings().notice.volume, 67);
+        // Each move that changes the volume is laid out, so the thumb and
+        // the percentage are painted where the pointer is.
+        move_to(&mut p, &text, at(40) + 5.0, y + 30.0);
         assert_eq!(p.settings().notice.volume, 40);
-        p.mouse_move(at(40) + 5.0 + 0.3, y);
-        assert_eq!(p.settings().notice.volume, 40);
+        assert_eq!(slider_shown(&p), (40, true));
+        assert!(shows(&p, "40%") && !shows(&p, "67%"));
+        // In steps of 1, silently.
+        assert_eq!(p.mouse_move(at(40) + 5.3, y), Redraw::None);
+        // Outside the window too (the mouse is captured).
         p.mouse_leave();
-        p.mouse_move(5000.0, -200.0);
-        assert_eq!(p.settings().notice.volume, 100);
+        move_to(&mut p, &text, 5000.0, -200.0);
+        assert_eq!(slider_shown(&p), (100, true));
+        assert!(shows(&p, "100%"));
         assert_eq!(previews(&p.mouse_up(5000.0, -200.0)), [100]);
-        p.mouse_down(at(100), y);
-        p.mouse_move(-300.0, y);
-        assert_eq!(p.settings().notice.volume, 0);
-        // At 0 it is off: nothing to hear.
-        assert!(previews(&p.mouse_up(-300.0, y)).is_empty());
-
-        // Capture lost mid-drag ends the drag where it is.
         p.relayout(&text);
+        assert_eq!(slider_shown(&p), (100, false));
+    }
+
+    #[test]
+    fn the_volume_is_where_the_button_is_let_go() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
+        // The last move reports 30%, the release comes past the left end:
+        // Off, so nothing to hear.
+        p.mouse_down(at(67) - 3.0, y);
+        p.mouse_move(at(30) - 3.0, y);
+        assert_eq!(p.settings().notice.volume, 30);
+        assert!(previews(&p.mouse_up(-300.0, y)).is_empty());
+        assert_eq!(p.settings().notice.volume, 0);
+        // With the grab offset: taken 3 to the left of the thumb's centre.
+        p.mouse_down(at(0) + 3.0, y);
+        p.mouse_move(at(20) + 3.0, y);
+        assert_eq!(previews(&p.mouse_up(at(45) + 3.0, y)), [45]);
+    }
+
+    #[test]
+    fn losing_the_mouse_capture_ends_a_volume_drag_where_it_is() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
         p.mouse_down(at(50), y);
         assert_eq!(previews(&p.end_volume_drag()), [50]);
         assert!(p.end_volume_drag().is_empty());
         p.mouse_move(at(80), y);
         assert_eq!(p.settings().notice.volume, 50);
+    }
 
-        // The wheel scrolls the page; the volume stays.
+    #[test]
+    fn a_volume_drag_ends_when_the_keyboard_takes_the_focus() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
+        p.mouse_down(at(67), y);
         p.mouse_move(at(50), y);
-        p.wheel(3.0);
-        p.wheel(-3.0);
+        // Shift+Tab to the saved notice ends the drag, heard as if let go.
+        let back = Mods { shift: true, ..Mods::default() };
+        assert_eq!(previews(&p.key_down(VK_TAB, back).unwrap()), [50]);
+        assert!(p.volume_grab.is_none());
+        assert_eq!(p.focus, Some(Id::Select(Select::Notice)));
+        // Down opens its list; the pointer still held changes nothing
+        // behind it, and letting go is not heard.
+        p.relayout(&text);
+        p.key_down(VK_DOWN, Mods::default());
+        assert!(p.dropdown.is_some());
+        p.mouse_move(at(90), y);
+        assert!(previews(&p.mouse_up(at(90), y)).is_empty());
         assert_eq!(p.settings().notice.volume, 50);
-        // Saved like any other change.
-        assert!(p.dirty());
+    }
+
+    #[test]
+    fn a_volume_drag_saves_once_when_it_ends() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
+        p.mouse_down(at(67), y);
+        p.mouse_move(at(50), y);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!sends_settings(&p.tick()), "saved during the drag");
+        p.mouse_up(at(50), y);
+        assert_eq!(sent_settings(p.tick()).expect("saved once let go").notice.volume, 50);
+        assert!(!sends_settings(&p.tick()), "saved twice");
+    }
+
+    #[test]
+    fn back_to_off_while_a_save_is_in_flight_is_saved_on_close() {
+        let text = Text::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.notice.volume = 0;
+        let mut p = panel(cfg);
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
+        // Dragged to 50% and let go: saved, not yet reported back.
+        p.mouse_down(at(0), y);
+        p.mouse_move(at(50), y);
+        p.mouse_up(at(50), y);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(sent_settings(p.tick()).expect("sent").notice.volume, 50);
+        // Back to Off, the model's own value, and Esc before the app
+        // reports 50% back: Off is sent, or 50% would stay.
+        p.mouse_down(at(50), y);
+        p.mouse_move(at(0), y);
+        p.mouse_up(at(0), y);
+        assert_eq!(p.settings().notice.volume, 0);
+        assert_eq!(sent_settings(p.on_close()).expect("Off saved").notice.volume, 0);
     }
 
     #[test]
@@ -2714,45 +2834,55 @@ mod tests {
         assert_eq!(p.focus, Some(Id::Volume));
         assert!(p.focus_visible);
 
-        let key = |p: &mut Panel, vk| previews(&p.key_down(vk, Mods::default()).expect("used"));
-        assert_eq!(key(&mut p, VK_RIGHT), [72]);
-        assert_eq!(key(&mut p, VK_LEFT), [67]);
-        assert_eq!(key(&mut p, VK_END), [100]);
-        assert!(key(&mut p, VK_RIGHT).is_empty(), "already at the end");
-        assert!(key(&mut p, VK_HOME).is_empty(), "off: nothing to hear");
+        // Each press steps at once and is heard once let go.
+        let press = |p: &mut Panel, vk| {
+            assert!(previews(&p.key_down(vk, Mods::default()).expect("used")).is_empty());
+            previews(&p.key_up(vk, Mods::default()).expect("used"))
+        };
+        assert_eq!(press(&mut p, VK_RIGHT), [72]);
+        assert_eq!(press(&mut p, VK_LEFT), [67]);
+        assert_eq!(press(&mut p, VK_END), [100]);
+        assert_eq!(press(&mut p, VK_RIGHT), [100], "at the end: the same level again");
+        assert!(press(&mut p, VK_HOME).is_empty(), "off: nothing to hear");
         assert_eq!(p.settings().notice.volume, 0);
-        assert!(key(&mut p, VK_LEFT).is_empty());
-        assert_eq!(p.settings().notice.volume, 0);
-        assert_eq!(key(&mut p, VK_RIGHT), [5]);
+        assert!(press(&mut p, VK_LEFT).is_empty());
+        assert_eq!(press(&mut p, VK_RIGHT), [5]);
 
         // Held: it keeps stepping, silently, and is heard once on release.
+        assert!(previews(&p.key_down(VK_RIGHT, Mods::default()).unwrap()).is_empty());
         assert!(previews(&p.key_repeat(VK_RIGHT, Mods::default()).unwrap()).is_empty());
         assert!(previews(&p.key_repeat(VK_RIGHT, Mods::default()).unwrap()).is_empty());
-        assert_eq!(p.settings().notice.volume, 15);
-        assert_eq!(previews(&p.key_up(VK_RIGHT, Mods::default()).unwrap()), [15]);
+        assert_eq!(p.settings().notice.volume, 20);
+        assert_eq!(previews(&p.key_up(VK_RIGHT, Mods::default()).unwrap()), [20]);
+
+        // Let go once the focus has moved on: not heard.
+        p.key_down(VK_RIGHT, Mods::default());
+        p.key_down(VK_TAB, Mods::default());
+        assert_ne!(p.focus, Some(Id::Volume));
         assert!(p.key_up(VK_RIGHT, Mods::default()).is_none());
+        assert_eq!(p.settings().notice.volume, 25);
 
         // Enter and Space do nothing to it; the arrows elsewhere aren't used.
+        p.focus = Some(Id::Volume);
         assert!(previews(&p.key_down(VK_RETURN, Mods::default()).unwrap()).is_empty());
-        assert_eq!(p.settings().notice.volume, 15);
+        assert_eq!(p.settings().notice.volume, 25);
         p.focus = Some(Id::Select(Select::Notice));
         assert!(p.key_down(VK_RIGHT, Mods::default()).is_none());
-        assert_eq!(p.settings().notice.volume, 15);
+        assert_eq!(p.settings().notice.volume, 25);
     }
 
     #[test]
     fn the_volume_slider_reads_off_and_is_disabled_while_the_sound_is() {
         let text = Text::new().unwrap();
-        let label = |p: &Panel, s: &str| p.items.iter().any(|i| matches!(&i.kind, Kind::Label { text, .. } if text == s));
         let mut cfg = Config::default();
         let mut p = panel(cfg.clone());
         p.relayout(&text);
-        assert!(label(&p, "67%") && label(&p, "Chime volume"));
-        assert!(!label(&p, "Off"));
+        assert!(shows(&p, "67%") && shows(&p, "Chime volume"));
+        assert!(!shows(&p, "Off"));
         cfg.notice.volume = 0;
         p = panel(cfg.clone());
         p.relayout(&text);
-        assert!(label(&p, "Off"));
+        assert!(shows(&p, "Off"));
         assert!(p.items.iter().any(|i| i.id == Some(Id::Volume) && i.enabled));
 
         // `notice.sound = false`: dimmed, out of reach, and says why.
@@ -2763,7 +2893,7 @@ mod tests {
         let item = p.items.iter().find(|i| i.id == Some(Id::Volume)).unwrap();
         assert!(!item.enabled);
         assert!(matches!(item.kind, Kind::Slider { value: 40, dragging: false }));
-        assert!(label(&p, "Off") && label(&p, "Turned off in reverie.toml (notice.sound)"));
+        assert!(shows(&p, "Off") && shows(&p, "Turned off in reverie.toml (notice.sound)"));
         let r = item.rect;
         assert_eq!(p.hit(slider_x(r, 40), r.center_y()), None);
         p.mouse_down(slider_x(r, 90), r.center_y());

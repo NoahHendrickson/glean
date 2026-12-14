@@ -53,7 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 use super::format::Mods;
-use super::panel::{Effect, Panel};
+use super::panel::{Effect, Panel, Redraw};
 use super::render::{EndResult, Renderer};
 use super::theme::{self, PANEL_HEIGHT, PANEL_WIDTH};
 use super::thumbnails::Thumbnails;
@@ -586,9 +586,10 @@ impl Shared {
             WM_MOUSEMOVE => {
                 self.track_leave(hwnd);
                 let (x, y) = self.mouse_point(lparam);
-                let changed = self.panel.try_borrow_mut().map(|mut p| p.mouse_move(x, y)).unwrap_or(false);
-                if changed {
-                    self.invalidate();
+                match self.panel.try_borrow_mut().map(|mut p| p.mouse_move(x, y)) {
+                    Ok(Redraw::Layout) => self.relayout(),
+                    Ok(Redraw::Paint) => self.invalidate(),
+                    Ok(Redraw::None) | Err(_) => {}
                 }
                 LRESULT(0)
             }

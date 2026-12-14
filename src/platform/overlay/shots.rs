@@ -113,7 +113,7 @@ type Setup = fn(&mut Panel, &super::render::Text);
 fn chime_row(p: &mut Panel, text: &super::render::Text, volume: u8) {
     p.model.settings.notice.volume = volume;
     p.tab = Tab::Settings;
-    p.scroll[1] = f32::MAX;
+    p.scroll[Tab::Settings.index()] = f32::MAX;
     p.relayout(text);
 }
 
@@ -416,7 +416,6 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.mouse_down(x, y);
             let to = super::view::slider_x(rect_of(p, Id::Volume), 40);
             p.mouse_move(to, y);
-            p.relayout(t);
         }),
         ("settings-chime-off", |p, t| chime_row(p, t, 0)),
         ("settings-chime-max", |p, t| chime_row(p, t, 100)),
