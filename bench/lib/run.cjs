@@ -7,7 +7,7 @@
 //   2. the recorder: the same source while it records.
 // The recorder under test runs with its own settings and files (see
 // recorders.cjs), so the owner's settings, log and clips are untouched.
-// A glean that was already running is closed for the pass and started
+// A Reverie that was already running is closed for the pass and started
 // again afterwards.
 
 const { execFile, execFileSync, spawn } = require('node:child_process');
@@ -129,7 +129,7 @@ function prepare(options) {
     return {
         cacheDir, player, sceneFile: loaded.file, sceneData: loaded.scene, gpuIndex: options.gpu,
         profile: recorders.profileWith(options.overrides),
-        target: recorders.target(options.recorder, options.glean),
+        target: recorders.target(options.recorder, options.reverie),
         env: {
             machine: os.hostname(), os: `${os.type()} ${os.release()}`, cpu: os.cpus()[0].model.trim(), ramGiB: round(os.totalmem() / 2 ** 30, 1),
             gpu: gpu.name, driver: gpu.driver, display: info.display, ffmpeg: toolVersion('ffmpeg'), node: process.version,
@@ -200,15 +200,19 @@ async function takeOver(ctx, options, log, undo) {
         });
         await nvidia.setInstantReplay(false);
     };
+    // Reverie's old version holds the lock a Reverie under test needs, and
+    // is not closed and started again like the owner's Reverie.
     const gleans = recorders.runningGleans();
-    if (gleans.length && recorders.ownerRecording()) throw new Refusal('glean is recording right now. Stop the recording first.');
-    for (const glean of gleans) {
-        if (!glean.path) throw new Refusal(`A glean is running that this account can't start again afterwards (process ${glean.pid}; running as administrator?). Close it and run again.`);
-        log(`closing the running glean (process ${glean.pid}); its unsaved replay buffer is discarded`);
-        await recorders.closeGlean(ctx.player, glean.pid);
+    if (gleans.length) throw new Refusal(`glean, Reverie's old version, is running (process ${gleans[0].pid}). Quit it and run again.`);
+    const reveries = recorders.runningReveries();
+    if (reveries.length && recorders.ownerRecording()) throw new Refusal('Reverie is recording right now. Stop the recording first.');
+    for (const reverie of reveries) {
+        if (!reverie.path) throw new Refusal(`A Reverie is running that this account can't start again afterwards (process ${reverie.pid}; running as administrator?). Close it and run again.`);
+        log(`closing the running Reverie (process ${reverie.pid}); its unsaved replay buffer is discarded`);
+        await recorders.closeReverie(ctx.player, reverie.pid);
         undo.push(async () => {
-            const pid = await recorders.startGlean(glean.path);
-            log(`started ${glean.path} again (process ${pid})`);
+            const pid = await recorders.startReverie(reverie.path);
+            log(`started ${reverie.path} again (process ${pid})`);
         });
     }
     const idle = async () => {
@@ -245,7 +249,7 @@ async function restore(undo, log) {
 }
 
 // The recorder a run has started, so that an interrupted pass can stop it
-// before the owner's glean is started again.
+// before the owner's Reverie is started again.
 let running = null;
 
 // Runs `body` with the display and the encoder taken over, and hands the
@@ -253,9 +257,9 @@ let running = null;
 //
 // Ctrl+C, pressed once or more, stops the recorder under test and hands
 // the PC back before the benchmark exits. Pressed while the PC is being
-// taken over, it waits for the step under way, so that a glean being
+// taken over, it waits for the step under way, so that a Reverie being
 // closed is not left closed. The PC is handed back once, by whichever
-// path gets there first: two would start the owner's glean twice.
+// path gets there first: two would start the owner's Reverie twice.
 async function session(ctx, options, log, body) {
     const undo = [];
     let handingBack = null;

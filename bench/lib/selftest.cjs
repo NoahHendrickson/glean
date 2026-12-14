@@ -8,7 +8,7 @@
 // 80 ms, a missing tail is seen, a blurrier encode scores lower and is
 // flagged as a regression, the scene's hard stretch takes more bits than its
 // easy one and each is scored on its own, a clip that was never saved fails
-// the pass. With `--pipeline`, glean's own replay ring and MP4 writers then
+// the pass. With `--pipeline`, Reverie's own replay ring and MP4 writers then
 // handle the clean stream (tests/bench_pipeline.rs) and their output is
 // held to the same checks.
 //
@@ -22,7 +22,7 @@ const scene = require('./scene.cjs');
 const analyze = require('./analyze.cjs');
 const clip = require('./clip.cjs');
 const compare = require('./compare.cjs');
-const gleanlog = require('./gleanlog.cjs');
+const reverielog = require('./reverielog.cjs');
 const measure = require('./measure.cjs');
 const nvidia = require('./nvidia.cjs');
 const source = require('./source.cjs');
@@ -71,7 +71,7 @@ async function encode(file, sceneData, counters, { crf, delayMs = 0 }) {
 // A run folder as the live runner leaves it, for a source that presented
 // perfectly at 240 Hz for `seconds`. `expect` says which clips the
 // scenario asked for; by default, the ones it got.
-function fakeRun(dir, { seconds, events, clips, mode = 'glean', expect = clips }) {
+function fakeRun(dir, { seconds, events, clips, mode = 'reverie', expect = clips }) {
     fs.mkdirSync(dir, { recursive: true });
     const frequency = 10000000;
     const startQpc = 5000000000;
@@ -92,20 +92,20 @@ function fakeRun(dir, { seconds, events, clips, mode = 'glean', expect = clips }
         seconds: Array.from({ length: seconds - 1 }, (_, i) => ({ t: i + 1, presents: (i + 1) * SOURCE_HZ, fps: SOURCE_HZ, foreground: true, uncovered: true })),
     }));
     const gpu = [nvidia.HEADER];
-    const system = [measure.sampleHeader('glean')];
+    const system = [measure.sampleHeader('reverie')];
     for (let ms = 0; ms <= seconds * 1000; ms += 250) {
         gpu.push([startUtcMs + ms, 40, mode === 'off' ? 0 : 20, mode === 'off' ? 0 : 1, 120, 3000, 150, 50, 2700].join(','));
         system.push([startUtcMs + ms, 5, 20000, (ms / 1000) * 0.1, 200, 150, 4, 20, 0].join(','));
     }
     fs.writeFileSync(path.join(dir, 'nvidia.csv'), gpu.join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'samples.csv'), system.join('\n') + '\n');
-    fs.writeFileSync(path.join(dir, 'glean.log'), [
-        '2026-01-01 00:00:00 INFO  glean 9.9.9 starting',
+    fs.writeFileSync(path.join(dir, 'reverie.log'), [
+        '2026-01-01 00:00:00 INFO  Reverie 9.9.9 starting',
         '2026-01-01 00:00:01 INFO  starting encoder 2560x1440 @ 120 fps, 150 Mbps, AV1',
         '2026-01-01 00:01:00 INFO  health: video 7200 ticks (7200 new frames, 0 repeats, 0 late, 0 skips), 1 encoder starts, 0 pipeline restarts; audio 0 late buffers, 3 drift fixes, 0 captures lost; buffer on the SSD (1 MB file)',
     ].join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({
-        mode, recorder: mode === 'off' ? null : { name: 'glean' }, clips,
+        mode, recorder: mode === 'off' ? null : { name: 'reverie' }, clips,
         scenario: { name: 'selftest', expectFps: SOURCE_HZ, expectedStep: 2, save: Boolean(expect.replay), record: Boolean(expect.recording) },
     }));
     return dir;
@@ -129,8 +129,9 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.equal(scene.decodeMarkers(levels), null, 'a flipped marker bit must fail the checksum');
     log(`scene ${sha256.slice(0, 16)}... and marker round trip`);
 
-    // 1b. glean's log is read in every wording a glean has written. A run
-    // waits for the encoder line, so a wording it doesn't know stalls it.
+    // 1b. Reverie's log is read in every wording a Reverie (or glean, its
+    // name before 0.5.0) has written. A run waits for the encoder line, so
+    // a wording it doesn't know stalls it.
     const stamp = '2026-01-01 00:00:01 INFO  ';
     for (const [line, mbps, rateControl, asked = null] of [
         ['starting encoder 2560x1440 @ 120 fps, 150 Mbps, AV1', 150, null], // 0.4.3
@@ -141,13 +142,16 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
         ['started encoder 2560x1440 @ 120 fps, 150 Mbps ceiling, flat rate control (asked for quality 20), AV1', 150, 'flat', 'quality 20'],
         ['started encoder 2560x1440 @ 120 fps, 300 Mbps ceiling, flat rate control (asked for peak, average 150 Mbps), AV1', 300, 'flat', 'peak, average 150 Mbps'],
     ]) {
-        const read = gleanlog.parse(`${stamp}glean 9.9.9 starting\n${stamp}${line}\n`);
-        assert.ok(read.started, `glean's encoder line was not recognised: ${line}`);
+        const read = reverielog.parse(`${stamp}Reverie 9.9.9 starting\n${stamp}${line}\n`);
+        assert.ok(read.started, `Reverie's encoder line was not recognised: ${line}`);
+        assert.equal(read.version, '9.9.9');
         assert.deepEqual(read.encoder, { width: 2560, height: 1440, fps: 120, mbps, rateControl, asked, codec: 'AV1' });
         assert.equal(read.health, null, 'a log with no health line has no counters');
     }
-    const refused = "2026-01-01 00:00:01 ERROR settings: C:\\x\\glean.toml doesn't load (unknown field `quality`); moving it to C:\\x\\glean.toml.bad and using the defaults";
-    assert.ok(gleanlog.parse(refused + '\n').rejected, 'a settings file glean set aside must be noticed');
+    assert.equal(reverielog.parse(`${stamp}glean 0.4.7 starting\n`).version, '0.4.7', "glean's start line, before the rename");
+    const refused = "2026-01-01 00:00:01 ERROR settings: C:\\x\\reverie.toml doesn't load (unknown field `quality`); moving it to C:\\x\\reverie.toml.bad and using the defaults";
+    assert.ok(reverielog.parse(refused + '\n').rejected, 'a settings file Reverie set aside must be noticed');
+    assert.ok(reverielog.parse(`${stamp}not starting: glean is running\n`).failed, 'a Reverie that would not start next to glean must be noticed');
 
     // 2. The source builds with the compiler Windows ships, and draws the
     // same marker bits the analysis expects (the two are written twice,
@@ -273,9 +277,9 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.ok(failed.rows.some(row => row.key === 'selftest.replay.playable' && row.verdict === 'gate'), 'a missing replay breaks a hard limit');
     log('a clip that was never saved fails the pass');
 
-    // 8. glean's replay ring and MP4 writers, fed the clean stream.
+    // 8. Reverie's replay ring and MP4 writers, fed the clean stream.
     if (withPipeline) {
-        const out = path.join(workDir, 'glean');
+        const out = path.join(workDir, 'reverie');
         fs.mkdirSync(out);
         const cargo = spawnSync('cargo', ['test', '--locked', '--test', 'bench_pipeline', '--', '--ignored', '--nocapture'], {
             cwd: path.resolve(__dirname, '../..'), stdio: 'inherit',
@@ -302,24 +306,24 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
         assert.equal(p['smooth.repeatPct'], 0);
         assert.equal(p['smooth.onCadencePct'], 100);
         assert.equal(p['smooth.ptsIrregular'], 0);
-        near(p['smooth.tsErrorP99Ms'], 0, 0.05, 'glean replay timestamp error');
-        near(p['sync.lagMeanMs'], c['sync.lagMeanMs'], 2, 'glean replay audio lag against its source');
-        near(p['recording.lagMeanMs'], c['sync.lagMeanMs'], 2, 'glean recording audio lag against its source');
-        near(p['replay.tailGapMs'], 0, 200, 'glean replay keeps the newest footage');
+        near(p['smooth.tsErrorP99Ms'], 0, 0.05, 'Reverie replay timestamp error');
+        near(p['sync.lagMeanMs'], c['sync.lagMeanMs'], 2, 'Reverie replay audio lag against its source');
+        near(p['recording.lagMeanMs'], c['sync.lagMeanMs'], 2, 'Reverie recording audio lag against its source');
+        near(p['replay.tailGapMs'], 0, 200, 'Reverie replay keeps the newest footage');
         assert.ok(p['replay.durationS'] >= made.replaySeconds && p['replay.durationS'] <= made.replaySeconds + 1.05,
             `replay length ${p['replay.durationS']} s for a ${made.replaySeconds} s request`);
-        near(p['recording.startLatencyMs'], 0, 1, 'glean recording starts on the first frame it was given');
+        near(p['recording.startLatencyMs'], 0, 1, 'Reverie recording starts on the first frame it was given');
         // The recording was stopped with its sound still `audioLagMs` behind
-        // its picture, as a live stop is. glean ends a file where its sound
+        // its picture, as a live stop is. Reverie ends a file where its sound
         // ends, so that much video, and no more, is cut.
         assert.ok(p['recording.endGapMs'] >= made.audioLagMs - 30 && p['recording.endGapMs'] <= made.audioLagMs + 10,
-            `glean recording ends ${p['recording.endGapMs']} ms before its last frame; its sound was ${made.audioLagMs} ms behind`);
-        near(p['recording.audioMinusVideoMs'], 0, 25, 'glean recording: sound and picture end together');
+            `Reverie recording ends ${p['recording.endGapMs']} ms before its last frame; its sound was ${made.audioLagMs} ms behind`);
+        near(p['recording.audioMinusVideoMs'], 0, 25, 'Reverie recording: sound and picture end together');
         // The muxer must not touch the picture: the same frames score the
         // same. The replay is the clip's end, so the frames both have in
         // full are the hard stretch's.
-        near(p['hard.psnrY'], c['hard.psnrY'], 0.05, 'glean replay PSNR against its source');
-        log(`glean pipeline: replay ${p['replay.durationS']} s, audio lag ${p['sync.lagMeanMs']} ms, PSNR ${p['quality.psnrY']} dB`);
+        near(p['hard.psnrY'], c['hard.psnrY'], 0.05, 'Reverie replay PSNR against its source');
+        log(`Reverie pipeline: replay ${p['replay.durationS']} s, audio lag ${p['sync.lagMeanMs']} ms, PSNR ${p['quality.psnrY']} dB`);
     }
 
     if (!keep) fs.rmSync(workDir, { recursive: true, force: true });

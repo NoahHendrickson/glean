@@ -124,7 +124,7 @@ function agent(tool, args) {
                 else reject(new Error(`NVIDIA app: ${text}`));
             }
         });
-        send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'glean-bench', version: '1.0' } }, 1);
+        send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'reverie-bench', version: '1.0' } }, 1);
     });
 }
 

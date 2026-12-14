@@ -77,7 +77,7 @@ static partial class Program
         bool attach = Number(options, "attach", 1) != 0;
         int hold = Number(options, "hold-ms", 600);
         string before = Describe(Native.GetForegroundWindow());
-        IntPtr window = CreatePopup("glean bench - foreground check", 60, 60, 420, 120);
+        IntPtr window = CreatePopup("Reverie bench - foreground check", 60, 60, 420, 120);
         Native.ShowWindow(window, 5);
         bool took = TakeForeground(window, attach);
         Pump(hold, null);
