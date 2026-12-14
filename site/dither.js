@@ -32,8 +32,8 @@
   // Ramp from shadow to light (null is the page showing through: deep blue half-light,
   // orange, cream) and the loose specks scattered through the shadows
   var pal = {
-    ramp: [null, '#082a66', '#f08c2c', '#f6e7cc'],
-    specks: ['#082a66', '#082a66', '#082a66', '#55c25a', '#c45ad6', '#f6e7cc']
+    ramp: [null, '#0f4596', '#f08c2c', '#f6e7cc'],
+    specks: ['#0f4596', '#0f4596', '#0f4596', '#55c25a', '#c45ad6', '#f6e7cc']
   };
 
   function rgba(hex) {
