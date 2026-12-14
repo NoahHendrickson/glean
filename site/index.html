@@ -30,8 +30,6 @@
         if (!w || !h) return;
         var s = Math.min(w / 2560, h / 1440, 1.5);
         root.style.setProperty('--s', String(s));
-        root.style.setProperty('--g', String(Math.max(0, (w / s - 2560) / 2)));
-        root.style.setProperty('--v', String(Math.max(0, (h / s - 1440) / 2)));
       }
       fit();
       window.addEventListener('resize', fit);
@@ -39,23 +37,6 @@
       // Hold the entrance until the fonts and the portrait are ready, so the first
       // heavy paint and the font swap happen before anything moves. dither.js is
       // deferred, so it has set portraitReady by DOMContentLoaded.
-      // On wide windows the page does not scroll; the write-up's card does. A wheel turned
-      // anywhere else on the page moves the card, and the card takes the keyboard only
-      // while it has something to scroll.
-      document.addEventListener('DOMContentLoaded', function () {
-        var card = document.querySelector('.shot');
-        if (!card) return;
-        function scrolls() { return card.scrollHeight > card.clientHeight + 1; }
-        function mark() { if (scrolls()) card.tabIndex = 0; else card.removeAttribute('tabindex'); }
-        mark();
-        window.addEventListener('resize', mark);
-        window.addEventListener('wheel', function (e) {
-          if (e.ctrlKey || root.classList.contains('rv-open') || card.contains(e.target) || !scrolls()) return;
-          var s = parseFloat(root.style.getPropertyValue('--s')) || 1;
-          card.scrollTop += (e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY) / s;
-        }, { passive: true });
-      });
-
       root.classList.add('hold');
       function go() { requestAnimationFrame(function () { root.classList.remove('hold'); }); }
       var timer = setTimeout(go, 1500);
@@ -69,49 +50,59 @@
   </script>
 </head>
 <body>
-  <main class="hero">
-    <div class="stage">
-      <div class="copy">
-        <h1 class="lockup">
-          <img src="img/mark.svg" width="95" height="50" alt="">
-          <span>Reverie</span>
-        </h1>
+  <main>
+    <section class="hero">
+      <div class="stage">
+        <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
+        <noscript><img class="portrait" src="img/portrait.svg" width="730" height="1200" alt=""></noscript>
 
-        <p class="pitch">
-          <span>Lightweight, high quality</span>
-          <span>recording and instant replay</span>
-          <span>for Nvidia GPUs</span>
-        </p>
+        <div class="copy">
+          <h1 class="lockup">
+            <img src="img/mark.svg" width="95" height="50" alt="">
+            <span>Reverie</span>
+          </h1>
 
-        <div class="get">
-          <a class="download" href="https://github.com/NoahHendrickson/reverie/releases/latest/download/reverie.exe">
-            <svg aria-hidden="true" viewBox="0 0 24 24" width="28" height="28">
-              <path d="M2.5 2.5h9v9h-9zM12.5 2.5h9v9h-9zM2.5 12.5h9v9h-9zM12.5 12.5h9v9h-9z" fill="currentColor"/>
-            </svg>
-            Download for Windows
-          </a>
-          <p class="meta">
-            <span>Windows 10 and 11 <span aria-hidden="true">&middot;</span> NVIDIA GPU</span>
-            <a href="https://github.com/NoahHendrickson/reverie/releases">All releases on GitHub</a>
+          <p class="pitch">
+            <span>Lightweight, high quality</span>
+            <span>recording and instant replay</span>
+            <span>for Nvidia GPUs</span>
           </p>
-          <!-- Opens a working copy of the overlay panel over the page (overlay.js) -->
-          <button class="try" type="button" aria-haspopup="dialog">
-            <span class="try-keys">Press <span class="try-caps"><kbd>Alt</kbd> + <kbd>O</kbd></span> to try the overlay</span>
-            <span class="try-touch">Tap to try the overlay</span>
-          </button>
+
+          <div class="get">
+            <a class="download" href="https://github.com/NoahHendrickson/reverie/releases/latest/download/reverie.exe">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="28" height="28">
+                <path d="M2.5 2.5h9v9h-9zM12.5 2.5h9v9h-9zM2.5 12.5h9v9h-9zM12.5 12.5h9v9h-9z" fill="currentColor"/>
+              </svg>
+              Download for Windows
+            </a>
+            <p class="meta">
+              <span>Windows 10 and 11 <span aria-hidden="true">&middot;</span> NVIDIA GPU</span>
+              <a href="https://github.com/NoahHendrickson/reverie/releases">All releases on GitHub</a>
+            </p>
+            <!-- Opens a working copy of the overlay panel over the page (overlay.js) -->
+            <button class="try" type="button" aria-haspopup="dialog">
+              <span class="try-keys">Press <span class="try-caps"><kbd>Alt</kbd> + <kbd>O</kbd></span> to try the overlay</span>
+              <span class="try-touch">Tap to try the overlay</span>
+            </button>
+          </div>
         </div>
       </div>
 
-      <div class="scene">
-      <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
-      <noscript><img class="portrait" src="img/portrait.svg" width="730" height="1200" alt=""></noscript>
-      <!-- What recording costs, Reverie beside Instant Replay, from the project's own
-           benchmark (bench/, the pace240 scene): the cmp-glean and cmp-nvidia runs of
-           13 December 2026. On wide windows this card scrolls on its own if it has to;
-           stacked, it is part of the page. -->
-      <div class="shot" role="region" aria-label="Reverie measured against NVIDIA Instant Replay">
-      <article class="writeup">
-        <h2>Measured against NVIDIA Instant Replay</h2>
+      <!-- The first screen fills the window, so this says there is more below -->
+      <a class="more" href="#measured">
+        Measured against NVIDIA Instant Replay
+        <svg aria-hidden="true" viewBox="0 0 7 4" width="14" height="8" shape-rendering="crispEdges">
+          <path d="M0 0h1v1H0zM1 1h1v1H1zM2 2h1v1H2zM3 3h1v1H3zM4 2h1v1H4zM5 1h1v1H5zM6 0h1v1H6z" fill="currentColor"/>
+        </svg>
+      </a>
+    </section>
+
+    <!-- What recording costs, Reverie beside Instant Replay, from the project's own
+         benchmark (bench/, the pace240 scene): the cmp-glean and cmp-nvidia runs of
+         13 December 2026. -->
+    <section class="measured" id="measured" aria-labelledby="measured-title">
+      <div class="measured-in">
+        <h2 id="measured-title">Measured against NVIDIA Instant Replay</h2>
         <table class="versus">
           <thead>
             <tr><th scope="col">What recording costs</th><th scope="col">Reverie</th><th scope="col">Instant Replay</th></tr>
@@ -129,10 +120,8 @@
         <p class="notes">One PC, 13 December 2026: RTX 5090, 2560x1440, a 240 fps test scene, both recording AV1 at 120 fps and 150 Mbps. Averages of three Reverie runs (version 0.4.5) and two Instant Replay runs. Points are percentage points over the same scene with recording off.</p>
         <p class="notes">Good to know: SDR only, no HDR. Works with borderless and modern fullscreen games, not legacy exclusive fullscreen. NVIDIA driver 570 or newer.</p>
         <p class="legal">Reverie is an independent project and is not affiliated with, endorsed by, or sponsored by NVIDIA Corporation. NVIDIA and GeForce are trademarks or registered trademarks of NVIDIA Corporation.</p>
-      </article>
       </div>
-      </div>
-    </div>
+    </section>
   </main>
 </body>
 </html>
