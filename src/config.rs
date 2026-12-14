@@ -7,6 +7,8 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::media::{AudioStream, VideoCodec};
+use crate::hotkey::{Hotkey, Key};
+use crate::max_bitrate::Running;
 use crate::rate_control::{RateControl, is_default_mode};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -31,9 +33,16 @@ pub struct VideoConfig {
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
-    /// The maximum bitrate in megabits per second: every rate-control mode
-    /// is capped by it.
-    pub bitrate_mbps: u32,
+    /// The maximum bitrate in megabits per second, the ceiling every
+    /// rate-control mode stays under; unset (the default) is Auto, which
+    /// picks it from the capture's resolution and `fps`. Only
+    /// `Config::max_mbps` turns this into a number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mbps: Option<u32>,
+    /// The maximum of 0.4.6 and earlier: read, never written
+    /// (`VideoConfig::carry_over_retired_max`).
+    #[serde(rename = "bitrate_mbps", skip_serializing)]
+    pub(crate) retired_bitrate_mbps: Option<toml::Value>,
     /// How the bitrate follows the picture: "quality" (the default), or
     /// "flat" or "peak", set by hand. See `RateControl`.
     #[serde(skip_serializing_if = "is_default_mode")]
@@ -44,7 +53,7 @@ pub struct VideoConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<u32>,
     /// The average for `rate_control = "peak"`, in Mbps. Unset means half
-    /// the ceiling; above `bitrate_mbps` it runs at the ceiling, and keeps
+    /// the ceiling; above the maximum it runs at the ceiling, and keeps
     /// what was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub average_mbps: Option<u32>,
@@ -298,7 +307,8 @@ impl Default for VideoConfig {
         Self {
             codec: "av1".into(),
             fps: 120,
-            bitrate_mbps: 120,
+            max_mbps: None,
+            retired_bitrate_mbps: None,
             rate_control: RateControl::QUALITY.into(),
             quality: None,
             average_mbps: None,
@@ -379,6 +389,7 @@ impl Config {
         // Any case reads ("Flat"); saved lower-case, so "Quality" is the
         // default and isn't written back.
         cfg.video.rate_control.make_ascii_lowercase();
+        cfg.video.carry_over_retired_max()?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -392,10 +403,8 @@ impl Config {
         if !(1..=360).contains(&self.video.fps) {
             bail!("video.fps must be 1-360, got {}", self.video.fps);
         }
-        if !(1..=1000).contains(&self.video.bitrate_mbps) {
-            bail!("video.bitrate_mbps must be 1-1000, got {}", self.video.bitrate_mbps);
-        }
-        self.rate_control()?;
+        self.video.check_max()?;
+        self.rate_control(self.max_mbps(None))?;
         if !(5..=1800).contains(&self.replay.seconds) {
             bail!("replay.seconds must be 5-1800, got {}", self.replay.seconds);
         }
@@ -437,16 +446,20 @@ impl Config {
     }
 
     /// Whether going from these settings to `new` means restarting capture
-    /// (and clearing the replay buffer). The update, notice, overlay,
-    /// hotkey and clips folder settings change without a restart.
-    pub fn needs_capture_restart(&self, new: &Config) -> bool {
+    /// (and clearing the replay buffer), for capture running as `running`
+    /// (None while it doesn't run). The update, notice, overlay, hotkey and
+    /// clips folder settings change without a restart, and so does a
+    /// maximum or rate control capture already runs with (`encoder_changes`).
+    pub fn needs_capture_restart(&self, new: &Config, running: Option<Running>) -> bool {
         // The capture threads never read these: hotkeys are registered by
         // the tray, and the clips folder is only used when a file is saved.
-        // The encoder reads the rate control as resolved, so numbers its
-        // mode doesn't use, or that resolve the same, don't count.
+        // The encoder and the buffer read the maximum and the rate control
+        // as resolved, so numbers its mode doesn't use, or that resolve the
+        // same (Auto or a fixed maximum of the same number), don't count.
         let v = &self.video;
         let same_otherwise = Config {
             video: VideoConfig {
+                max_mbps: v.max_mbps,
                 rate_control: v.rate_control.clone(),
                 quality: v.quality,
                 average_mbps: v.average_mbps,
@@ -459,7 +472,7 @@ impl Config {
             output: self.output.clone(),
             ..new.clone()
         };
-        same_otherwise != *self || self.rate_control().ok() != new.rate_control().ok()
+        same_otherwise != *self || self.encoder_changes(new, running)
     }
 
     /// These settings with the capture threads' part (video, replay buffer,
@@ -476,12 +489,6 @@ impl Config {
             "h264" | "avc" => bail!("video.codec = \"h264\" is not supported; use \"av1\" or \"hevc\""),
             other => bail!("unknown video.codec {other:?}"),
         }
-    }
-
-    /// `video.rate_control` with its numbers, checked against the codec
-    /// and the ceiling (`RateControl::resolve`).
-    pub fn rate_control(&self) -> Result<RateControl> {
-        RateControl::resolve(&self.video, self.codec()?)
     }
 
     pub fn storage(&self) -> Result<ReplayStorage> {
@@ -534,108 +541,63 @@ impl Config {
         self.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT).streams()
     }
 
-    /// Bytes per second the buffer takes: the video bitrate plus one AAC
+    // The buffer sizes below all take `max_mbps`, the maximum as resolved by
+    // `max_mbps` for the capture the buffer is for.
+
+    /// Bytes per second the buffer takes: the maximum bitrate plus one AAC
     /// track at ~192 kbps per audio stream kept (the clip layout's).
-    fn buffer_bytes_per_second(&self) -> u64 {
-        (self.video.bitrate_mbps as u64 * 1_000_000 + self.clip_streams().len() as u64 * 192_000) / 8
+    fn buffer_bytes_per_second(&self, max_mbps: u32) -> u64 {
+        (max_mbps as u64 * 1_000_000 + self.clip_streams().len() as u64 * 192_000) / 8
     }
 
     /// Estimated bytes the replay buffer holds at these settings, in MB.
-    pub fn estimated_buffer_mb(&self) -> u64 {
-        self.buffer_bytes_per_second() * self.replay.seconds as u64 / 1_000_000
+    pub fn estimated_buffer_mb(&self, max_mbps: u32) -> u64 {
+        self.buffer_bytes_per_second(max_mbps) * self.replay.seconds as u64 / 1_000_000
     }
 
     /// The RAM the replay buffer may use, in MB, on a PC with
     /// `system_ram_mb` of memory. Automatic mode allows 1.25x the estimate:
-    /// every rate-control mode is capped at the bitrate setting (a single
+    /// every rate-control mode is capped at the maximum bitrate (a single
     /// second ran up to 15% over in one GPU's tests), so the margin mainly
     /// covers the extra keyframe interval the buffer keeps and audio. If a
     /// burst ever outruns it, the ring evicts its oldest GOPs early: less
     /// history, nothing corrupted. Never more than half
     /// of the PC's RAM, so a long buffer can't starve games of memory.
-    pub fn buffer_ram_limit_mb(&self, system_ram_mb: u64) -> u64 {
+    pub fn buffer_ram_limit_mb(&self, system_ram_mb: u64, max_mbps: u32) -> u64 {
         let wanted = match self.replay.max_ram_mb {
-            0 => self.auto_buffer_mb(),
+            0 => self.auto_buffer_mb(max_mbps),
             mb => mb as u64,
         };
         wanted.min((system_ram_mb / 2).max(64))
     }
 
     /// The automatic buffer size: 1.25x the estimate plus 64 MB.
-    fn auto_buffer_mb(&self) -> u64 {
-        self.estimated_buffer_mb() * 5 / 4 + 64
+    fn auto_buffer_mb(&self, max_mbps: u32) -> u64 {
+        self.estimated_buffer_mb(max_mbps) * 5 / 4 + 64
     }
 
     /// Size of the SSD buffer file, in MB: the automatic RAM formula
     /// without the half-of-RAM cap (disk space is checked separately, when
     /// the file is created). `max_ram_mb` doesn't apply; it sizes the RAM
     /// buffer only.
-    pub fn disk_buffer_mb(&self) -> u64 {
-        self.auto_buffer_mb()
+    pub fn disk_buffer_mb(&self, max_mbps: u32) -> u64 {
+        self.auto_buffer_mb(max_mbps)
     }
 
     /// The buffer's size limit for the chosen storage, in MB.
-    pub fn buffer_limit_mb(&self, system_ram_mb: u64) -> u64 {
+    pub fn buffer_limit_mb(&self, system_ram_mb: u64, max_mbps: u32) -> u64 {
         match self.storage() {
-            Ok(ReplayStorage::Disk) => self.disk_buffer_mb(),
-            _ => self.buffer_ram_limit_mb(system_ram_mb),
+            Ok(ReplayStorage::Disk) => self.disk_buffer_mb(max_mbps),
+            _ => self.buffer_ram_limit_mb(system_ram_mb, max_mbps),
         }
     }
 
     /// Seconds of replay that fit in the buffer limit for the chosen
-    /// storage at the average bitrate: `replay.seconds`, or less if the
+    /// storage at the maximum bitrate: `replay.seconds`, or less if the
     /// limit cuts it short (only the RAM limit can).
-    pub fn effective_replay_seconds(&self, system_ram_mb: u64) -> u32 {
-        let fits = self.buffer_limit_mb(system_ram_mb) * 1_000_000 / self.buffer_bytes_per_second().max(1);
+    pub fn effective_replay_seconds(&self, system_ram_mb: u64, max_mbps: u32) -> u32 {
+        let fits = self.buffer_limit_mb(system_ram_mb, max_mbps) * 1_000_000 / self.buffer_bytes_per_second(max_mbps).max(1);
         fits.min(self.replay.seconds as u64) as u32
-    }
-}
-
-/// A parsed hotkey, independent of the platform's key codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hotkey {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub win: bool,
-    pub key: Key,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    /// F1-F24.
-    F(u8),
-    /// A-Z or 0-9, uppercase.
-    Char(char),
-    PrintScreen,
-    Insert,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-}
-
-impl Hotkey {
-    pub fn parse(s: &str) -> Result<Self> {
-        let mut hk = Hotkey { ctrl: false, alt: false, shift: false, win: false, key: Key::F(10) };
-        let mut key = None;
-        for part in s.split('+').map(|p| p.trim()) {
-            match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => hk.ctrl = true,
-                "alt" => hk.alt = true,
-                "shift" => hk.shift = true,
-                "win" | "super" => hk.win = true,
-                other => {
-                    if key.is_some() {
-                        bail!("hotkey {s:?} has more than one key");
-                    }
-                    key = Some(parse_key(other).with_context(|| format!("hotkey {s:?}"))?);
-                }
-            }
-        }
-        let Some(key) = key else { bail!("hotkey {s:?} has no key") };
-        hk.key = key;
-        Ok(hk)
     }
 }
 
@@ -647,27 +609,6 @@ fn folder_is_absolute(folder: &str) -> bool {
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
         || f.starts_with("\\\\")
         || (f.starts_with('%') && f[1..].contains('%'))
-}
-
-fn parse_key(k: &str) -> Result<Key> {
-    if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
-        && (1..=24).contains(&n) {
-            return Ok(Key::F(n));
-        }
-    let mut chars = k.chars();
-    if let (Some(c), None) = (chars.next(), chars.next())
-        && c.is_ascii_alphanumeric() {
-            return Ok(Key::Char(c.to_ascii_uppercase()));
-        }
-    Ok(match k {
-        "printscreen" | "prtsc" => Key::PrintScreen,
-        "insert" | "ins" => Key::Insert,
-        "home" => Key::Home,
-        "end" => Key::End,
-        "pageup" | "pgup" => Key::PageUp,
-        "pagedown" | "pgdn" => Key::PageDown,
-        _ => bail!("unknown key {k:?}"),
-    })
 }
 
 #[cfg(test)]
@@ -685,22 +626,23 @@ mod tests {
 
     #[test]
     fn replay_length_sizes_the_ram_limit() {
-        let mut cfg = Config::default(); // 120 Mbps
+        let mut cfg = Config::default();
+        let max = 120;
         cfg.replay.seconds = 120;
         cfg.replay.storage = "memory".into();
         // 64 GB PC: the auto limit covers the full length with VBR headroom.
-        assert_eq!(cfg.buffer_ram_limit_mb(65_536), cfg.estimated_buffer_mb() * 5 / 4 + 64);
-        assert_eq!(cfg.effective_replay_seconds(65_536), 120);
+        assert_eq!(cfg.buffer_ram_limit_mb(65_536, max), cfg.estimated_buffer_mb(max) * 5 / 4 + 64);
+        assert_eq!(cfg.effective_replay_seconds(65_536, max), 120);
         // 20 minutes needs ~18 GB; on a 16 GB PC it is capped at 8 GB.
         cfg.replay.seconds = 1200;
-        assert_eq!(cfg.buffer_ram_limit_mb(16_384), 8192);
-        let fits = cfg.effective_replay_seconds(16_384);
+        assert_eq!(cfg.buffer_ram_limit_mb(16_384, max), 8192);
+        let fits = cfg.effective_replay_seconds(16_384, max);
         assert!((500..600).contains(&fits), "{fits}");
         // An explicit cap wins, but still never above half the RAM.
         cfg.replay.max_ram_mb = 2048;
-        assert_eq!(cfg.buffer_ram_limit_mb(65_536), 2048);
+        assert_eq!(cfg.buffer_ram_limit_mb(65_536, max), 2048);
         cfg.replay.max_ram_mb = 60_000;
-        assert_eq!(cfg.buffer_ram_limit_mb(65_536), 32_768);
+        assert_eq!(cfg.buffer_ram_limit_mb(65_536, max), 32_768);
         cfg.replay.max_ram_mb = 32;
         assert!(cfg.validate().is_err());
         cfg.replay.max_ram_mb = 0;
@@ -724,25 +666,26 @@ mod tests {
         assert_eq!(ReplayStorage::Memory.as_str(), "memory");
         assert_eq!(ReplayStorage::Disk.as_str(), "disk");
         // Changing it restarts capture (and so clears the buffer).
-        assert!(cfg.needs_capture_restart(&mem));
+        assert!(cfg.needs_capture_restart(&mem, None));
     }
 
     #[test]
     fn disk_buffer_size() {
-        let mut cfg = Config::default(); // 120 Mbps
+        let mut cfg = Config::default();
+        let max = 120;
         cfg.replay.seconds = 120; // ~1.8 GB of data
         // Same formula as the automatic RAM limit...
-        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 5 / 4 + 64);
+        assert_eq!(cfg.disk_buffer_mb(max), cfg.estimated_buffer_mb(max) * 5 / 4 + 64);
         // ...but never capped by the PC's RAM, and max_ram_mb doesn't apply.
         cfg.replay.seconds = 1200;
         cfg.replay.max_ram_mb = 2048;
-        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 5 / 4 + 64);
-        assert_eq!(cfg.buffer_limit_mb(16_384), cfg.disk_buffer_mb());
-        assert_eq!(cfg.effective_replay_seconds(16_384), 1200);
+        assert_eq!(cfg.disk_buffer_mb(max), cfg.estimated_buffer_mb(max) * 5 / 4 + 64);
+        assert_eq!(cfg.buffer_limit_mb(16_384, max), cfg.disk_buffer_mb(max));
+        assert_eq!(cfg.effective_replay_seconds(16_384, max), 1200);
         // In memory mode the RAM limit still cuts a long buffer short.
         cfg.replay.storage = "memory".into();
-        assert_eq!(cfg.buffer_limit_mb(16_384), 2048);
-        assert!(cfg.effective_replay_seconds(16_384) < 1200);
+        assert_eq!(cfg.buffer_limit_mb(16_384, max), 2048);
+        assert!(cfg.effective_replay_seconds(16_384, max) < 1200);
     }
 
     #[test]
@@ -763,8 +706,8 @@ mod tests {
 
     #[test]
     fn partial_file_fills_defaults() {
-        let cfg = Config::from_toml("[video]\nbitrate_mbps = 200\n").unwrap();
-        assert_eq!(cfg.video.bitrate_mbps, 200);
+        let cfg = Config::from_toml("[video]\nmax_mbps = 200\n").unwrap();
+        assert_eq!(cfg.video.max_mbps, Some(200));
         assert_eq!(cfg.video.fps, 120);
         assert_eq!(cfg.video.codec, "av1");
         assert_eq!(cfg.replay.seconds, 60);
@@ -810,11 +753,11 @@ mod tests {
 
         // Turning checks on or off doesn't restart capture; anything else does.
         let base = Config::default();
-        assert!(!base.needs_capture_restart(&base));
-        assert!(!base.needs_capture_restart(&off));
+        assert!(!base.needs_capture_restart(&base, None));
+        assert!(!base.needs_capture_restart(&off, None));
         let mut faster = off.clone();
         faster.video.fps = 60;
-        assert!(base.needs_capture_restart(&faster));
+        assert!(base.needs_capture_restart(&faster, None));
         // Hand-edited files follow the overlay's hotkey rules, and the clips
         // folder must be a full path.
         for (key, ok) in [("S", false), ("5", false), ("Alt+F4", false), ("F10", true), ("Alt+S", true), ("Ctrl+Alt+F4", true)] {
@@ -837,9 +780,9 @@ mod tests {
         let mut moved = base.clone();
         moved.hotkeys.save_clip = "Alt+F9".into();
         moved.output.folder = "D:\\Clips".into();
-        assert!(!base.needs_capture_restart(&moved));
+        assert!(!base.needs_capture_restart(&moved, None));
         moved.audio.mic_device = "{0.0.1.00000000}.{mic}".into();
-        assert!(base.needs_capture_restart(&moved));
+        assert!(base.needs_capture_restart(&moved, None));
     }
 
     #[test]
@@ -852,7 +795,7 @@ mod tests {
         assert_eq!(Config::from_toml(&top.to_toml()).unwrap(), top);
         assert!(Config::from_toml("[notice]\ncorner = \"middle\"\n").is_err());
         // Moving the card doesn't restart capture.
-        assert!(!Config::default().needs_capture_restart(&top));
+        assert!(!Config::default().needs_capture_restart(&top, None));
     }
 
     #[test]
@@ -864,27 +807,14 @@ mod tests {
         assert_eq!(focused.overlay_monitor().unwrap(), OverlayMonitor::Focused);
         assert_eq!(Config::from_toml(&focused.to_toml()).unwrap(), focused);
         assert!(Config::from_toml("[overlay]\nmonitor = \"second\"\n").is_err());
-        assert!(!Config::default().needs_capture_restart(&focused));
+        assert!(!Config::default().needs_capture_restart(&focused, None));
     }
 
     #[test]
     fn buffer_estimate() {
         // 120 Mbps for the default minute is 0.9 GB of video.
-        let mb = Config::default().estimated_buffer_mb();
+        let mb = Config::default().estimated_buffer_mb(120);
         assert!((900..910).contains(&mb), "{mb}");
-    }
-
-    #[test]
-    fn parses_hotkeys() {
-        let hk = Hotkey::parse("Alt+F10").unwrap();
-        assert!(hk.alt && !hk.ctrl && !hk.shift && !hk.win);
-        assert_eq!(hk.key, Key::F(10));
-        let hk = Hotkey::parse("ctrl + shift + s").unwrap();
-        assert!(hk.ctrl && hk.shift);
-        assert_eq!(hk.key, Key::Char('S'));
-        assert_eq!(Hotkey::parse("PrtSc").unwrap().key, Key::PrintScreen);
-        assert!(Hotkey::parse("Alt+F10+F11").is_err());
-        assert!(Hotkey::parse("Alt+F25").is_err());
     }
 
     #[test]
@@ -948,10 +878,10 @@ mod tests {
         // recording's own tracks are never buffered.
         let one = Config::default();
         let solo = Config::from_toml("[audio]\nrecording_tracks = \"one\"\n").unwrap();
-        assert_eq!(one.buffer_bytes_per_second(), solo.buffer_bytes_per_second());
+        assert_eq!(one.buffer_bytes_per_second(300), solo.buffer_bytes_per_second(300));
         let four = Config::from_toml("[audio]\nclip_tracks = \"mix_separate\"\n").unwrap();
-        assert_eq!(four.buffer_bytes_per_second(), one.buffer_bytes_per_second() + 3 * 192_000 / 8);
-        assert!(four.estimated_buffer_mb() > one.estimated_buffer_mb());
+        assert_eq!(four.buffer_bytes_per_second(300), one.buffer_bytes_per_second(300) + 3 * 192_000 / 8);
+        assert!(four.estimated_buffer_mb(300) > one.estimated_buffer_mb(300));
     }
 
     #[test]
@@ -982,13 +912,13 @@ mod tests {
     fn capture_part_can_wait() {
         let running = Config::default();
         let mut new = running.clone();
-        new.video.bitrate_mbps += 10;
+        new.video.max_mbps = Some(130);
         new.replay.seconds = 90;
         new.hotkeys.save_clip = "Alt+F11".into();
         new.notice.sound = false;
-        assert!(running.needs_capture_restart(&new));
+        assert!(running.needs_capture_restart(&new, None));
         let now = new.with_capture_of(&running);
-        assert!(!running.needs_capture_restart(&now));
+        assert!(!running.needs_capture_restart(&now, None));
         assert_eq!(now.video, running.video);
         assert_eq!(now.replay, running.replay);
         assert_eq!(now.hotkeys, new.hotkeys);

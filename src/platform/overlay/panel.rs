@@ -14,12 +14,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
+use crate::config::{Config, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
+use crate::hotkey::Hotkey;
 use crate::media::VideoCodec;
 use crate::rate_control::{QualityOption, RateControl};
 use crate::update::Tone;
 
-use super::format::{self, Mods};
+use super::feedback_form::{FeedbackForm, Part};
+use super::format::{
+    self, Mods, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_RETURN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+};
 use super::render::Text;
 use super::view::{Item, Kind};
 use super::{Action, Model};
@@ -38,8 +42,8 @@ const INSTALL_ARM_DELAY: Duration = Duration::from_millis(500);
 /// own refresh, so the model can lag a tick; if it still disagrees after
 /// this, the change failed and the model wins.
 const AUTOSTART_WAIT: Duration = Duration::from_secs(1);
-/// Settings save this long after the last change, so a few clicks on the
-/// bitrate stepper restart capture once, not once per click.
+/// Settings save this long after the last change, so a few quick changes
+/// restart capture once, not once per change.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 /// How long "Saved" stays in the footer.
 const SAVED_FOR: Duration = Duration::from_secs(4);
@@ -51,24 +55,12 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const WHEEL_STEP: f32 = 48.0;
 
 pub const FPS_CHOICES: [u32; 4] = [60, 120, 144, 240];
-/// (min, max, step) in Mbps.
-pub const BITRATE_RANGE: (u32, u32, u32) = (20, 400, 10);
+/// The fixed maximum bitrates offered, in Mbps, after Auto.
+pub const MAX_CHOICES: [u32; 5] = [100, 150, 200, 300, 400];
 /// What `Config::validate` accepts for `replay.seconds`.
 pub const LENGTH_RANGE: (u32, u32) = (5, 1800);
 /// The replay length field holds at most this many characters.
 const LENGTH_MAX_CHARS: usize = 12;
-
-const VK_BACK: u16 = 0x08;
-const VK_TAB: u16 = 0x09;
-const VK_RETURN: u16 = 0x0D;
-const VK_ESCAPE: u16 = 0x1B;
-const VK_SPACE: u16 = 0x20;
-const VK_END: u16 = 0x23;
-const VK_HOME: u16 = 0x24;
-const VK_UP: u16 = 0x26;
-pub(super) const VK_DOWN: u16 = 0x28;
-const VK_SNAPSHOT: u16 = 0x2C;
-const VK_F4: u16 = 0x73;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -179,6 +171,8 @@ pub enum Select {
     Menu,
     /// High or Ultra (`QualityOption`).
     Quality,
+    /// The maximum bitrate: Auto, or a fixed number (`max_choices`).
+    MaxBitrate,
     /// The frame rate.
     Fps,
     /// AV1 or HEVC.
@@ -320,8 +314,6 @@ pub enum Id {
     Card(usize),
     Reveal(usize),
     Delete(usize),
-    BitrateDown,
-    BitrateUp,
     /// The replay length's - and + (see `step_length`).
     LengthDown,
     LengthUp,
@@ -330,8 +322,9 @@ pub enum Id {
     /// The info button beside the replay buffer: hovering or focusing it
     /// shows what the running buffer is doing.
     BufferInfo,
-    /// The info button beside High or Ultra: hovering or focusing it says
-    /// what each does and about how big clips get.
+    /// The info button at the end of the Quality row: hovering or focusing
+    /// it says what High and Ultra do, about how big clips get, and what
+    /// Auto does.
     QualityInfo,
     /// A dropdown's button.
     Select(Select),
@@ -342,6 +335,10 @@ pub enum Id {
     /// "Update to X.Y.Z" in the header, once an update is known: installs
     /// it, like the menu's updates row.
     UpdateLink,
+    /// The bug button in the header, which opens the feedback form.
+    Feedback,
+    /// A control in the feedback form (`feedback_form.rs`).
+    Form(Part),
 }
 
 impl Id {
@@ -359,6 +356,11 @@ pub enum Effect {
     Send(Action),
     PickFolder,
     Close,
+    /// Read the clipboard's text into the feedback form (`form_paste`).
+    Paste,
+    Copy(String),
+    /// Cut the feedback form's selection to the clipboard (`form_cut`).
+    Cut,
 }
 
 pub enum Status {
@@ -385,7 +387,7 @@ pub struct Panel {
     pub focus: Option<Id>,
     /// Draw the focus ring only after keyboard navigation, as Windows does.
     pub focus_visible: bool,
-    pointer: Option<(f32, f32)>,
+    pub(super) pointer: Option<(f32, f32)>,
     /// Per-tab scroll offset, and the maximum computed by the last layout.
     pub scroll: [f32; 2],
     pub scroll_max: [f32; 2],
@@ -423,10 +425,14 @@ pub struct Panel {
     /// When an update check last finished while the panel was open. "Up
     /// to date" shows for a few seconds after it, then goes away.
     check_finished: Option<Instant>,
+    /// The feedback form behind the bug button. Its draft and sends are
+    /// the app's (`Model::feedback`), so they outlive the overlay.
+    pub feedback: FeedbackForm,
 }
 
 impl Panel {
     pub fn new(model: Model, size: (f32, f32)) -> Self {
+        let feedback = FeedbackForm::new(&model.feedback);
         Self {
             autostart_sent: None,
             model,
@@ -455,6 +461,7 @@ impl Panel {
             save_at: None,
             sent: None,
             install_armed_at: None,
+            feedback,
         }
     }
 
@@ -507,6 +514,39 @@ impl Panel {
             choices.push(fps);
         }
         choices
+    }
+
+    /// The maximum bitrates offered: Auto (None), then `MAX_CHOICES`, with
+    /// a fixed value set by hand in the settings file (or kept from an
+    /// older version) in its place in number order while it is the
+    /// current one, so the current value is always in the list.
+    pub fn max_choices(&self) -> Vec<Option<u32>> {
+        let mut fixed = MAX_CHOICES.to_vec();
+        if let Some(mbps) = self.settings().video.max_mbps
+            && !fixed.contains(&mbps)
+        {
+            fixed.push(mbps);
+            fixed.sort_unstable();
+        }
+        std::iter::once(None).chain(fixed.into_iter().map(Some)).collect()
+    }
+
+    /// A maximum bitrate choice in two runs: the main text, then Auto's
+    /// number when there is one: "Auto" "(300 Mbps)", "Auto" alone while
+    /// the capture size isn't known, or "200 Mbps". Auto's number follows
+    /// the draft's frame rate. The list shows the two runs as one.
+    fn max_reading(&self, choice: Option<u32>) -> (String, Option<String>) {
+        match choice {
+            Some(mbps) => (format!("{mbps} Mbps"), None),
+            None => ("Auto".into(), self.settings().auto_mbps(self.model.capture_size).map(|mbps| format!("({mbps} Mbps)"))),
+        }
+    }
+
+    /// What the maximum bitrate's button reads: the current choice after
+    /// "Max: ", its number in secondary text (`max_reading`).
+    pub fn max_button(&self) -> (String, Option<String>) {
+        let (label, number) = self.max_reading(self.settings().video.max_mbps);
+        (format!("Max: {label}"), number)
     }
 
     /// Whether "Start with Windows" is shown on: the value last sent to the
@@ -600,6 +640,7 @@ impl Panel {
         match select {
             Select::Menu => MenuItem::ALL.into_iter().map(|i| self.menu_choice(i)).collect(),
             Select::Quality => QUALITY_CHOICES.iter().map(Choice::detailed).collect(),
+            Select::MaxBitrate => self.max_choices().into_iter().map(|m| Choice::new(one_line(self.max_reading(m)))).collect(),
             Select::Fps => self.fps_choices().into_iter().map(|f| Choice::new(format!("{f} fps"))).collect(),
             Select::Codec => CODEC_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
@@ -621,9 +662,10 @@ impl Panel {
             // Nothing is chosen: "Start with Windows" is a checkbox.
             Select::Menu => None,
             Select::Quality => {
-                let option = QualityOption::of(cfg.rate_control().ok()?, cfg.codec().ok()?)?;
+                let option = cfg.quality_option()?;
                 QUALITY_CHOICES.iter().position(|c| c.0 == option)
             }
+            Select::MaxBitrate => self.max_choices().iter().position(|&m| m == cfg.video.max_mbps),
             Select::Fps => self.fps_choices().iter().position(|&f| f == cfg.video.fps),
             Select::Codec => {
                 let codec = cfg.codec().unwrap_or(VideoCodec::Av1);
@@ -730,6 +772,11 @@ impl Panel {
                     });
                 }
             }
+            Select::MaxBitrate => {
+                if let Some(&max) = self.max_choices().get(index) {
+                    self.edit(|c| c.video.max_mbps = max);
+                }
+            }
             Select::Fps => {
                 if let Some(fps) = self.fps_choices().get(index).copied() {
                     self.edit(|c| c.video.fps = fps);
@@ -746,8 +793,7 @@ impl Panel {
                     // (unset, the default, stays unset).
                     let saved = &self.model.settings;
                     let draft = self.settings();
-                    let option = draft.rate_control().ok().zip(draft.codec().ok()).and_then(|(r, c)| QualityOption::of(r, c));
-                    let quality = match (option, saved.codec(), saved.video.quality) {
+                    let quality = match (draft.quality_option(), saved.codec(), saved.video.quality) {
                         (Some(option), ..) => draft.video.quality.map(|_| option.level(codec)),
                         (None, Ok(from), Some(level)) => Some(from.rescale_quality(level, codec)),
                         (None, _, quality) => quality,
@@ -896,10 +942,7 @@ impl Panel {
         if matches!(self.status, Some(Status::Info(_))) && self.status_at.is_some_and(|at| at.elapsed() >= SAVED_FOR) {
             self.status = None;
         }
-        // Not while something is half-done: a hotkey field listening, a
-        // length being typed, a list open. Those save once finished.
-        let busy = self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some();
-        if self.save_at.is_some_and(|at| now >= at) && !busy {
+        if self.save_at.is_some_and(|at| now >= at) && !self.save_held() {
             self.save(&mut out);
         }
         // Never reported back: the app couldn't save them (its notice says
@@ -910,20 +953,38 @@ impl Panel {
             }
             self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
         }
+        self.feedback_tick(&mut out);
         out
     }
 
-    /// The overlay is closing: release the global hotkeys if a field still
-    /// holds them, and save what's pending (a length still being typed is
-    /// kept only if it's valid).
+    /// Not while something is half-done: a hotkey field listening, a length
+    /// being typed, a list open. Nor while the feedback form is open: saving
+    /// registers the global hotkeys again, which the form keeps suspended.
+    /// Those save once finished.
+    pub(super) fn save_held(&self) -> bool {
+        self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some() || self.feedback.open
+    }
+
+    /// Saves a pending change now, unless something holds it (`save_held`).
+    pub(super) fn save_now(&mut self, out: &mut Vec<Effect>) {
+        if self.save_at.is_some() && !self.save_held() {
+            self.save(out);
+        }
+    }
+
+    /// The overlay is closing: save what's pending (a length still being
+    /// typed is kept only if it's valid), then release the global hotkeys if
+    /// a field or the feedback form still holds them, so the app registers
+    /// them once.
     pub fn on_close(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
-        self.set_capture(None, &mut out);
+        self.keep_feedback(&mut out);
         self.dropdown = None;
         self.commit_length(false);
         if self.save_at.is_some() {
             self.save(&mut out);
         }
+        self.set_capture(None, &mut out);
         out
     }
 
@@ -955,6 +1016,7 @@ impl Panel {
     }
 
     pub fn relayout(&mut self, text: &Text) {
+        self.prepare_feedback(text);
         let (mut items, scroll_max, rows) = self.build(text);
         // The open picker's visible rows depend on where its button is; if
         // the highlight ended up outside them, scroll the list and lay out
@@ -998,6 +1060,10 @@ impl Panel {
             .rev()
             .filter(|i| i.enabled && i.rect.contains(x, y) && i.clip.is_none_or(|c| c.contains(x, y)))
             .find_map(|i| i.id);
+        // So is the feedback form, with its button.
+        if self.feedback.open {
+            return id.filter(|i| matches!(i, Id::Form(_) | Id::Feedback));
+        }
         // An open dropdown is modal: only its rows and its own button
         // respond.
         match (self.dropdown, id) {
@@ -1008,9 +1074,17 @@ impl Panel {
         }
     }
 
+    /// The point is on an open list's or the feedback form's surface.
+    pub(super) fn on_popover(&self, x: f32, y: f32) -> bool {
+        self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y))
+    }
+
     /// Returns true if the hover changed and the panel needs a repaint.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = Some((x, y));
+        if self.feedback.open && self.form_mouse_move(x, y) {
+            return true;
+        }
         let hover = self.hit(x, y);
         let changed = hover != self.hover;
         self.hover = hover;
@@ -1034,11 +1108,13 @@ impl Panel {
         let mut out = Vec::new();
         self.pointer = Some((x, y));
         let id = self.hit(x, y);
+        if self.feedback.open {
+            return self.form_mouse_down(x, y, id);
+        }
         // A click outside an open picker only closes it; one on the list's
         // padding does nothing.
         if self.dropdown.is_some() && id.is_none() {
-            let on_list = self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y));
-            if on_list {
+            if self.on_popover(x, y) {
                 self.pressed = None;
                 return out;
             }
@@ -1068,6 +1144,7 @@ impl Panel {
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Vec<Effect> {
+        self.feedback.text.end_drag();
         let id = self.hit(x, y);
         let pressed = self.pressed.take();
         match id {
@@ -1078,6 +1155,14 @@ impl Panel {
 
     /// `notches` is positive when the wheel turns away from the user.
     pub fn wheel(&mut self, notches: f32) {
+        // With the form open the wheel scrolls what it is over: the body,
+        // or the text box. Nothing behind the form moves.
+        if self.feedback.open {
+            if !self.form_wheel(notches, WHEEL_STEP) && self.over_form(Part::Text) {
+                self.feedback.text.wheel(notches);
+            }
+            return;
+        }
         // While a picker is open the wheel scrolls its list, a row a notch.
         if let Some(d) = self.dropdown {
             let count = self.choices(d.select).len();
@@ -1093,6 +1178,20 @@ impl Panel {
 
     /// Returns None when the key isn't used, so `ui.rs` can pass it on.
     pub fn key_down(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.open {
+            return Some(self.form_key(vk, mods, false));
+        }
+        let out = self.panel_key(vk, mods);
+        if self.feedback.open {
+            // This press opened the form: its character and its repeats
+            // aren't typed into it.
+            self.feedback.opening_key = Some(vk);
+        }
+        out
+    }
+
+    /// A key going down with the feedback form closed.
+    fn panel_key(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
         let mut out = Vec::new();
         if let Some(field) = self.capture {
             // While listening, every key belongs to the capture: Esc
@@ -1168,6 +1267,9 @@ impl Panel {
     /// held key would otherwise toggle the checkbox over and over, or open
     /// the menu from the header and then install from it.
     pub fn key_repeat(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.open {
+            return Some(self.form_key(vk, mods, true));
+        }
         match vk {
             VK_RETURN | VK_SPACE => Some(Vec::new()),
             _ => self.key_down(vk, mods),
@@ -1176,6 +1278,9 @@ impl Panel {
 
     /// Returns effects if the key was used.
     pub fn key_up(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.opening_key == Some(vk) {
+            self.feedback.opening_key = None;
+        }
         match self.capture {
             Some(field) if vk == VK_SNAPSHOT => {
                 let mut out = Vec::new();
@@ -1188,6 +1293,10 @@ impl Panel {
 
     /// A typed character (WM_CHAR). Returns true if it was used.
     pub fn char_input(&mut self, c: char) -> bool {
+        if self.feedback.open {
+            self.form_char(c);
+            return true;
+        }
         let Some(text) = &mut self.length_edit else { return false };
         // A leading space is dropped: Space opens the field from the
         // keyboard, and its WM_CHAR arrives right after.
@@ -1203,11 +1312,22 @@ impl Panel {
         self.hover.is_some()
     }
 
+    /// The pointer is over the feedback form's text box.
+    pub fn wants_ibeam(&self) -> bool {
+        self.hover == Some(Id::Form(Part::Text))
+    }
+
     /// Start or stop listening for a hotkey, telling the app to suspend or
     /// restore its global hotkeys on the transitions only.
     fn set_capture(&mut self, capture: Option<HotkeyField>, out: &mut Vec<Effect>) {
         self.capture = capture;
-        let want = capture.is_some();
+        self.sync_hotkeys(out);
+    }
+
+    /// Suspended while a hotkey field listens or the feedback form is open,
+    /// so neither typing nor a captured combination fires a global hotkey.
+    pub(super) fn sync_hotkeys(&mut self, out: &mut Vec<Effect>) {
+        let want = self.capture.is_some() || self.feedback.open;
         if want != self.hotkeys_suspended {
             self.hotkeys_suspended = want;
             out.push(Effect::Send(Action::SuspendHotkeys(want)));
@@ -1273,13 +1393,17 @@ impl Panel {
         self.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
     }
 
-    fn move_focus(&mut self, forward: bool) {
+    /// The next or previous control in the order laid out. While the
+    /// feedback form is open, only its own controls.
+    pub(super) fn move_focus(&mut self, forward: bool) {
         self.focus_visible = true;
+        let form = self.feedback.open;
         let mut order: Vec<Id> = Vec::new();
         for item in &self.items {
             if let Some(id) = item.id
                 && item.enabled
                 && !matches!(id, Id::Choice(..))
+                && (!form || matches!(id, Id::Form(_)))
                 && !order.contains(&id)
             {
                 order.push(id);
@@ -1301,6 +1425,10 @@ impl Panel {
     fn scroll_into_view(&mut self, id: Id) {
         let Some(item) = self.items.iter().find(|i| i.id == Some(id)) else { return };
         let (Some(clip), rect) = (item.clip, item.rect) else { return };
+        // A form item scrolls the form's body, never what is behind it.
+        if matches!(id, Id::Form(_)) {
+            return self.scroll_body_to(rect, clip);
+        }
         let t = self.tab.index();
         let margin = 8.0;
         if rect.y < clip.y {
@@ -1340,8 +1468,6 @@ impl Panel {
                     }
                 }
             }
-            Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
-            Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
             // A length being typed is dropped (a click commits it first;
             // see `mouse_down`), then the saved one steps.
             Id::LengthDown | Id::LengthUp => {
@@ -1376,6 +1502,8 @@ impl Panel {
                 self.hotkey_error = duplicate_hotkeys(self.settings());
             }
             Id::UpdateLink => self.install(&mut out),
+            Id::Feedback => self.toggle_feedback(&mut out),
+            Id::Form(part) => self.form_activate(part, &mut out),
         }
         out
     }
@@ -1401,7 +1529,7 @@ impl Panel {
                 // "Saving…" until the app reports them back (`set_model`).
                 self.status = None;
                 self.hotkey_error = None;
-                let restart = self.model.settings.needs_capture_restart(&cfg);
+                let restart = self.model.settings.needs_capture_restart(&cfg, self.model.running);
                 self.sent = Some(Sent { at: Instant::now(), settings: cfg.clone(), restart });
                 out.push(Effect::Send(Action::ApplySettings(Box::new(cfg))));
             }
@@ -1438,8 +1566,6 @@ pub fn duplicate_hotkeys(cfg: &Config) -> Option<String> {
     None
 }
 
-/// One step up or down a (min, max, step) range. Values off the grid snap
-/// to the neighbouring grid value in the chosen direction.
 /// The replay length's - and +: to the next length on a grid of 15 s
 /// below a minute, 30 s up to 5 minutes and whole minutes above, within
 /// `LENGTH_RANGE`. A typed length off the grid steps to the grid.
@@ -1463,15 +1589,12 @@ pub fn step_length(secs: u32, up: bool) -> u32 {
     next.clamp(min, max)
 }
 
-pub fn step(v: u32, (min, max, step): (u32, u32, u32), up: bool) -> u32 {
-    let next = if up {
-        (v / step + 1) * step
-    } else if v.is_multiple_of(step) {
-        v.saturating_sub(step)
-    } else {
-        v - v % step
-    };
-    next.clamp(min, max)
+/// A reading in two runs (`Panel::max_reading`) as one text, for the list.
+fn one_line((label, number): (String, Option<String>)) -> String {
+    match number {
+        Some(number) => format!("{label} {number}"),
+        None => label,
+    }
 }
 
 /// Validation errors start lower-case ("video.fps must be..."); the panel
@@ -1488,6 +1611,7 @@ fn sentence(s: &str) -> String {
 mod tests {
     use super::*;
     use super::super::test_release as release;
+    use crate::max_bitrate::Running;
     use crate::update::CheckOutcome;
     use super::super::view::MENU_DIVIDER_H;
 
@@ -1617,8 +1741,8 @@ mod tests {
     #[test]
     fn changes_save_after_a_pause() {
         let mut p = panel(Config::default());
-        p.activate(Id::BitrateUp);
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
+        p.activate(Id::Choice(Select::MaxBitrate, 3));
         assert!(p.save_pending());
         assert!(!sends_settings(&p.tick()), "saved before the delay");
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
@@ -1635,6 +1759,67 @@ mod tests {
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(!sends_settings(&p.tick()), "saved while the field was open");
         assert!(sends_settings(&p.on_close()));
+    }
+
+    #[test]
+    fn no_save_while_the_feedback_form_is_open_and_closing_it_saves() {
+        let mut p = panel(Config::default());
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
+        // The form opens within the autosave delay, which then passes.
+        let opened = p.activate(Id::Feedback);
+        assert!(sends(&opened, |a| matches!(a, Action::SuspendHotkeys(true))));
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!sends_settings(&p.tick()), "applied while the form keeps the hotkeys suspended");
+        assert!(p.save_pending());
+        // Closing the form saves, then restores the hotkeys.
+        let mut closed = Vec::new();
+        p.close_feedback(&mut closed);
+        assert!(matches!(closed.first(), Some(Effect::Send(Action::ApplySettings(_)))));
+        assert!(matches!(closed.last(), Some(Effect::Send(Action::SuspendHotkeys(false)))));
+        assert!(!p.save_pending());
+    }
+
+    /// The app registers the hotkeys on `SuspendHotkeys(false)`, and on a
+    /// successful `ApplySettings` only while they aren't suspended.
+    #[test]
+    fn every_way_of_closing_the_form_restores_the_hotkeys_once() {
+        use super::super::feedback_form::SENT_FOR;
+        use crate::feedback::Phase;
+        type Close = fn(&mut Panel) -> Vec<Effect>;
+        let routes: [(&str, Close); 4] = [
+            ("Cancel", |p| p.activate(Id::Form(Part::Cancel))),
+            ("Escape", |p| p.key_down(VK_ESCAPE, Mods::default()).unwrap()),
+            ("closed after sending", |p| {
+                p.feedback.sends.phase = Phase::Sent { number: None, shown: Some(Instant::now() - SENT_FOR) };
+                p.tick()
+            }),
+            ("overlay closed", |p| p.on_close()),
+        ];
+        for (route, close) in routes {
+            for valid in [true, false] {
+                let mut p = panel(Config::default());
+                if valid {
+                    p.activate(Id::Choice(Select::MaxBitrate, 2));
+                } else {
+                    // A change the overlay refuses to send.
+                    let save = Config::default().hotkeys.save_clip;
+                    p.edit(|c| c.hotkeys.record = save);
+                }
+                assert!(sends(&p.activate(Id::Feedback), |a| matches!(a, Action::SuspendHotkeys(true))));
+                p.save_at = Some(Instant::now() - Duration::from_millis(1));
+                let out = close(&mut p);
+                let at = |f: fn(&Action) -> bool| -> Vec<usize> {
+                    out.iter().enumerate().filter(|(_, e)| matches!(e, Effect::Send(a) if f(a))).map(|(i, _)| i).collect()
+                };
+                let restored = at(|a| matches!(a, Action::SuspendHotkeys(false)));
+                let applied = at(|a| matches!(a, Action::ApplySettings(_)));
+                assert_eq!(restored.len(), 1, "{route}, valid {valid}: restored {} times", restored.len());
+                assert_eq!(applied.len(), usize::from(valid), "{route}, valid {valid}");
+                assert!(applied.iter().all(|&i| i < restored[0]), "{route}: applied after the hotkeys came back");
+                assert!(at(|a| matches!(a, Action::SuspendHotkeys(true))).is_empty(), "{route}");
+                assert!(!p.feedback.open, "{route}");
+            }
+        }
     }
 
     #[test]
@@ -1981,7 +2166,7 @@ mod tests {
     #[test]
     fn saved_only_once_the_app_reports_it() {
         let mut p = panel(Config::default());
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 1));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         let sent = sent_settings(p.tick()).expect("sent");
         assert!(p.saving());
@@ -2001,11 +2186,11 @@ mod tests {
     #[test]
     fn a_save_never_reported_back_keeps_newer_edits() {
         let mut p = panel(Config::default());
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 1));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(sent_settings(p.tick()).is_some());
         // Another change, not yet saved, when the first save times out.
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
         if let Some(sent) = &mut p.sent {
             sent.at = Instant::now() - SAVE_TIMEOUT;
         }
@@ -2111,10 +2296,10 @@ mod tests {
         // default doesn't, but is saved.
         let mut p = load("rate_control = \"flat\"\n");
         p.activate(Id::Choice(Select::Quality, 1));
-        assert!(p.model.settings.needs_capture_restart(p.settings()));
+        assert!(p.model.settings.needs_capture_restart(p.settings(), None));
         let mut p = load("");
         p.activate(Id::Choice(Select::Quality, 0));
-        assert!(!p.model.settings.needs_capture_restart(p.settings()));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), None));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(sends_settings(&p.tick()));
 
@@ -2133,29 +2318,176 @@ mod tests {
 
     #[test]
     fn quality_info_button_holds_the_size_tooltip() {
-        let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
+        let mut p = panel(Config::from_toml("[video]\nmax_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
         p.model.capture_size = Some((2560, 1440));
-        let expected = super::super::format::quality_tooltip(false, Some((2560, 1440)), 120, 300, 90);
+        let expected = format::quality_tooltip(p.settings(), p.model.capture_size);
         assert_eq!(p.tooltip(Id::QualityInfo), Some(expected));
-        // In one place only: the dropdown itself has none.
+        // In one place only: the dropdowns themselves have none.
         assert_eq!(p.tooltip(Id::Select(Select::Quality)), None);
-        // It follows the settings: Custom shows only the bound.
-        p.activate(Id::BitrateDown);
-        p.draft.as_mut().unwrap().video.rate_control = "flat".into();
-        let custom = p.tooltip(Id::QualityInfo).unwrap();
-        assert_eq!(custom.last().unwrap(), "At up to 290 Mbps a 1 min 30 s clip is never more than about 3.3 GB.");
-        assert_eq!(custom.len(), 4);
+        assert_eq!(p.tooltip(Id::Select(Select::MaxBitrate)), None);
+        // It follows the draft: Auto at 60 fps says what Auto picked.
+        p.activate(Id::Choice(Select::MaxBitrate, 0));
+        p.activate(Id::Choice(Select::Fps, 0));
+        let auto = p.tooltip(Id::QualityInfo).unwrap();
+        assert!(auto.iter().any(|l| l == "Max: Auto picks the maximum from the resolution and frame rate, 180 Mbps here."), "{auto:?}");
+    }
+
+    fn labels(p: &Panel) -> Vec<String> {
+        p.choices(Select::MaxBitrate).into_iter().map(|c| c.label).collect()
     }
 
     #[test]
-    fn stepping_the_bitrate_never_rewrites_the_peak_average() {
+    fn the_maximum_is_auto_or_a_number() {
+        let mut p = panel(Config::default());
+        // Auto by default. Its number needs the capture size.
+        assert_eq!(p.max_button(), ("Max: Auto".to_string(), None));
+        assert_eq!(one_line(p.max_button()), "Max: Auto");
+        assert_eq!(labels(&p), ["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps"]);
+        assert_eq!(p.chosen(Select::MaxBitrate), Some(0));
+        p.model.capture_size = Some((2560, 1440));
+        assert_eq!(p.max_button(), ("Max: Auto".to_string(), Some("(300 Mbps)".to_string())));
+        assert_eq!(one_line(p.max_button()), "Max: Auto (300 Mbps)");
+        assert_eq!(labels(&p)[0], "Auto (300 Mbps)");
+        // Auto's number follows the frame rate being chosen.
+        p.activate(Id::Choice(Select::Fps, 0));
+        assert_eq!(one_line(p.max_button()), "Max: Auto (180 Mbps)");
+
+        // A number: fixed, whatever the capture or frame rate.
+        p.activate(Id::Choice(Select::MaxBitrate, 3));
+        assert_eq!(p.settings().video.max_mbps, Some(200));
+        assert_eq!(p.max_button(), ("Max: 200 Mbps".to_string(), None));
+        assert_eq!(p.chosen(Select::MaxBitrate), Some(3));
+        p.activate(Id::Choice(Select::Fps, 3));
+        assert_eq!(one_line(p.max_button()), "Max: 200 Mbps");
+        // The Auto row still shows what Auto would pick.
+        assert_eq!(labels(&p)[0], "Auto (400 Mbps)");
+        // And back to Auto.
+        p.activate(Id::Choice(Select::MaxBitrate, 0));
+        assert_eq!(p.settings().video.max_mbps, None);
+        assert_eq!(p.chosen(Select::MaxBitrate), Some(0));
+        // Choosing a fixed 300 where Auto picks 300 is saved, but capture
+        // keeps running: the encoder and buffer stay the same.
+        let mut p = panel(Config::default());
+        p.model.capture_size = Some((2560, 1440));
+        p.model.running = Some(Running { max_mbps: p.model.settings.max_mbps(p.model.capture_size), size: p.model.capture_size });
+        p.activate(Id::Choice(Select::MaxBitrate, 4));
+        assert_eq!(p.settings().video.max_mbps, Some(300));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), p.model.running));
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(sent_settings(p.tick()).map(|c| c.video.max_mbps), Some(Some(300)));
+        // A different number restarts capture.
+        assert!(p.model.settings.needs_capture_restart(&Config::from_toml("[video]\nmax_mbps = 200\n").unwrap(), p.model.running));
+    }
+
+    #[test]
+    fn a_hand_set_maximum_is_listed_in_order_while_in_use() {
+        for (video, list, chosen) in [
+            ("max_mbps = 250\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "250 Mbps", "300 Mbps", "400 Mbps"], 4),
+            ("max_mbps = 50\n", vec!["Auto", "50 Mbps", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps"], 1),
+            ("max_mbps = 1000\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps", "1000 Mbps"], 6),
+            // A 0.4.6 file's own number, carried over.
+            ("bitrate_mbps = 250\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "250 Mbps", "300 Mbps", "400 Mbps"], 4),
+            // One that is offered anyway is not listed twice.
+            ("max_mbps = 150\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps"], 2),
+        ] {
+            let mut p = panel(Config::from_toml(&format!("[video]\n{video}")).unwrap());
+            assert_eq!(labels(&p), list, "{video:?}");
+            assert_eq!(p.chosen(Select::MaxBitrate), Some(chosen), "{video:?}");
+            assert_eq!(one_line(p.max_button()), format!("Max: {}", list[chosen]));
+            assert!(p.draft.is_none(), "listing it changes nothing");
+            // Once another is chosen it is gone from the list.
+            if list.len() == 7 {
+                p.activate(Id::Choice(Select::MaxBitrate, 0));
+                assert_eq!(labels(&p).len(), 6);
+            }
+        }
+    }
+
+    #[test]
+    fn the_maximum_list_works_from_the_keyboard() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.model.capture_size = Some((2560, 1440));
+        p.relayout(&text);
+        // Tab goes frame rate, quality, maximum, info, then on to codec.
+        p.focus = Some(Id::Select(Select::Fps));
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            p.key_down(VK_TAB, Mods::default());
+            order.push(p.focus);
+        }
+        assert_eq!(
+            order,
+            [Some(Id::Select(Select::Quality)), Some(Id::Select(Select::MaxBitrate)), Some(Id::QualityInfo), Some(Id::Select(Select::Codec))]
+        );
+        // Down opens the list on the current choice (Auto), Down again
+        // moves to 100, Enter picks it and leaves focus on the button.
+        p.focus = Some(Id::Select(Select::MaxBitrate));
+        p.key_down(VK_DOWN, Mods::default());
+        assert_eq!(p.dropdown, Some(Dropdown { select: Select::MaxBitrate, highlight: 0, first: 0 }));
+        p.key_down(VK_DOWN, Mods::default());
+        p.key_down(VK_RETURN, Mods::default());
+        assert_eq!(p.settings().video.max_mbps, Some(100));
+        assert_eq!(p.dropdown, None);
+        assert_eq!(p.focus, Some(Id::Select(Select::MaxBitrate)));
+        // Esc closes without a change; Home and Space pick Auto again.
+        p.key_down(VK_DOWN, Mods::default());
+        p.key_down(VK_END, Mods::default());
+        p.key_down(VK_ESCAPE, Mods::default());
+        assert_eq!(p.settings().video.max_mbps, Some(100));
+        p.key_down(VK_DOWN, Mods::default());
+        p.key_down(VK_HOME, Mods::default());
+        p.key_down(VK_SPACE, Mods::default());
+        assert_eq!(p.settings().video.max_mbps, None);
+        // The open list sits under its button.
+        p.relayout(&text);
+        p.key_down(VK_DOWN, Mods::default());
+        p.relayout(&text);
+        let rect = |kind: fn(&Kind) -> bool| p.items.iter().find(|i| kind(&i.kind)).map(|i| i.rect).unwrap();
+        let button = p.items.iter().find(|i| i.id == Some(Id::Select(Select::MaxBitrate))).unwrap().rect;
+        let list = rect(|k| matches!(k, Kind::Popover { .. }));
+        assert_eq!(list.x, button.x);
+        assert!(list.y >= button.bottom() && list.y <= button.bottom() + 8.0, "{list:?} under {button:?}");
+    }
+
+    #[test]
+    fn the_quality_row_fits_the_panel() {
+        let text = Text::new().unwrap();
+        let mut widths = Vec::new();
+        for size in [Some((2560, 1440)), None] {
+            for max in [None, Some(250), Some(1000)] {
+                let mut cfg = Config::default();
+                cfg.video.max_mbps = max;
+                let mut p = panel(cfg);
+                p.model.capture_size = size;
+                p.relayout(&text);
+                let rect = |id| p.items.iter().find(|i| i.id == Some(id)).unwrap().rect;
+                let row = [Id::Select(Select::Fps), Id::Select(Select::Quality), Id::Select(Select::MaxBitrate), Id::QualityInfo].map(rect);
+                for pair in row.windows(2) {
+                    assert!(pair[0].right() <= pair[1].x, "{pair:?}");
+                    assert_eq!(pair[0].y, pair[1].y);
+                }
+                assert!(row[3].right() <= p.size.0 - 24.0);
+                widths.push(row[2].w);
+            }
+        }
+        // The button keeps its width, so nothing after it moves.
+        assert!(widths.iter().all(|&w| w == widths[0]), "{widths:?}");
+    }
+
+    #[test]
+    fn choosing_a_maximum_never_rewrites_the_peak_average() {
         let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 160\nrate_control = \"peak\"\naverage_mbps = 155\n").unwrap());
-        p.activate(Id::BitrateDown);
+        p.model.capture_size = Some((2560, 1440));
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
         let draft = p.settings();
-        assert_eq!((draft.video.bitrate_mbps, draft.video.average_mbps), (150, Some(155)));
+        assert_eq!((draft.video.max_mbps, draft.video.average_mbps), (Some(150), Some(155)));
+        assert_eq!(draft.rate_control(draft.max_mbps(p.model.capture_size)).unwrap(), RateControl::Peak { average_mbps: 150 });
         assert!(draft.validate().is_ok());
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 0));
         assert_eq!(p.settings().video.average_mbps, Some(155));
+        let back = p.settings();
+        assert_eq!(back.rate_control(back.max_mbps(p.model.capture_size)).unwrap(), RateControl::Peak { average_mbps: 155 });
     }
 
     #[test]

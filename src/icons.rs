@@ -29,6 +29,9 @@ pub enum Icon {
     Check,
     /// `Settings01Icon`: the gear that opens the settings menu.
     Settings,
+    /// A beetle, for feedback and bug reports. Drawn for the app in the
+    /// set's stroke style (not from Hugeicons).
+    Bug,
     /// Two solid rounded bars, drawn for glean (not from Hugeicons). Filled,
     /// not stroked: see `filled`.
     Pause,
@@ -52,7 +55,7 @@ pub const WORDMARK_BASELINE: f32 = 50.4718;
 pub const LOCKUP_GAP: f32 = 24.0;
 
 impl Icon {
-    pub const ALL: [Icon; 13] = [
+    pub const ALL: [Icon; 14] = [
         Icon::Close,
         Icon::Minus,
         Icon::Plus,
@@ -60,6 +63,7 @@ impl Icon {
         Icon::Chevron,
         Icon::Check,
         Icon::Settings,
+        Icon::Bug,
         Icon::Pause,
         Icon::Play,
         Icon::Info,
@@ -111,6 +115,13 @@ impl Icon {
                  C10.7927 19.2644 13.2088 19.2643 14.6689 20.7212C15.0457 21.0973 15.2341 21.2853 15.4012 21.3078\
                  C15.5682 21.3303 15.7544 21.2246 16.1266 21.0133L17.8513 20.034C18.2307 19.8187 18.4204 19.711 18.4864 19.5547\
                  C18.5525 19.3984 18.4833 19.132 18.3448 18.5991C17.8412 16.6616 19.0609 14.6226 21.011 14.0965Z"
+            }
+            // Body, head, a seam, antennae and three legs a side.
+            Icon::Bug => {
+                "M12 20.5C9.24 20.5 7 18.26 7 15.5V12C7 10.07 8.57 8.5 10.5 8.5H13.5C15.43 8.5 17 10.07 17 12V15.5\
+                 C17 18.26 14.76 20.5 12 20.5Z M9.5 8.5V8C9.5 6.62 10.62 5.5 12 5.5C13.38 5.5 14.5 6.62 14.5 8V8.5\
+                 M12 12V20.5 M10.4 5.9L8.8 3.5 M13.6 5.9L15.2 3.5\
+                 M7 11.5L4 9.5 M7 15H3.5 M7.5 18.5L4.5 20.5 M17 11.5L20 9.5 M17 15H20.5 M16.5 18.5L19.5 20.5"
             }
             // Drawn for glean in its Figma file (16 x 16), scaled to the 24 grid.
             Icon::Pause => {

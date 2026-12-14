@@ -1,12 +1,25 @@
-//! The short chimes glean plays once a clip or a recording is saved, so a
-//! save is noticed even when the "Clip saved" card is hidden behind other
-//! windows. They are synthesised here as WAV files (two soft sine notes,
-//! about a third of a second), so nothing extra ships with the app.
+//! The short chimes glean plays for a clip save and once a recording is
+//! saved, so a save is noticed even when the card is hidden behind other
+//! windows, and the sound of a clip save that failed after its chime.
+//! They are synthesised here as WAV files (two soft sine notes, about a
+//! third of a second), so nothing extra ships with the app.
 //!
-//! They play only after the file is written, so the file just saved never
-//! contains them. The PC sound capture hears them like any other sound, so
-//! one can be heard in a later clip, or in a recording that is still
-//! running when a clip is saved.
+//! A chime never plays before the content of the file it announces is
+//! settled, so that file never contains it:
+//! - a clip's chime plays once, as soon as the replay buffer has been
+//!   snapshotted (`clip_save::SaveEvent::Started`), from RAM and from the
+//!   SSD alike: the file holds only packets captured before that snapshot.
+//!   From RAM they are the snapshot's own packets; from the SSD a save
+//!   that starts over after an overwrite takes what is left of the same
+//!   snapshot, never newer packets (`replay::write_clip`). A save that
+//!   then fails has had its chime, so the failure sound follows (lower,
+//!   falling, as loud and as long) and its card says "Clip not saved";
+//! - a recording's chime plays after the recording is stopped and its file
+//!   written.
+//!
+//! The PC sound capture hears them like any other sound, so one can be
+//! heard in a later clip (even a clip saved while this one is still being
+//! written), or in a recording that is still running when a clip is saved.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chime {
@@ -14,10 +27,18 @@ pub enum Chime {
     ClipSaved,
     /// A recording was stopped and saved: the same notes going down.
     RecordingSaved,
+    /// A clip save failed after its `ClipSaved` chime: two lower notes
+    /// going down, a tritone apart, so it can't pass for either chime.
+    ClipFailed,
 }
 
 impl Chime {
-    pub const ALL: [Chime; 2] = [Chime::ClipSaved, Chime::RecordingSaved];
+    pub const ALL: [Chime; 3] = [Chime::ClipSaved, Chime::RecordingSaved, Chime::ClipFailed];
+
+    /// How long the chime plays: the length of its WAV.
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs_f32(LENGTH_S)
+    }
 
     /// The chime as a complete WAV file: 48 kHz, mono, 16-bit.
     pub fn wav(self) -> Vec<u8> {
@@ -26,6 +47,8 @@ impl Chime {
         let notes = match self {
             Chime::ClipSaved => [(low, 0.0), (high, 0.09)],
             Chime::RecordingSaved => [(high, 0.0), (low, 0.09)],
+            // B4 down to F4, below both notes above.
+            Chime::ClipFailed => [(493.88, 0.0), (349.23, 0.09)],
         };
         wav(&synth(&notes))
     }
@@ -98,6 +121,7 @@ mod tests {
             let samples: Vec<i16> = w[44..].as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c)).collect();
             let secs = samples.len() as f32 / RATE as f32;
             assert!((0.3..0.4).contains(&secs), "{secs}");
+            assert!((chime.duration().as_secs_f32() - secs).abs() < 0.001, "{secs}");
             let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
             assert!(peak > 2_000 && peak < (i16::MAX as f32 * 0.25) as u16, "{peak}");
             // Starts and ends at silence: no clicks.
@@ -105,5 +129,35 @@ mod tests {
             assert!(samples.last().unwrap().unsigned_abs() < 50);
         }
         assert_ne!(Chime::ClipSaved.wav(), Chime::RecordingSaved.wav());
+    }
+
+    /// The pitch around `at` seconds, from the zero crossings in 60 ms.
+    fn pitch(samples: &[i16], at: f32) -> f32 {
+        let window = &samples[(at * RATE as f32) as usize..((at + 0.06) * RATE as f32) as usize];
+        let crossings = window.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        crossings as f32 / 2.0 / 0.06
+    }
+
+    /// The failure sound is as long and about as loud as the clip chime,
+    /// and its two notes fall, both below the chime's lower one.
+    #[test]
+    fn the_failure_sound_is_lower_and_falls() {
+        let samples = |c: Chime| -> Vec<i16> {
+            c.wav()[44..].as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s)).collect()
+        };
+        let (failed, saved) = (samples(Chime::ClipFailed), samples(Chime::ClipSaved));
+        assert_eq!(failed.len(), saved.len());
+        let peak = |s: &[i16]| s.iter().map(|s| s.unsigned_abs()).max().unwrap() as f32;
+        let ratio = peak(&failed) / peak(&saved);
+        assert!((0.8..1.25).contains(&ratio), "{ratio}");
+        // The first note alone, then the second (the first has decayed).
+        let (first, second) = (pitch(&failed, 0.015), pitch(&failed, 0.2));
+        assert!((first - 493.88).abs() < 25.0, "{first}");
+        assert!((second - 349.23).abs() < 25.0, "{second}");
+        // The clip chime, measured the same way, starts on G5.
+        let saved_low = pitch(&saved, 0.015);
+        assert!((saved_low - 783.99).abs() < 25.0, "{saved_low}");
+        assert!(first < saved_low && second < first);
+        assert!(Chime::ALL.iter().all(|&c| c == Chime::ClipFailed || c.wav() != Chime::ClipFailed.wav()));
     }
 }

@@ -244,14 +244,25 @@ impl Shared {
 /// Find the NVIDIA adapter (vendor 0x10DE) so NVENC is available on the
 /// device we create.
 fn nvidia_adapter() -> Result<IDXGIAdapter1> {
+    let (adapter, name) = find_nvidia()?;
+    log::info!("GPU: {name}");
+    Ok(adapter)
+}
+
+/// The NVIDIA GPU's name, as `nvidia_adapter` finds it, for feedback
+/// reports. Only lists the adapters; nothing is created on the GPU.
+pub(super) fn gpu_name() -> Option<String> {
+    find_nvidia().ok().map(|(_, name)| name)
+}
+
+fn find_nvidia() -> Result<(IDXGIAdapter1, String)> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
     let mut i = 0;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
         let desc = unsafe { adapter.GetDesc1() }?;
         if desc.VendorId == 0x10DE {
             let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
-            log::info!("GPU: {name}");
-            return Ok(adapter);
+            return Ok((adapter, name));
         }
         i += 1;
     }
@@ -375,7 +386,12 @@ fn read_pool(
     Ok((latest, read_at, drain))
 }
 
-pub fn run(cfg: Config, shared: Arc<Shared>) {
+/// The video thread. `max_mbps` is the ceiling, resolved from the settings
+/// when capture started (`Config::max_mbps`): the replay buffer was sized
+/// for it, so every encoder this capture starts keeps to it, whatever size
+/// the monitor turns out to be. If Auto would want another number for the
+/// frames that arrive, the app restarts capture (`Running::drifted`).
+pub fn run(cfg: Config, shared: Arc<Shared>, max_mbps: u32) {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
@@ -384,7 +400,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
     let mut failures = 0u32;
     while !shared.stop.load(Ordering::Relaxed) {
         let started = std::time::Instant::now();
-        let Err(e) = run_once(&cfg, &shared) else { continue };
+        let Err(e) = run_once(&cfg, &shared, max_mbps) else { continue };
         let error = format!("{e:#}");
         shared.health.bump(Counter::PipelineRestarts);
         shared.health.set_capture_error(Some(error.clone()));
@@ -406,7 +422,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
     }
 }
 
-fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
+fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
     let (device, context) = create_device()?;
     let mut capture = Capture::new(&device, monitor(cfg.video.monitor))?;
     let pacer = Pacer::new()?;
@@ -483,8 +499,8 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     width: f.width & !1,
                     height: f.height & !1,
                     fps,
-                    bitrate_bps: cfg.video.bitrate_mbps * 1_000_000,
-                    rate_control: cfg.rate_control()?,
+                    bitrate_bps: max_mbps * 1_000_000,
+                    rate_control: cfg.rate_control(max_mbps)?,
                     gop: fps, // a keyframe every second
                 };
                 let enc = Encoder::new(&device, settings.clone())?;
@@ -495,7 +511,7 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
                     settings.width,
                     settings.height,
                     fps,
-                    cfg.video.bitrate_mbps,
+                    max_mbps,
                     enc.rate_control(),
                     if enc.rate_control() == settings.rate_control || enc.codec() != settings.codec {
                         String::new()

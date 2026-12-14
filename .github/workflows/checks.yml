@@ -49,3 +49,24 @@ jobs:
       # replay ring and MP4 writers must pass its checks on the same stream.
       - name: Run the benchmark's self-test
         run: node bench/bench.cjs selftest --pipeline
+
+  # The feedback relay is plain Node with no packages: its tests need no
+  # network and no token.
+  relay:
+    name: Feedback relay tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: feedback-relay
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Run the relay tests
+        run: npm test
