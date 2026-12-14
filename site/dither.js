@@ -29,30 +29,13 @@
   canvas.style.setProperty('--ty', String(PAD_T / SRC_ROWS));
   var ctx = canvas.getContext('2d');
 
-  // Ramp from shadow to light (null is the page showing through: a blue half-light a
-  // little lighter than the page, so shading reads as thin texture; orange; cream)
-  // and the loose specks scattered through the shadows, mostly that blue
+  // Ramp from shadow to light (null is the page showing through; a blue half-light a
+  // little lighter than the page; orange; cream) and the loose specks scattered through
+  // the shadows, half of them that blue
   var pal = {
-    ramp: [null, '#3d80de', '#f08c2c', '#f6e7cc'],
-    specks: ['#3d80de', '#3d80de', '#3d80de', '#3d80de', '#3d80de', '#3d80de', '#55c25a', '#c45ad6', '#f6e7cc']
+    ramp: [null, '#2f78dc', '#f08c2c', '#f6e7cc'],
+    specks: ['#2f78dc', '#2f78dc', '#2f78dc', '#55c25a', '#c45ad6', '#f6e7cc']
   };
-
-  // Where the cream checker starts in the light band (0 to 1) and how fast it fills
-  var CREAM = .8, FILL = .75;
-
-  // On the face there is no cream, except a highlight on its lit left edge: there the
-  // checker starts at `start` and fills at `fill`, so it lands on the brightest planes
-  // only. `edge` is where across the art it fades out (full left of the first value,
-  // none right of the second), which keeps it off the right of the face and the hand.
-  // TEMPORARY, remove before the pull request: ?hl=0 (no cream on the face) and ?hl=2
-  // (a stronger highlight) let the owner compare; the default is 1.
-  var HIGHLIGHTS = {
-    0: null,
-    1: { start: .45, fill: 1.1, edge: [.5, .55] },
-    2: { start: .35, fill: 1.4, edge: [.53, .6] }
-  };
-  var HL = HIGHLIGHTS[(/[?&]hl=(\d)/.exec(location.search) || [])[1]];
-  if (HL === undefined) HL = HIGHLIGHTS[1];
 
   function rgba(hex) {
     if (!hex) return [0, 0, 0, 0];
@@ -90,7 +73,7 @@
 
   // Everything below works in the art's own grid (x, y); the canvas row is y + PAD_T.
   var n = SRC_COLS * SRC_ROWS;
-  var tone, grain, pick, bare, hush, edge, sources = [], faceSources = [], faceness = new Float32Array(SRC_COLS * SRC_ROWS);
+  var tone, grain, pick, bare, sources = [], faceSources = [], faceness = new Float32Array(SRC_COLS * SRC_ROWS);
   var frame = ctx.createImageData(COLS, ROWS), px = frame.data;
 
   function prepare(img) {
@@ -143,7 +126,6 @@
     for (i = 0; i < n; i++) { lo = Math.min(lo, noise[i]); hi = Math.max(hi, noise[i]); }
 
     tone = new Float32Array(n); grain = new Float32Array(n); pick = new Uint8Array(n); bare = new Uint8Array(n);
-    hush = new Float32Array(n); edge = new Float32Array(n);
     for (i = 0; i < n; i++) {
       tone[i] = outside[i] ? 0 : 1 - dense[i];
       bare[i] = !outside[i] && !ink[i] ? 1 : 0;
@@ -153,14 +135,6 @@
       if (bare[i] && tone[i] > MID && (noise[i] - lo) / (hi - lo) < reach * .62) bare[i] = 0;
       grain[i] = hash(i);
       pick[i] = (hash(i + n) * specks.length) | 0;
-      // The face (forehead to chin, ear to hand): full inside, easing out at its edge.
-      // There specks turn into the plain blue half-light, and the lights carry no
-      // specks and cream only on the lit left edge, so the face reads as one clean
-      // orange shape
-      var hx = (x / SRC_COLS - .62) / .22, hy = (y / SRC_ROWS - .25) / .18;
-      hush[i] = Math.min(1, Math.max(0, (Math.exp(-(hx * hx + hy * hy)) - .25) / .35));
-      if (hash(i + 4 * n) < hush[i]) pick[i] = 0;
-      if (HL) edge[i] = hush[i] * Math.min(1, Math.max(0, (HL.edge[1] - x / SRC_COLS) / (HL.edge[1] - HL.edge[0])));
       // Pixels that can break away: lit ones, and some of the blue half-light so her
       // darker side sheds too
       if (bare[i] && tone[i] > SHADOW && (tone[i] > MID || hash(i + 3 * n) < .45)) {
@@ -188,18 +162,18 @@
   // Tone bands: below SHADOW nothing, loose specks up to MID, a blue scatter up to
   // LIGHT, then orange into the orange and cream checker
   var SHADOW = .3, MID = .45, LIGHT = .6;
+  // Every cell is drawn this much lighter than its own tone, as in the design's still:
+  // more of her darker side takes the blue, and the cream reaches across her face
+  var LIFT = .12;
 
   function colourOf(i, x, y, v, g) {
+    v += LIFT;
     if (v < SHADOW) return g < .22 ? specks[pick[i]] : clear;
     if (v < MID) return g < .6 ? specks[pick[i]] : clear;
     if (v < LIGHT) return g < .08 ? specks[pick[i]] : ramp[1];
     var u = Math.min(1, (v - LIGHT) / (1 - LIGHT));
-    if (g > .96 && hush[i] < .5) return specks[pick[i]];
-    // none on the face itself: the start moves to the top of the band there, except on
-    // its left edge, where it eases to the highlight's start and fill
-    var c0 = CREAM + (1 - CREAM) * hush[i], fill = FILL, e = edge[i];
-    if (e > 0) { c0 += (HL.start - c0) * e; fill += (HL.fill - FILL) * e; }
-    return u > c0 && BAYER[(y & 1) * 2 + (x & 1)] * .8 + g * .2 < (u - c0) * fill ? ramp[3] : ramp[2];
+    if (g > .96) return specks[pick[i]];
+    return u > .45 && BAYER[(y & 1) * 2 + (x & 1)] * .8 + g * .2 < (u - .45) * 1.1 ? ramp[3] : ramp[2];
   }
 
   // Wind: exactly diagonal, one cell right for one cell up, so everything stays on the grid
@@ -289,8 +263,7 @@
       for (var x = 0; x < SRC_COLS; x++) {
         var i = y * SRC_COLS + x, v = tone[i], g = grain[i], hit = step >= 0 && roll[i] === step;
         if (!bare[i] || away[i] > step) continue;
-        // (on the face, a dash lifts the tone only half as much, so eyes and mouth hold)
-        if (hit) { v += .12 * (1 - .5 * hush[i]); g = hash(i + step * 7919); }
+        if (hit) { v += .12; g = hash(i + step * 7919); }
         var c = colourOf(i, x, y, v, g);
         if (c !== clear) put(x, y, c);
       }
