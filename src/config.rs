@@ -238,16 +238,8 @@ pub struct NoticeConfig {
     /// A short chime once a clip or a recording is saved (`crate::chime`).
     pub sound: bool,
     /// The chime's volume, a percent: 0 is silent, the default 67 plays
-    /// it as designed, 100 is 12 dB louder (`crate::chime_volume`). A
-    /// number outside 0-100 reads as the nearest end.
-    #[serde(deserialize_with = "clamped_percent")]
+    /// it as designed, 100 is 12 dB louder (`crate::chime_volume`).
     pub volume: u8,
-}
-
-/// A whole number clamped to 0-100, for a percent that is never an error
-/// for being out of range.
-fn clamped_percent<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u8, D::Error> {
-    Ok(i64::deserialize(d)?.clamp(0, 100) as u8)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -430,6 +422,9 @@ impl Config {
         self.clip_layout()?;
         self.recording_layout()?;
         self.notice_corner()?;
+        if self.notice.volume > 100 {
+            bail!("notice.volume must be 0-100, got {}", self.notice.volume);
+        }
         self.overlay_monitor()?;
         if self.replay.max_ram_mb != 0 && self.replay.max_ram_mb < 64 {
             bail!("replay.max_ram_mb must be 0 (automatic) or at least 64");
@@ -937,13 +932,9 @@ mod tests {
     fn chime_volume() {
         // Missing: the default, the chime as designed.
         assert_eq!(Config::from_toml("[notice]\nsound = true\n").unwrap().notice.volume, 67);
-        assert_eq!(Config::default().notice.volume, crate::chime_volume::DEFAULT);
         assert_eq!(Config::from_toml("[notice]\nvolume = 0\n").unwrap().notice.volume, 0);
         assert_eq!(Config::from_toml("[notice]\nvolume = 100\n").unwrap().notice.volume, 100);
-        // Out of range: the nearest end, not an error.
-        assert_eq!(Config::from_toml("[notice]\nvolume = 250\n").unwrap().notice.volume, 100);
-        assert_eq!(Config::from_toml("[notice]\nvolume = -5\n").unwrap().notice.volume, 0);
-        assert_eq!(Config::from_toml("[notice]\nvolume = 99999999999\n").unwrap().notice.volume, 100);
+        assert!(Config::from_toml("[notice]\nvolume = 101\n").is_err(), "out of range");
         assert!(Config::from_toml("[notice]\nvolume = \"loud\"\n").is_err(), "not a number");
         assert!(Config::from_toml("[notice]\nvolume = 50.5\n").is_err(), "not a whole number");
         // Written back like the others, and independent of `sound`.

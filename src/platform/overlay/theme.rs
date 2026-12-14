@@ -109,8 +109,8 @@ pub const DISABLED: f32 = 0.45;
 ///   128  header (64), tabs and the space around them
 /// +  96  4 section headings x (16 + 8)
 /// + 520  13 rows x (32 + 8): 3 video (quality, codec, replay buffer),
-///        4 audio, 3 hotkeys, 3 screens (overlay, saved notice, chime
-///        volume)
+///        4 audio, 3 hotkeys, 3 screens and sound (overlay, saved
+///        notice, chime volume)
 /// +  72  3 dividers x 24
 /// +   8  below the last row
 /// = 824

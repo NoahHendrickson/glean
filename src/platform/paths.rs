@@ -87,7 +87,8 @@ const HEADER: &str = "\
 # notice.corner        where the \"Clip saved\" card shows on the monitor that isn't recorded:
 #                      \"bottom_left\" (default), \"bottom_right\", \"top_left\", \"top_right\" or \"off\"
 # notice.sound         a short chime once a clip or recording is saved (default true)
-# notice.volume        the chime's volume, 0 (silent) to 100; 67 (default) plays it as designed, 100 is 12 dB louder
+# notice.volume        the chime's volume, 0 (silent) to 100:
+#                      67 (default) plays it as designed, 100 is 12 dB louder
 # overlay.monitor      where the overlay opens: \"primary\" (default) or \"focused\" (the monitor you're using)
 # updates.check_automatically  look for a new version at startup and daily; installs only on your click
 

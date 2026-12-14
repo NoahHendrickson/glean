@@ -336,22 +336,19 @@ const SLIDER_TRACK_H: f32 = 4.0;
 
 /// The slider's track in `r`: where 0 and 100 put the thumb's centre.
 fn slider_track(r: Rect) -> (f32, f32) {
-    (r.x + SLIDER_THUMB / 2.0, (r.right() - SLIDER_THUMB / 2.0).max(r.x + SLIDER_THUMB / 2.0))
+    (r.x + SLIDER_THUMB / 2.0, r.right() - SLIDER_THUMB / 2.0)
 }
 
 /// Where the thumb's centre is at `value` (0-100) on a slider in `r`.
 pub(super) fn slider_x(r: Rect, value: u8) -> f32 {
     let (x0, x1) = slider_track(r);
-    x0 + (x1 - x0) * value.min(100) as f32 / 100.0
+    x0 + (x1 - x0) * value as f32 / 100.0
 }
 
 /// The value (0-100, in steps of 1) at `x` on a slider in `r`; past an end,
 /// that end.
 pub(super) fn slider_value(r: Rect, x: f32) -> u8 {
     let (x0, x1) = slider_track(r);
-    if x1 <= x0 {
-        return 0;
-    }
     ((x - x0) / (x1 - x0) * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
