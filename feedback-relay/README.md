@@ -1,0 +1,243 @@
+# Reverie feedback relay
+
+A small Vercel Function that turns bug reports and feedback from the app's
+in-app bug button into GitHub issues. The app never talks to GitHub and the
+person never logs in: the app posts the report here, and the relay creates the
+issue with a GitHub token it keeps as a server-side secret.
+
+- Production URL: `https://reverie-feedback.vercel.app/api/feedback`
+- Vercel project: `reverie-feedback` in the personal scope (`noahhendricksons-projects`)
+- Deploys are manual (`vercel deploy --prod`); the project is not connected to Git.
+
+Layout:
+
+```
+api/feedback.js     the function (thin adapter)
+lib/relay.js        request handling, in order: method, type, size, JSON, validation, config, limits, GitHub
+lib/validate.js     body validation
+lib/format.js       cleaning, title, body, labels
+lib/ratelimit.js    per-caller and per-day limits, IP handling
+lib/github.js       the GitHub REST calls
+test/               unit tests (node:test, GitHub mocked)
+```
+
+No dependencies. Node 24.
+
+## Contract
+
+`POST /api/feedback` with `Content-Type: application/json`:
+
+```json
+{
+  "kind": "bug",
+  "text": "what the person typed",
+  "app": {
+    "version": "0.4.6",
+    "os": "Windows 11 26300",
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "display": "2560x1440 at 240 Hz",
+    "settings": "AV1, 120 fps, High, Max: Auto (300 Mbps), 1 min buffer on the SSD"
+  }
+}
+```
+
+- `kind`: `"bug"` or `"feedback"`, exactly.
+- `text`: required string, 1 to 4000 characters after trimming (counted in
+  Unicode code points, so an emoji is one character). Control characters and
+  bidi override characters are removed before the length is checked.
+- `app`: optional object. Each field is optional and a string of at most 200
+  characters. `null` for `app` or for a field, and empty strings, are treated
+  as absent. Newlines inside a field are flattened to spaces.
+- Any other field, at the top level or in `app`, is refused.
+- The body must be at most 16 KB (16384 bytes). This is checked from
+  `Content-Length` and again while reading, before anything is parsed.
+
+Responses are JSON (`Content-Type: application/json; charset=utf-8`), except
+where noted:
+
+| Status | Body | When |
+| --- | --- | --- |
+| 201 | `{"ok": true, "number": 123, "url": "https://github.com/.../issues/123"}` | Issue created. |
+| 400 | `{"ok": false, "error": "<short sentence>"}` | Bad body: wrong kind, empty or long text, unknown or long fields, not JSON, not UTF-8, wrong `Content-Type`, over 16 KB. |
+| 405 | `{"ok": false, "error": "Only POST is accepted."}` and `Allow: POST, OPTIONS` | Any method but POST and OPTIONS. |
+| 204 | no body, `Allow: POST, OPTIONS` | OPTIONS. No CORS headers: the caller is a desktop app, not a browser. |
+| 429 | `{"ok": false, "error": "..."}` and `Retry-After: <seconds>` | Too many from this address, or the day's cap is reached. |
+| 429 | plain text `Too Many Requests`, no `Retry-After` | The Vercel Firewall rule (below) stopped a caller that is hammering the endpoint. A well-behaved app hits the function's own JSON 429 first. |
+| 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached. |
+| 503 | `{"ok": false, "error": "The relay is not configured yet."}` | No `GITHUB_TOKEN`, or `GITHUB_REPO` is not `owner/name`. |
+| 500 | `{"ok": false, "error": "Something went wrong in the relay."}` | An unexpected error. Should not happen. |
+
+Validation runs before the configuration check, so a bad body is a 400 even
+while the relay has no token. No response ever contains the token, GitHub's
+error body or a stack trace.
+
+The app should treat any 429 as "slow down": parse the body only when the
+response says it is JSON, use `Retry-After` when present, and wait about 10
+minutes when it is not.
+
+## The issue it creates
+
+- Repository: `GITHUB_REPO`, default `NoahHendrickson/glean`.
+- Title: `Bug: <first line>` or `Feedback: <first line>`. The first non-empty
+  line is cut at 80 characters, at a word boundary when there is one in the
+  second half, and `...` marks the cut.
+- Body: the person's text in a code block, then a "Sent from the app" section
+  with the `app` fields that were given (also in a code block), then a one-line
+  note that it came from the in-app button.
+- Labels: `from-app` plus `bug` or `feedback`. If GitHub rejects the labels
+  (they do not exist and cannot be added implicitly), the relay creates them
+  and tries again; if that still fails, it creates the issue without labels.
+  The log line has `"labelled": false` when labels were not applied. Today
+  the repository has `bug` but not `from-app` or `feedback`.
+
+## How the text is made harmless
+
+Everything in the request comes from an anonymous caller and lands on a public
+tracker, so the relay assumes the worst of every field.
+
+1. **Cleaning.** All strings are made well-formed Unicode (lone surrogates
+   become U+FFFD), line endings become `\n`, tabs become spaces, and C0/C1
+   control characters, bidirectional marks and overrides (U+202A to U+202E,
+   U+2066 to U+2069 and others) and the byte order mark are removed, so text
+   cannot be hidden or shown reversed.
+2. **The text and the app fields go inside fenced code blocks.** GitHub
+   renders code blocks as literal text: `@name` and `@org/team` do not
+   notify anyone, `#12`, `GH-12`, `owner/repo#12` and issue URLs are not
+   linked and do not add "mentioned this" events to other issues, keywords
+   like "fixes #12" do nothing (they only act from pull requests and commits
+   anyway), and HTML, images, links, headings and tables are shown as text.
+3. **The text cannot close its code block.** The fence is made of more
+   backticks than the longest run of backticks in the content, and in
+   Markdown only a fence at least as long closes the block.
+4. **Long lines are wrapped** at 100 characters (at a space when possible,
+   otherwise a hard cut that never splits a character), and runs of more than
+   two blank lines are shortened, so the block does not scroll far sideways.
+   The app fields are single lines of at most 200 characters.
+5. **The title is plain text, but GitHub still links `#12` and `@name` in
+   titles,** so the relay puts a zero-width space after every `@` and `#` and
+   inside `GH-12`. The title reads the same but links nothing. Newlines,
+   control characters and runs of spaces are removed from it.
+
+The tests in `test/format.test.js` feed a body full of mentions, references,
+issue URLs, fences, HTML, images and very long lines through `buildBody` and
+check that none of it ends up outside a code block.
+
+## Abuse limits
+
+Three layers, each with honest limits:
+
+1. **Per caller, in the function: 5 per hour** (`RATE_LIMIT_PER_HOUR`),
+   sliding window, keyed by the full IPv4 address or the IPv6 /64. Refusals
+   are a JSON 429 with `Retry-After`. Only requests with a valid body count,
+   and they count when the relay is configured, whether or not GitHub then
+   succeeds. Limit: the counts live in the memory of one function instance.
+   With Fluid compute one instance serves many requests, so in practice this
+   holds for a quiet endpoint, but a new or second instance starts from zero.
+2. **Per caller, at the edge: the Vercel Firewall rule** "Feedback relay
+   per-IP limit" on this project: 10 requests to `/api/feedback` per IP per
+   10 minutes, fixed window. This one is shared across instances and runs
+   before the function, so a flood does not even invoke it. Hobby allows one
+   such rule per project and a window of at most 10 minutes. Its 429 is plain
+   text with no `Retry-After`. Counters are per Vercel region.
+3. **Per day, for everyone: 50 issues** (`DAILY_CAP`, at most 100), reset at
+   00:00 UTC. Before creating an issue, the relay asks GitHub for the newest
+   100 issues labelled `from-app` and counts those created today, so the cap
+   survives restarts and covers all instances. An in-memory count backs it
+   up. Limits: two requests at the same moment can both see room, so a burst
+   can go a little over; an issue that loses its `from-app` label stops
+   counting; if GitHub cannot answer the count, the in-memory count decides.
+
+There is no durable store of its own. Vercel's first-party stores on the
+Hobby plan (Edge Config, Blob) are not built for counters that change on
+every request, and the Redis-style stores come from the Marketplace (Upstash
+and others) and need accepting a provider's terms, so none was added. If the owner adds one later, the
+per-caller limit in `lib/ratelimit.js` is the part to move into it.
+
+Bodies over 16 KB are refused before parsing.
+
+## Logs
+
+One JSON line per request in the function logs (`vercel logs`), with the time,
+method, status, outcome (`created`, `invalid`, `too_large`, `method`,
+`not_configured`, `limited_caller`, `limited_daily`, `github_refused`,
+`github_unreachable`, `error`), the kind, the length of the text, the number
+of app fields, the issue number, GitHub's status code when it refused, and the
+IP cut to /24 (IPv4) or /48 (IPv6). The text itself and the full IP are never
+logged.
+
+## Environment variables
+
+| Name | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `GITHUB_TOKEN` | yes, to switch it on | none | Fine-grained token with Issues read and write on the one repository. Without it the relay answers 503. |
+| `GITHUB_REPO` | no | `NoahHendrickson/glean` | `owner/name` of the repository that gets the issues. |
+| `RATE_LIMIT_PER_HOUR` | no | `5` | Reports per caller per hour (1 to 1000). |
+| `DAILY_CAP` | no | `50` | Issues per UTC day for everyone (1 to 100). |
+
+Changing a variable takes effect on the next deployment.
+
+## Tests
+
+```
+npm test
+```
+
+Runs `node --test test/*.test.js`. No install step. GitHub is replaced by a
+mock in every test, and the global `fetch` is replaced by one that throws, so
+no test can reach the real API.
+
+## Deploy
+
+From this folder, with the Vercel CLI logged in:
+
+```
+vercel link --project reverie-feedback --scope noahhendricksons-projects --yes   # once per checkout
+vercel deploy --prod
+```
+
+`vercel link` writes `.vercel/` and may write a `.env.local` with a
+short-lived Vercel token; both are ignored by Git and by deploys.
+
+## Switch it on (first time)
+
+1. On GitHub: Settings, Developer settings, Personal access tokens,
+   Fine-grained tokens, Generate new token.
+   - Resource owner: the account that owns the repository.
+   - Repository access: Only select repositories, and pick only the app's
+     repository.
+   - Permissions: Repository permissions, Issues: Read and write. (Metadata:
+     Read-only is added automatically.) Nothing else.
+   - Expiration: your choice; note the date, the relay stops (502) when it
+     expires.
+2. On Vercel: project `reverie-feedback`, Settings, Environment Variables, add
+   `GITHUB_TOKEN` with the token as its value, for Production, marked
+   Sensitive. Or from this folder: `vercel env add GITHUB_TOKEN production --sensitive`.
+3. Redeploy so the variable is picked up: Deployments, the latest production
+   deployment, Redeploy; or `vercel deploy --prod` from this folder.
+4. Send one test report from the app and check that the issue appears with
+   its labels.
+
+## Rotate the token
+
+1. Generate a new fine-grained token as above.
+2. In Vercel, edit `GITHUB_TOKEN` and paste the new value (or
+   `vercel env rm GITHUB_TOKEN production` then `vercel env add ...`).
+3. Redeploy.
+4. Revoke the old token on GitHub.
+
+If the token leaks, revoke it on GitHub first; the relay answers 502 until the
+new one is deployed.
+
+## After the repository is renamed
+
+1. Set `GITHUB_REPO` to the new `owner/name` in Vercel (Production).
+2. Redeploy.
+
+The default in `lib/relay.js` (`DEFAULT_REPO`) is the only other place the
+name appears; update it when convenient. A fine-grained token selects the
+repository itself, not its name, so the token keeps working after a rename.
+Until `GITHUB_REPO` is updated, GitHub redirects the old name. Depending on
+the redirect, the issue is either still created in the renamed repository or
+the relay answers 502; it does not go anywhere else. Update the variable
+anyway, and do it before anyone could create a new repository at the old
+name.

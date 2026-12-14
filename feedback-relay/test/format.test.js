@@ -1,0 +1,146 @@
+import './helpers.js';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildTitle, buildBody, buildLabels, wrapLines, fenceFor, cleanText, truncateAtWord } from '../lib/format.js';
+
+const ZWSP = '\u200B';
+
+test('title uses the kind and the first non-empty line', () => {
+  assert.equal(buildTitle('bug', '\n\n  Crash when saving  \nmore detail'), 'Bug: Crash when saving');
+  assert.equal(buildTitle('feedback', 'Love the overlay'), 'Feedback: Love the overlay');
+});
+
+test('title is cut near 80 characters at a word boundary', () => {
+  const words = 'replay buffer stops after switching the encoder while a game is in exclusive fullscreen mode';
+  const title = buildTitle('bug', words);
+  const summary = title.slice('Bug: '.length);
+  assert.ok(summary.endsWith('...'));
+  assert.ok(Array.from(summary).length <= 83);
+  assert.ok(words.startsWith(summary.slice(0, -3)));
+  assert.notEqual(summary.at(-4), ' ');
+  // The cut falls on a word boundary.
+  assert.equal(words[summary.length - 3], ' ');
+});
+
+test('title hard-cuts a single very long word', () => {
+  const summary = truncateAtWord('x'.repeat(300), 80);
+  assert.equal(summary, 'x'.repeat(80) + '...');
+});
+
+test('title collapses whitespace and drops control and bidi characters', () => {
+  assert.equal(buildTitle('bug', 'a\t\tb\u0007c \u202Eevil'), 'Bug: a bc evil');
+});
+
+test('title cannot mention people or reference issues', () => {
+  const title = buildTitle('bug', '@octocat @org/team fixes #12 and GH-34 and owner/repo#5');
+  assert.ok(!/@[A-Za-z0-9]/.test(title));
+  assert.ok(!/#\d/.test(title));
+  assert.ok(!/GH-\d/i.test(title));
+  assert.equal(title.replaceAll(ZWSP, ''), 'Bug: @octocat @org/team fixes #12 and GH-34 and owner/repo#5');
+});
+
+test('fence is always longer than any backtick run in the content', () => {
+  assert.equal(fenceFor('plain'), '```');
+  assert.equal(fenceFor('```'), '````');
+  assert.equal(fenceFor('a ````` b ``` c'), '``````');
+});
+
+test('wrapLines keeps short lines, wraps at spaces, hard-cuts long words', () => {
+  assert.equal(wrapLines('short\nlines'), 'short\nlines');
+  const wrapped = wrapLines(`${'word '.repeat(50)}`.trim(), 20);
+  for (const line of wrapped.split('\n')) assert.ok(line.length <= 20, line);
+  assert.equal(wrapped.replace(/\n/g, ' '), 'word '.repeat(50).trim());
+  assert.equal(wrapLines('y'.repeat(45), 20), `${'y'.repeat(20)}\n${'y'.repeat(20)}\n${'y'.repeat(5)}`);
+});
+
+test('wrapLines counts code points, so it never splits an emoji', () => {
+  const out = wrapLines('\u{1F600}'.repeat(25), 10).split('\n');
+  assert.deepEqual(out.map((l) => Array.from(l).length), [10, 10, 5]);
+  for (const line of out) assert.equal(line, line.toWellFormed());
+});
+
+test('wrapLines keeps at most two blank lines in a row', () => {
+  assert.equal(wrapLines('a\n\n\n\n\n\nb\n\n\n'), 'a\n\n\nb');
+});
+
+test('cleanText fixes line endings, tabs, lone surrogates and controls', () => {
+  assert.equal(cleanText('a\r\nb\rc\u2028d'), 'a\nb\nc\nd');
+  assert.equal(cleanText('a\tb'), 'a    b');
+  assert.equal(cleanText('x\uD800y'), 'x\uFFFDy');
+  assert.equal(cleanText('\u0000a\u001Bb\u007Fc\u0090d\uFEFFe\u2066f'), 'abcdef');
+});
+
+// Returns the lines of the body that sit outside fenced code blocks, so the
+// tests can check that nothing the caller sent ended up there.
+function outsideFences(body) {
+  const lines = body.split('\n');
+  const outside = [];
+  let fence = null;
+  for (const line of lines) {
+    const m = line.match(/^(`{3,})/);
+    if (fence === null) {
+      if (m) fence = m[1];
+      else outside.push(line);
+    } else if (m && m[1].length >= fence.length && line.trim() === m[1]) {
+      fence = null;
+    }
+  }
+  assert.equal(fence, null, 'every fence is closed');
+  return outside.join('\n');
+}
+
+const NASTY = [
+  '@octocat please look, cc @org/security-team',
+  'Fixes #1, closes #2, resolves NoahHendrickson/glean#3, GH-4',
+  'https://github.com/NoahHendrickson/glean/issues/5',
+  '```',
+  '</details><img src=x onerror=alert(1)><!--',
+  '![tracker](https://evil.example/pixel.png) [click](javascript:alert(1))',
+  '`````',
+  '# Heading',
+  '| a | b |',
+  'x'.repeat(500),
+].join('\n');
+
+test('body keeps all caller text inside code blocks', () => {
+  const body = buildBody({
+    kind: 'bug',
+    text: NASTY,
+    app: { version: '```` @octocat #9', os: '<script>alert(1)</script>', settings: '![x](y)' },
+  });
+  const outside = outsideFences(body);
+  for (const needle of ['octocat', '#1', 'glean/issues', '<img', '<script', '![', 'javascript:', '# Heading', 'xxxx']) {
+    assert.ok(!outside.includes(needle), `found ${needle} outside the code blocks`);
+  }
+  // The structure we put around it is still there.
+  assert.match(outside, /#### Sent from the app/);
+  assert.match(outside, /<sub>Sent anonymously/);
+});
+
+test('body text block cannot be closed early by backticks in the text', () => {
+  const body = buildBody({ kind: 'bug', text: 'before\n`````\nafter', app: {} });
+  assert.ok(body.startsWith('``````text\nbefore\n`````\nafter\n``````\n'));
+});
+
+test('body lists only the app fields that were given, one per line', () => {
+  const body = buildBody({ kind: 'feedback', text: 'hi', app: { version: '0.4.6', gpu: 'RTX 5090' } });
+  assert.match(body, /```text\nVersion   0\.4\.6\nGPU       RTX 5090\n```/);
+  assert.ok(!body.includes('OS '));
+});
+
+test('body says so when no app details were sent', () => {
+  assert.match(buildBody({ kind: 'bug', text: 'hi', app: {} }), /No app details were sent\./);
+});
+
+test('body lines are at most 100 characters wide', () => {
+  const body = buildBody({ kind: 'bug', text: NASTY + '\n' + 'word '.repeat(300), app: {} });
+  for (const line of body.split('\n')) {
+    if (line.startsWith('<sub>')) continue;
+    assert.ok(Array.from(line).length <= 100, `line too long: ${line.length}`);
+  }
+});
+
+test('labels are from-app plus the kind', () => {
+  assert.deepEqual(buildLabels('bug'), ['from-app', 'bug']);
+  assert.deepEqual(buildLabels('feedback'), ['from-app', 'feedback']);
+});
