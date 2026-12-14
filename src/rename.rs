@@ -243,6 +243,9 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     let mut tmp = to.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    // The rename replaces a file that appeared at `to` since the caller
+    // checked; accepted, since Reverie holds the single-instance lock and
+    // only the owner, by hand, could make one in that moment.
     let copied = fs::copy(from, &tmp).and_then(|_| fs::rename(&tmp, to));
     if copied.is_err() {
         let _ = fs::remove_file(&tmp);
