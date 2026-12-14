@@ -243,40 +243,26 @@ fn file_name(p: &Path) -> String {
 pub fn clean_up(after_update: bool) {
     let Ok(paths) = Paths::current() else { return };
     let _ = fs::remove_file(&paths.new);
-    let mut olds: Vec<PathBuf> = vec![paths.old.clone()];
-    olds.retain(|old| match fs::remove_file(old) {
-        Ok(()) => {
-            log::info!("update: removed {}", old.display());
-            false
-        }
-        Err(_) => old.exists(),
-    });
-    if olds.is_empty() {
+    if !paths.old.exists() {
+        return;
+    }
+    if fs::remove_file(&paths.old).is_ok() {
+        log::info!("update: removed {}", paths.old.display());
         return;
     }
     if !after_update {
-        for old in &olds {
-            log::warn!("update: couldn't remove {}", old.display());
-        }
+        log::warn!("update: couldn't remove {}", paths.old.display());
         return;
     }
     let _ = std::thread::Builder::new().name("update-cleanup".into()).spawn(move || {
         super::background_thread();
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(500));
-            olds.retain(|old| {
-                let gone = fs::remove_file(old).is_ok() || !old.exists();
-                if gone {
-                    log::info!("update: removed {}", old.display());
-                }
-                !gone
-            });
-            if olds.is_empty() {
+            if fs::remove_file(&paths.old).is_ok() || !paths.old.exists() {
+                log::info!("update: removed {}", paths.old.display());
                 return;
             }
         }
-        for old in &olds {
-            log::warn!("update: couldn't remove {}; it will be removed next start", old.display());
-        }
+        log::warn!("update: couldn't remove {}; it will be removed next start", paths.old.display());
     });
 }
