@@ -38,14 +38,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
     HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_CAPTURECHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -601,7 +602,16 @@ impl Shared {
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = self.mouse_point(lparam);
-                let effects = self.panel.try_borrow_mut().map(|mut p| p.mouse_down(x, y)).unwrap_or_default();
+                let (effects, dragging) = self
+                    .panel
+                    .try_borrow_mut()
+                    .map(|mut p| (p.mouse_down(x, y), p.volume_grab.is_some()))
+                    .unwrap_or_default();
+                // The volume slider follows the pointer, and hears the
+                // button let go, outside the window too.
+                if dragging {
+                    unsafe { SetCapture(hwnd) };
+                }
                 self.relayout();
                 self.run(effects);
                 LRESULT(0)
@@ -609,8 +619,21 @@ impl Shared {
             WM_LBUTTONUP => {
                 let (x, y) = self.mouse_point(lparam);
                 let effects = self.panel.try_borrow_mut().map(|mut p| p.mouse_up(x, y)).unwrap_or_default();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 self.relayout();
                 self.run(effects);
+                LRESULT(0)
+            }
+            // Capture taken away mid-drag (another window, Alt+Tab): the
+            // drag ends where it is, as if the button were let go.
+            WM_CAPTURECHANGED => {
+                let effects = self.panel.try_borrow_mut().map(|mut p| p.end_volume_drag()).unwrap_or_default();
+                if !effects.is_empty() {
+                    self.relayout();
+                    self.run(effects);
+                }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {

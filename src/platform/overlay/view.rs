@@ -165,6 +165,13 @@ pub enum Kind {
     TextBox {
         placeholder: &'static str,
     },
+    /// A horizontal slider from 0 to 100: a track, accent-filled up to the
+    /// raised round thumb. `dragging` while its thumb is held, wherever
+    /// the pointer is.
+    Slider {
+        value: u8,
+        dragging: bool,
+    },
 }
 
 /// What a dropdown row shows in its 16 DIP column before the label.
@@ -321,6 +328,32 @@ const LENGTH_HINT: &str = "Like 3:30, 90s or 4m.";
 const CAPTURE_HINT: &str = "Press the new combination. Esc cancels.";
 /// Space kept between a dropdown list and its button, and the panel edge.
 const MENU_GAP: f32 = 4.0;
+/// The volume slider: a 16 DIP round thumb on a 4 DIP track, which stops
+/// half a thumb inside the control at each end, so the thumb never pokes
+/// out of it.
+pub(super) const SLIDER_THUMB: f32 = 16.0;
+const SLIDER_TRACK_H: f32 = 4.0;
+
+/// The slider's track in `r`: where 0 and 100 put the thumb's centre.
+fn slider_track(r: Rect) -> (f32, f32) {
+    (r.x + SLIDER_THUMB / 2.0, (r.right() - SLIDER_THUMB / 2.0).max(r.x + SLIDER_THUMB / 2.0))
+}
+
+/// Where the thumb's centre is at `value` (0-100) on a slider in `r`.
+pub(super) fn slider_x(r: Rect, value: u8) -> f32 {
+    let (x0, x1) = slider_track(r);
+    x0 + (x1 - x0) * value.min(100) as f32 / 100.0
+}
+
+/// The value (0-100, in steps of 1) at `x` on a slider in `r`; past an end,
+/// that end.
+pub(super) fn slider_value(r: Rect, x: f32) -> u8 {
+    let (x0, x1) = slider_track(r);
+    if x1 <= x0 {
+        return 0;
+    }
+    ((x - x0) / (x1 - x0) * 100.0).round().clamp(0.0, 100.0) as u8
+}
 
 pub(super) fn button(text: &Text, label: &str, hint: Option<&str>, style: ButtonStyle, dot: Option<Color>, icon: Option<Icon>) -> (f32, Kind) {
     let font = if style == ButtonStyle::Link { Font::ControlMedium } else { Font::Control };
@@ -983,15 +1016,33 @@ impl Panel {
         problems.extend(self.hotkey_notices().into_iter().map(|n| (n.to_string(), AMBER)));
         lines(b, &mut y, cx, control_w, problems);
 
-        // Which monitor the overlay opens on, and where the "Clip saved"
-        // card shows (on a monitor that isn't recorded).
+        // Which monitor the overlay opens on, where the "Clip saved" card
+        // shows (on a monitor that isn't recorded), and the chime's volume.
         divider(b, &mut y, w);
-        heading(b, &mut y, w, "Screens");
+        heading(b, &mut y, w, "Screens and sound");
         row_label(b, y, "Overlay opens on");
         self.select(b, control(y, select_w), Select::OverlayMonitor, false);
         y += pitch;
         row_label(b, y, "Saved notice");
         self.select(b, control(y, select_w), Select::Notice, false);
+        y += pitch;
+
+        // The chime's volume, as wide as the dropdowns, with its value
+        // after it ("Off" at 0). `notice.sound` has no control here: while
+        // it is off in reverie.toml, the slider is dimmed and out of the
+        // tab order, and the row says why.
+        row_label(b, y, "Chime volume");
+        let sound = cfg.notice.sound;
+        let volume = cfg.notice.volume;
+        let slider = control(y, select_w);
+        b.push(slider, Some(Id::Volume), sound, Kind::Slider { value: volume, dragging: self.volume_grab.is_some() });
+        let reading = if !sound || volume == 0 { "Off".to_string() } else { format!("{volume}%") };
+        let reading_w = text.measure("100%", Font::Control) + 1.0;
+        let value = Rect { x: slider.right() + GRID, w: reading_w, ..slider };
+        b.label(value, reading, Font::Control, Align::Leading, if sound { TEXT } else { TEXT.fade(DISABLED) });
+        if !sound {
+            status(b, value.right() + 2.0 * GRID, y, right, "Turned off in reverie.toml (notice.sound)".into(), TEXT_TERTIARY);
+        }
         y += pitch;
 
         let content_h = y + GRID - viewport.y;
@@ -1317,6 +1368,19 @@ impl Panel {
                 } else {
                     t.border(r, THUMB_RADIUS, HAIRLINE);
                 }
+            }
+            Kind::Slider { value, dragging } => {
+                let k = if s.enabled { 1.0 } else { DISABLED };
+                let (x0, x1) = slider_track(r);
+                let track = Rect::new(x0, r.center_y() - SLIDER_TRACK_H / 2.0, x1 - x0, SLIDER_TRACK_H);
+                let x = slider_x(r, *value);
+                t.fill_round(track, SLIDER_TRACK_H / 2.0, Color::white(0.12).fade(k));
+                if *value > 0 {
+                    t.fill_round(Rect { w: x - x0, ..track }, SLIDER_TRACK_H / 2.0, ACCENT.fade(k));
+                }
+                let thumb = Rect::new(x - SLIDER_THUMB / 2.0, r.center_y() - SLIDER_THUMB / 2.0, SLIDER_THUMB, SLIDER_THUMB);
+                let fill = if *dragging { FACE_PRESSED } else { face(s) };
+                raised(t, thumb, SLIDER_THUMB / 2.0, fill.fade(k), HAIRLINE.fade(k), k);
             }
             Kind::Dropdown { label, detail, open, warn } => {
                 let bg = if *open { FACE_PRESSED } else { face(s) };

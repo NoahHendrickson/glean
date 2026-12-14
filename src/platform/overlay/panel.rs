@@ -22,10 +22,11 @@ use crate::update::Tone;
 
 use super::feedback_form::{FeedbackForm, Part};
 use super::format::{
-    self, Mods, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_RETURN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+    self, Mods, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use super::render::Text;
-use super::view::{Item, Kind};
+use super::view::{Item, Kind, slider_value, slider_x};
 use super::{Action, Model};
 
 /// How long "Click again to delete" stays armed.
@@ -53,6 +54,8 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Scroll distance for one wheel notch, in DIPs (six grid units).
 const WHEEL_STEP: f32 = 48.0;
+/// How far Left and Right move the chime volume slider, in percent.
+const VOLUME_STEP: u8 = 5;
 
 pub const FPS_CHOICES: [u32; 4] = [60, 120, 144, 240];
 /// The fixed maximum bitrates offered, in Mbps, after Auto.
@@ -332,6 +335,8 @@ pub enum Id {
     Choice(Select, usize),
     Hotkey(HotkeyField),
     HotkeyReset(HotkeyField),
+    /// The chime volume slider (`notice.volume`).
+    Volume,
     /// "Update to X.Y.Z" in the header, once an update is known: installs
     /// it, like the menu's updates row.
     UpdateLink,
@@ -428,6 +433,12 @@ pub struct Panel {
     /// The feedback form behind the bug button. Its draft and sends are
     /// the app's (`Model::feedback`), so they outlive the overlay.
     pub feedback: FeedbackForm,
+    /// While the volume slider's thumb is dragged: where on the thumb it
+    /// was taken, from its centre, so it doesn't jump under the pointer.
+    pub volume_grab: Option<f32>,
+    /// A held arrow, Home or End key stepped the volume: its preview plays
+    /// once, when the key is let go.
+    volume_held: bool,
 }
 
 impl Panel {
@@ -462,6 +473,8 @@ impl Panel {
             sent: None,
             install_armed_at: None,
             feedback,
+            volume_grab: None,
+            volume_held: false,
         }
     }
 
@@ -1085,6 +1098,13 @@ impl Panel {
         if self.feedback.open && self.form_mouse_move(x, y) {
             return true;
         }
+        if let Some(grab) = self.volume_grab {
+            if let Some(r) = self.rect_of(Id::Volume) {
+                self.set_volume(slider_value(r, x - grab));
+            }
+            self.hover = self.hit(x, y);
+            return true;
+        }
         let hover = self.hit(x, y);
         let changed = hover != self.hover;
         self.hover = hover;
@@ -1101,7 +1121,11 @@ impl Panel {
     pub fn mouse_leave(&mut self) {
         self.pointer = None;
         self.hover = None;
-        self.pressed = None;
+        // A drag of the volume slider goes on outside the window (`ui.rs`
+        // captures the mouse for it) until the button is let go.
+        if self.volume_grab.is_none() {
+            self.pressed = None;
+        }
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Vec<Effect> {
@@ -1129,6 +1153,20 @@ impl Panel {
             self.focus = id;
         }
         self.focus_visible = false;
+        // On the thumb, the drag takes it where it was grabbed; elsewhere on
+        // the track, the thumb jumps to the pointer first.
+        if id == Some(Id::Volume)
+            && let Some(r) = self.rect_of(Id::Volume)
+        {
+            let thumb = slider_x(r, self.settings().notice.volume);
+            let grab = x - thumb;
+            if grab.abs() <= super::view::SLIDER_THUMB / 2.0 {
+                self.volume_grab = Some(grab);
+            } else {
+                self.volume_grab = Some(0.0);
+                self.set_volume(slider_value(r, x));
+            }
+        }
         // A click anywhere else ends hotkey capture and commits the length
         // being typed, like leaving a text box.
         if let Some(field) = self.capture
@@ -1145,6 +1183,9 @@ impl Panel {
 
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Vec<Effect> {
         self.feedback.text.end_drag();
+        if self.volume_grab.is_some() {
+            return self.end_volume_drag();
+        }
         let id = self.hit(x, y);
         let pressed = self.pressed.take();
         match id {
@@ -1258,9 +1299,72 @@ impl Panel {
                     out = self.activate(id);
                 }
             }
+            // Each step is heard at once.
+            _ if self.volume_key(vk) => {
+                if self.step_volume(vk) {
+                    out.extend(self.preview_chime());
+                }
+            }
             _ => return None,
         }
         Some(out)
+    }
+
+    /// The key moves the focused volume slider: Left and Right by
+    /// `VOLUME_STEP`, Home and End to either end.
+    fn volume_key(&self, vk: u16) -> bool {
+        matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END)
+            && self.focus == Some(Id::Volume)
+            && !self.feedback.open
+            && self.capture.is_none()
+            && self.dropdown.is_none()
+            && self.length_edit.is_none()
+            && self.is_present(Id::Volume)
+    }
+
+    /// Moves the volume for a `volume_key`. True if it changed.
+    fn step_volume(&mut self, vk: u16) -> bool {
+        self.focus_visible = true;
+        let v = self.settings().notice.volume;
+        let max = crate::chime_volume::MAX;
+        let next = match vk {
+            VK_LEFT => v.saturating_sub(VOLUME_STEP),
+            VK_RIGHT => v.saturating_add(VOLUME_STEP).min(max),
+            VK_HOME => 0,
+            _ => max,
+        };
+        self.set_volume(next)
+    }
+
+    /// Sets the chime volume in the draft. True if it changed.
+    fn set_volume(&mut self, volume: u8) -> bool {
+        if self.settings().notice.volume == volume {
+            return false;
+        }
+        self.edit(|c| c.notice.volume = volume);
+        true
+    }
+
+    /// The volume slider's drag ends (the button let go, or the mouse
+    /// capture lost): the chime plays once at the level it ended on.
+    pub fn end_volume_drag(&mut self) -> Vec<Effect> {
+        if self.volume_grab.take().is_none() {
+            return Vec::new();
+        }
+        self.pressed = None;
+        self.preview_chime().into_iter().collect()
+    }
+
+    /// The clip-saved chime at the draft's volume, unless the chime is off
+    /// (`notice.sound`, or volume 0).
+    fn preview_chime(&self) -> Option<Effect> {
+        let n = &self.settings().notice;
+        (n.sound && n.volume > 0).then_some(Effect::Send(Action::PreviewChime(n.volume)))
+    }
+
+    /// Where an item is on screen, as last laid out.
+    fn rect_of(&self, id: Id) -> Option<super::theme::Rect> {
+        self.items.iter().find(|i| i.id == Some(id)).map(|i| i.rect)
     }
 
     /// A key held down, repeating. Enter and Space act once per press: a
@@ -1272,6 +1376,13 @@ impl Panel {
         }
         match vk {
             VK_RETURN | VK_SPACE => Some(Vec::new()),
+            // A held key keeps stepping the volume; it is heard once, at
+            // the level it ends on, when the key is let go (`key_up`).
+            _ if self.volume_key(vk) => {
+                self.step_volume(vk);
+                self.volume_held = true;
+                Some(Vec::new())
+            }
             _ => self.key_down(vk, mods),
         }
     }
@@ -1280,6 +1391,10 @@ impl Panel {
     pub fn key_up(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
         if self.feedback.opening_key == Some(vk) {
             self.feedback.opening_key = None;
+        }
+        if self.volume_held && matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) {
+            self.volume_held = false;
+            return Some(self.preview_chime().into_iter().collect());
         }
         match self.capture {
             Some(field) if vk == VK_SNAPSHOT => {
@@ -1481,8 +1596,9 @@ impl Panel {
                     self.length_edit = Some(String::new());
                 }
             }
-            // Nothing to do: their tooltips show on hover and focus.
-            Id::BufferInfo | Id::QualityInfo => {}
+            // Nothing to do: their tooltips show on hover and focus. The
+            // volume slider moves with the pointer and the arrow keys.
+            Id::BufferInfo | Id::QualityInfo | Id::Volume => {}
             Id::Select(select) => {
                 if self.dropdown.is_some_and(|d| d.select == select) {
                     self.close_dropdown();
@@ -2510,5 +2626,154 @@ mod tests {
         let p = panel(cfg);
         assert_eq!(p.select_label(Select::Device(DeviceKind::Mic)), "Headset (not connected)");
         assert_eq!(p.choices(Select::Device(DeviceKind::Mic))[0].label, "Windows default");
+    }
+
+    /// The chime's volume previews the panel asked for, in order.
+    fn previews(effects: &[Effect]) -> Vec<u8> {
+        effects.iter().filter_map(|e| if let Effect::Send(Action::PreviewChime(v)) = e { Some(*v) } else { None }).collect()
+    }
+
+    fn volume_rect(p: &Panel) -> super::super::theme::Rect {
+        p.rect_of(Id::Volume).expect("the volume slider")
+    }
+
+    #[test]
+    fn slider_positions_and_values_agree() {
+        let r = super::super::theme::Rect::new(100.0, 0.0, 220.0, 32.0);
+        for v in 0..=100 {
+            assert_eq!(slider_value(r, slider_x(r, v)), v);
+        }
+        // The thumb stays inside the control; past an end reads as the end.
+        assert_eq!(slider_x(r, 0), 108.0);
+        assert_eq!(slider_x(r, 100), 312.0);
+        assert_eq!(slider_value(r, -500.0), 0);
+        assert_eq!(slider_value(r, 5000.0), 100);
+    }
+
+    #[test]
+    fn the_volume_slider_follows_the_mouse_and_previews_on_release() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = volume_rect(&p);
+        let y = r.center_y();
+        assert_eq!(p.settings().notice.volume, 67);
+
+        // A click on the track jumps there, and is heard once let go.
+        let at = |v: u8| slider_x(r, v);
+        assert!(previews(&p.mouse_down(at(25), y)).is_empty());
+        assert_eq!(p.settings().notice.volume, 25);
+        assert_eq!(previews(&p.mouse_up(at(25), y)), [25]);
+        assert!(p.volume_grab.is_none());
+
+        // The thumb, taken off-centre, doesn't jump; it moves in steps of
+        // 1, silently, and is heard once at the end, even let go outside
+        // the window (the mouse is captured).
+        p.relayout(&text);
+        p.mouse_down(at(25) + 5.0, y);
+        assert_eq!(p.settings().notice.volume, 25);
+        assert!(p.mouse_move(at(40) + 5.0, y + 30.0));
+        assert_eq!(p.settings().notice.volume, 40);
+        p.mouse_move(at(40) + 5.0 + 0.3, y);
+        assert_eq!(p.settings().notice.volume, 40);
+        p.mouse_leave();
+        p.mouse_move(5000.0, -200.0);
+        assert_eq!(p.settings().notice.volume, 100);
+        assert_eq!(previews(&p.mouse_up(5000.0, -200.0)), [100]);
+        p.mouse_down(at(100), y);
+        p.mouse_move(-300.0, y);
+        assert_eq!(p.settings().notice.volume, 0);
+        // At 0 it is off: nothing to hear.
+        assert!(previews(&p.mouse_up(-300.0, y)).is_empty());
+
+        // Capture lost mid-drag ends the drag where it is.
+        p.relayout(&text);
+        p.mouse_down(at(50), y);
+        assert_eq!(previews(&p.end_volume_drag()), [50]);
+        assert!(p.end_volume_drag().is_empty());
+        p.mouse_move(at(80), y);
+        assert_eq!(p.settings().notice.volume, 50);
+
+        // The wheel scrolls the page; the volume stays.
+        p.mouse_move(at(50), y);
+        p.wheel(3.0);
+        p.wheel(-3.0);
+        assert_eq!(p.settings().notice.volume, 50);
+        // Saved like any other change.
+        assert!(p.dirty());
+    }
+
+    #[test]
+    fn the_volume_slider_from_the_keyboard() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        // In the tab order, right after the saved notice.
+        p.focus = Some(Id::Select(Select::Notice));
+        p.key_down(VK_TAB, Mods::default());
+        assert_eq!(p.focus, Some(Id::Volume));
+        assert!(p.focus_visible);
+
+        let key = |p: &mut Panel, vk| previews(&p.key_down(vk, Mods::default()).expect("used"));
+        assert_eq!(key(&mut p, VK_RIGHT), [72]);
+        assert_eq!(key(&mut p, VK_LEFT), [67]);
+        assert_eq!(key(&mut p, VK_END), [100]);
+        assert!(key(&mut p, VK_RIGHT).is_empty(), "already at the end");
+        assert!(key(&mut p, VK_HOME).is_empty(), "off: nothing to hear");
+        assert_eq!(p.settings().notice.volume, 0);
+        assert!(key(&mut p, VK_LEFT).is_empty());
+        assert_eq!(p.settings().notice.volume, 0);
+        assert_eq!(key(&mut p, VK_RIGHT), [5]);
+
+        // Held: it keeps stepping, silently, and is heard once on release.
+        assert!(previews(&p.key_repeat(VK_RIGHT, Mods::default()).unwrap()).is_empty());
+        assert!(previews(&p.key_repeat(VK_RIGHT, Mods::default()).unwrap()).is_empty());
+        assert_eq!(p.settings().notice.volume, 15);
+        assert_eq!(previews(&p.key_up(VK_RIGHT, Mods::default()).unwrap()), [15]);
+        assert!(p.key_up(VK_RIGHT, Mods::default()).is_none());
+
+        // Enter and Space do nothing to it; the arrows elsewhere aren't used.
+        assert!(previews(&p.key_down(VK_RETURN, Mods::default()).unwrap()).is_empty());
+        assert_eq!(p.settings().notice.volume, 15);
+        p.focus = Some(Id::Select(Select::Notice));
+        assert!(p.key_down(VK_RIGHT, Mods::default()).is_none());
+        assert_eq!(p.settings().notice.volume, 15);
+    }
+
+    #[test]
+    fn the_volume_slider_reads_off_and_is_disabled_while_the_sound_is() {
+        let text = Text::new().unwrap();
+        let label = |p: &Panel, s: &str| p.items.iter().any(|i| matches!(&i.kind, Kind::Label { text, .. } if text == s));
+        let mut cfg = Config::default();
+        let mut p = panel(cfg.clone());
+        p.relayout(&text);
+        assert!(label(&p, "67%") && label(&p, "Chime volume"));
+        assert!(!label(&p, "Off"));
+        cfg.notice.volume = 0;
+        p = panel(cfg.clone());
+        p.relayout(&text);
+        assert!(label(&p, "Off"));
+        assert!(p.items.iter().any(|i| i.id == Some(Id::Volume) && i.enabled));
+
+        // `notice.sound = false`: dimmed, out of reach, and says why.
+        cfg.notice.volume = 40;
+        cfg.notice.sound = false;
+        p = panel(cfg);
+        p.relayout(&text);
+        let item = p.items.iter().find(|i| i.id == Some(Id::Volume)).unwrap();
+        assert!(!item.enabled);
+        assert!(matches!(item.kind, Kind::Slider { value: 40, dragging: false }));
+        assert!(label(&p, "Off") && label(&p, "Turned off in reverie.toml (notice.sound)"));
+        let r = item.rect;
+        assert_eq!(p.hit(slider_x(r, 40), r.center_y()), None);
+        p.mouse_down(slider_x(r, 90), r.center_y());
+        assert!(previews(&p.mouse_up(slider_x(r, 90), r.center_y())).is_empty());
+        assert_eq!(p.settings().notice.volume, 40);
+        p.focus = Some(Id::Select(Select::Notice));
+        p.key_down(VK_TAB, Mods::default());
+        assert_ne!(p.focus, Some(Id::Volume));
+        p.focus = Some(Id::Volume);
+        assert!(p.key_down(VK_RIGHT, Mods::default()).is_none());
+        assert_eq!(p.settings().notice.volume, 40);
     }
 }
