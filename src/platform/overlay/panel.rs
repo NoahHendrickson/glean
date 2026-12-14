@@ -1368,6 +1368,10 @@ impl Panel {
     fn scroll_into_view(&mut self, id: Id) {
         let Some(item) = self.items.iter().find(|i| i.id == Some(id)) else { return };
         let (Some(clip), rect) = (item.clip, item.rect) else { return };
+        // A form item scrolls the form's body, never what is behind it.
+        if matches!(id, Id::Form(_)) {
+            return self.scroll_body_to(rect, clip);
+        }
         let t = self.tab.index();
         let margin = 8.0;
         if rect.y < clip.y {

@@ -235,7 +235,10 @@ impl Panel {
     /// Lays out the text box before the items are built: as many lines as
     /// fit under the header with the rest of the form. In a short panel the
     /// box keeps its fewest lines and the body gets what is left, so the
-    /// buttons stay inside the panel; the body then scrolls.
+    /// buttons stay inside the panel; the body then scrolls. Below a panel
+    /// 270 DIPs tall (the 52 DIP form top, 210 DIPs of title row, three-line
+    /// box and buttons, and the 8 DIP margin) the body gets nothing and the
+    /// buttons run past the panel's bottom, as at 1280x720 with 250% scaling.
     pub(super) fn prepare_feedback(&mut self, text: &Text) {
         if !self.feedback.open {
             return;
@@ -251,7 +254,9 @@ impl Panel {
         f.text.layout(&Measured(text, textbox::FONT), w, rows);
     }
 
-    /// The wheel over a body too tall for its space scrolls it.
+    /// The wheel over a body too tall for its space scrolls it, a notch at
+    /// most `step` and at most the visible height less one caption line, so
+    /// no line is skipped.
     pub(super) fn form_wheel(&mut self, notches: f32, step: f32) -> bool {
         let link = self.items.iter().find(|i| i.id == Some(Id::Form(Part::Details)));
         let Some(view) = link.and_then(|i| i.clip) else { return false };
@@ -259,8 +264,24 @@ impl Panel {
             return false;
         }
         let f = &mut self.feedback;
-        f.body_scroll = (f.body_scroll - notches * step).clamp(0.0, f.body.1 - f.body.0);
+        let (shown, needed) = f.body;
+        let step = step.min(shown - LINE).max(1.0);
+        f.body_scroll = (f.body_scroll - notches * step).clamp(0.0, needed - shown);
         true
+    }
+
+    /// Scrolls the form's body so `rect`, one of its items as last built, is
+    /// inside `view`, with what margin the view has room for. The panel
+    /// behind the form doesn't move.
+    pub(super) fn scroll_body_to(&mut self, rect: Rect, view: Rect) {
+        let margin = ((view.h - rect.h) / 2.0).clamp(0.0, 8.0);
+        let f = &mut self.feedback;
+        if rect.y < view.y {
+            f.body_scroll -= view.y - rect.y + margin;
+        } else if rect.bottom() > view.bottom() {
+            f.body_scroll += rect.bottom() - view.bottom() + margin;
+        }
+        f.body_scroll = f.body_scroll.clamp(0.0, f.body.1 - f.body.0);
     }
 
     fn form_rect_w(&self) -> f32 {
@@ -424,7 +445,7 @@ mod tests {
     use super::*;
     use crate::feedback::{MSG_NETWORK, Outcome};
     use super::super::feedback_testing::{app_replies, click, fixed_system, open, panel, report_of, type_text};
-    use super::super::format::{Mods, VK_RETURN};
+    use super::super::format::{Mods, VK_RETURN, VK_TAB};
 
     #[test]
     fn counts_with_separators() {
@@ -487,6 +508,41 @@ mod tests {
     }
 
     #[test]
+    fn focus_scrolls_the_forms_body_and_not_what_is_behind_it() {
+        let (mut p, text) = short_panel();
+        p.tab = super::super::panel::Tab::Settings;
+        p.relayout(&text);
+        let behind = p.scroll;
+        open(&mut p, &text);
+        type_text(&mut p, "it froze");
+        p.relayout(&text);
+        let view = p.items.iter().find(|i| i.id == Some(Id::Form(Part::Details))).and_then(|i| i.clip).unwrap();
+        assert!(rect_of(&p, Id::Form(Part::Details)).bottom() > view.bottom(), "the link starts out of view");
+        let inside = |p: &Panel| {
+            let r = rect_of(p, Id::Form(Part::Details));
+            r.y >= view.y && r.bottom() <= view.bottom() && p.hit(r.x + r.w / 2.0, r.center_y()) == Some(Id::Form(Part::Details))
+        };
+        // Tab from the text box to the link, below the body's view.
+        p.focus = Some(Id::Form(Part::Text));
+        p.key_down(VK_TAB, Mods::default());
+        p.relayout(&text);
+        assert_eq!(p.focus, Some(Id::Form(Part::Details)));
+        assert!(inside(&p), "Tab down");
+        assert_eq!(p.scroll, behind, "the Settings behind the form moved");
+        // Shift+Tab from Cancel to the link, above the view.
+        p.feedback.details = true;
+        p.feedback.body_scroll = f32::MAX;
+        p.relayout(&text);
+        assert!(!inside(&p));
+        p.focus = Some(Id::Form(Part::Cancel));
+        p.key_down(VK_TAB, Mods { shift: true, ..Mods::default() });
+        p.relayout(&text);
+        assert_eq!(p.focus, Some(Id::Form(Part::Details)));
+        assert!(inside(&p), "Shift+Tab up");
+        assert_eq!(p.scroll, behind);
+    }
+
+    #[test]
     fn in_a_short_panel_the_buttons_stay_inside_and_the_body_scrolls() {
         let (mut p, text) = short_panel();
         open(&mut p, &text);
@@ -507,7 +563,9 @@ mod tests {
         p.mouse_move(view.x + 40.0, view.y + 2.0);
         p.wheel(-1.0);
         p.relayout(&text);
-        assert!(p.feedback.body_scroll > 0.0);
+        // A notch: the visible height less a caption line, so no line of
+        // the details is skipped.
+        assert_eq!(p.feedback.body_scroll, shown - LINE);
         assert!(rect_of(&p, Id::Form(Part::Details)).y < link.y);
         for _ in 0..50 {
             p.wheel(-1.0);
