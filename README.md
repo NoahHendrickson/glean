@@ -184,9 +184,9 @@ Run the tests on any OS with `cargo test --locked`. Local runs skip MP4 round tr
 
 Every pull request and push to `main` builds `glean.exe` and runs the tests on Windows. CI requires the media checks to run. To reproduce that locally, install FFmpeg with `libx265`, `libsvtav1`, HEVC and AV1 decoding, and put both `ffmpeg` and `ffprobe` on PATH.
 
-    GLEAN_REQUIRE_MEDIA=1 cargo test --locked
+    REVERIE_REQUIRE_MEDIA=1 cargo test --locked
 
-In PowerShell, set `$env:GLEAN_REQUIRE_MEDIA = '1'` before running `cargo test --locked`. The tests use software codecs and need no NVIDIA GPU.
+In PowerShell, set `$env:REVERIE_REQUIRE_MEDIA = '1'` before running `cargo test --locked`. The tests use software codecs and need no NVIDIA GPU.
 
 The NVENC bindings in `src/platform/nvenc_sys.rs` are generated from `third_party/nvenc/nvEncodeAPI.h`. To regenerate them, run `scripts/gen-nvenc-bindings.sh`.
 

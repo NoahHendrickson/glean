@@ -279,7 +279,7 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
         fs.mkdirSync(out);
         const cargo = spawnSync('cargo', ['test', '--locked', '--test', 'bench_pipeline', '--', '--ignored', '--nocapture'], {
             cwd: path.resolve(__dirname, '../..'), stdio: 'inherit',
-            env: { ...process.env, GLEAN_BENCH_SOURCE: files.clean, GLEAN_BENCH_OUT: out },
+            env: { ...process.env, REVERIE_BENCH_SOURCE: files.clean, REVERIE_BENCH_OUT: out },
         });
         assert.equal(cargo.status, 0, 'cargo test --test bench_pipeline failed');
         const made = JSON.parse(fs.readFileSync(path.join(out, 'pipeline.json'), 'utf8'));

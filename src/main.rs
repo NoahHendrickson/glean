@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    glean::platform::run()
+    reverie::platform::run()
 }
 
 #[cfg(not(windows))]

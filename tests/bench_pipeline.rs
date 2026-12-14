@@ -5,19 +5,19 @@
 //! no footage missing at either end, and the picture untouched.
 //!
 //! `node bench/bench.cjs selftest --pipeline` runs this test, giving it
-//! the source clip in GLEAN_BENCH_SOURCE and a folder for the results in
-//! GLEAN_BENCH_OUT. It is ignored in a plain `cargo test`, which has no
+//! the source clip in REVERIE_BENCH_SOURCE and a folder for the results in
+//! REVERIE_BENCH_OUT. It is ignored in a plain `cargo test`, which has no
 //! clip to give it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use glean::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
-use glean::mux::aac::split_adts;
-use glean::mux::av1::split_temporal_units;
-use glean::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
-use glean::ring::ReplayRing;
+use reverie::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
+use reverie::mux::aac::split_adts;
+use reverie::mux::av1::split_temporal_units;
+use reverie::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
+use reverie::ring::ReplayRing;
 
 /// Pretend the stream was captured an arbitrary time after boot, like QPC.
 const CLOCK_OFFSET: i64 = 123_456_789_012;
@@ -75,8 +75,8 @@ fn size(file: &Path) -> (u32, u32, u32) {
 #[test]
 #[ignore = "run by `node bench/bench.cjs selftest --pipeline`, which supplies the clip"]
 fn bench_stream_through_ring_and_writers() {
-    let source = PathBuf::from(std::env::var("GLEAN_BENCH_SOURCE").expect("GLEAN_BENCH_SOURCE: the clip to push through"));
-    let out = PathBuf::from(std::env::var("GLEAN_BENCH_OUT").expect("GLEAN_BENCH_OUT: a folder for the results"));
+    let source = PathBuf::from(std::env::var("REVERIE_BENCH_SOURCE").expect("REVERIE_BENCH_SOURCE: the clip to push through"));
+    let out = PathBuf::from(std::env::var("REVERIE_BENCH_OUT").expect("REVERIE_BENCH_OUT: a folder for the results"));
     std::fs::create_dir_all(&out).unwrap();
 
     // The video as the encoder emits it: a raw OBU stream, one temporal

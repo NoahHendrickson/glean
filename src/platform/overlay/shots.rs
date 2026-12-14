@@ -4,7 +4,7 @@
 //! writes PNGs. No window, capture or encoder, and no GPU.
 //!
 //! ```text
-//! GLEAN_UI_SHOTS=C:\some\folder cargo test --lib overlay_screenshots -- --ignored
+//! REVERIE_UI_SHOTS=C:\some\folder cargo test --lib overlay_screenshots -- --ignored
 //! ```
 //!
 //! Each scene is written at 100% and 150% scaling (`<scene>@100.png`,
@@ -479,9 +479,9 @@ fn greys(bitmap: &IWICBitmap, (x0, y0): (u32, u32), (x1, y1): (u32, u32)) -> Vec
 }
 
 #[test]
-#[ignore = "writes PNGs; run by name with GLEAN_UI_SHOTS set"]
+#[ignore = "writes PNGs; run by name with REVERIE_UI_SHOTS set"]
 fn overlay_screenshots() {
-    let dir = PathBuf::from(std::env::var_os("GLEAN_UI_SHOTS").expect("set GLEAN_UI_SHOTS to the folder for the PNGs"));
+    let dir = PathBuf::from(std::env::var_os("REVERIE_UI_SHOTS").expect("set REVERIE_UI_SHOTS to the folder for the PNGs"));
     std::fs::create_dir_all(&dir).unwrap();
     super::ensure_com();
     let wic: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
