@@ -34,6 +34,8 @@ The bitrate setting (`video.bitrate_mbps`, "up to N Mbps" in Settings) is a maxi
 
 Measured in Destiny at 1440p120 AV1 with a 300 Mbps maximum on an RTX 5090: High ran fights at 180-192 Mbps with an average AV1 quantizer index of 40-43 (lower is finer), where NVIDIA Instant Replay at about the same bitrate came to 47-56. Ultra came to index 28 at 285 Mbps, at the maximum for most of a fight. Recorded at once on the same frames, flat at 150 Mbps (index 49) and Ultra (index 25) couldn't be told apart by eye on the hardest 15 s, so High is the default and Ultra is for people who want the finest picture.
 
+While capture is running, **Use suggested** sets the maximum for the current resolution and selected frame rate. Changing either leaves your bitrate alone. The suggestion scales the tested 300 Mbps at 1440p120 by pixels per second for both codecs, rounded to the nearest 10 Mbps within the controls' 20–400 Mbps range. For flat and peak modes, the Quality info button also shows a suggested average (the maximum for flat, half for peak). Any peak average you set in `glean.toml` stays set.
+
 How the bitrate moves under the maximum is `video.rate_control` in `glean.toml`. Picking High or Ultra writes `rate_control = "quality"` (the default, so it isn't written out) and the level for the codec in use; a codec change keeps the option. Other modes and levels are set by hand in `glean.toml`, and Settings shows them as "Custom" without changing them:
 
 - `"quality"` (the default): holds a constant quality, `video.quality` (1-63 for AV1, 1-51 for HEVC, lower is finer; unset means High), and spends only what the scene needs, up to the maximum.

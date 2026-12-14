@@ -16,7 +16,7 @@ use anyhow::Result;
 
 use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
 use crate::media::VideoCodec;
-use crate::rate_control::{QualityOption, RateControl};
+use crate::rate_control::{BITRATE_RANGE, QualityOption, RateControl};
 use crate::update::Tone;
 
 use super::format::{self, Mods};
@@ -51,8 +51,6 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const WHEEL_STEP: f32 = 48.0;
 
 pub const FPS_CHOICES: [u32; 4] = [60, 120, 144, 240];
-/// (min, max, step) in Mbps.
-pub const BITRATE_RANGE: (u32, u32, u32) = (20, 400, 10);
 /// What `Config::validate` accepts for `replay.seconds`.
 pub const LENGTH_RANGE: (u32, u32) = (5, 1800);
 /// The replay length field holds at most this many characters.
@@ -322,6 +320,9 @@ pub enum Id {
     Delete(usize),
     BitrateDown,
     BitrateUp,
+    /// Carry the displayed ceiling so a resolution change between press
+    /// and release cancels the click.
+    UseBitrate(u32),
     /// The replay length's - and + (see `step_length`).
     LengthDown,
     LengthUp,
@@ -1342,6 +1343,7 @@ impl Panel {
             }
             Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
             Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
+            Id::UseBitrate(mbps) => self.edit(|c| c.video.bitrate_mbps = mbps),
             // A length being typed is dropped (a click commits it first;
             // see `mouse_down`), then the saved one steps.
             Id::LengthDown | Id::LengthUp => {
@@ -2108,16 +2110,31 @@ mod tests {
     fn quality_info_button_holds_the_size_tooltip() {
         let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
         p.model.capture_size = Some((2560, 1440));
-        let expected = super::super::format::quality_tooltip(false, Some((2560, 1440)), 120, 300, 90);
+        let expected = format::quality_tooltip(p.settings(), p.model.capture_size);
         assert_eq!(p.tooltip(Id::QualityInfo), Some(expected));
         // In one place only: the dropdown itself has none.
         assert_eq!(p.tooltip(Id::Select(Select::Quality)), None);
-        // It follows the settings: Custom shows only the bound.
+        // Flat has no size estimate, just the bound and a suggested rate.
         p.activate(Id::BitrateDown);
         p.draft.as_mut().unwrap().video.rate_control = "flat".into();
-        let custom = p.tooltip(Id::QualityInfo).unwrap();
-        assert_eq!(custom.last().unwrap(), "At up to 290 Mbps a 1 min 30 s clip is never more than about 3.3 GB.");
-        assert_eq!(custom.len(), 4);
+        assert_eq!(p.tooltip(Id::QualityInfo).unwrap().last().unwrap(), "Suggested maximum 300 Mbps, average 300 Mbps.");
+    }
+
+    #[test]
+    fn suggested_bitrate_only_changes_the_ceiling_on_request() {
+        let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 300\nrate_control = \"peak\"\naverage_mbps = 175\n").unwrap());
+        p.model.capture_size = Some((2560, 1440));
+        p.activate(Id::Choice(Select::Fps, 0));
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.bitrate_mbps, 300);
+        let info = p.tooltip(Id::QualityInfo).unwrap();
+        assert!(info.iter().any(|line| line == "Suggested maximum 150 Mbps, average 75 Mbps."));
+        p.activate(Id::UseBitrate(150));
+        let v = &p.settings().video;
+        assert_eq!((v.bitrate_mbps, v.average_mbps, v.rate_control.as_str()), (150, Some(175), "peak"));
+        assert_eq!(p.settings().rate_control().unwrap(), RateControl::Peak { average_mbps: 150 });
+        p.activate(Id::Choice(Select::Fps, 1));
+        assert_eq!(p.settings().video.bitrate_mbps, 150);
     }
 
     #[test]

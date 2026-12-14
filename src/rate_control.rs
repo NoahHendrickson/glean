@@ -47,7 +47,7 @@ impl RateControl {
                 if video.average_mbps == Some(0) {
                     bail!("video.average_mbps must be at least 1");
                 }
-                let average_mbps = video.average_mbps.unwrap_or((video.bitrate_mbps / 2).max(1));
+                let average_mbps = video.average_mbps.unwrap_or(peak_average(video.bitrate_mbps));
                 Ok(Self::Peak { average_mbps: average_mbps.min(video.bitrate_mbps) })
             }
             Self::QUALITY => {
@@ -64,6 +64,15 @@ impl RateControl {
                 Self::PEAK,
                 Self::QUALITY
             ),
+        }
+    }
+
+    /// Suggested average at a given ceiling. Quality mode has no average target.
+    pub fn suggested_average_mbps(self, ceiling_mbps: u32) -> Option<u32> {
+        match self {
+            Self::Flat => Some(ceiling_mbps),
+            Self::Peak { .. } => Some(peak_average(ceiling_mbps)),
+            Self::Quality { .. } => None,
         }
     }
 
@@ -94,8 +103,34 @@ pub enum QualityOption {
 /// one resolution, so only a guide (`QualityOption::busy_mbps`).
 pub const HIGH_BUSY_MBPS: f64 = 185.0;
 pub const ULTRA_BUSY_MBPS: f64 = 285.0;
+/// In those Destiny fights, this ceiling left room for High's 180-192 Mbps
+/// and let Ultra reach 285 Mbps (AV1, RTX 5090).
+const TESTED_CEILING_MBPS: f64 = 300.0;
 /// The pixel rate (width x height x fps) they were measured at.
 pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
+
+/// Settings stepper (min, max, step) in Mbps. Hand-set values have a wider range.
+pub const BITRATE_RANGE: (u32, u32, u32) = (20, 400, 10);
+
+fn peak_average(ceiling_mbps: u32) -> u32 {
+    (ceiling_mbps / 2).max(1)
+}
+
+pub fn pixel_rate((width, height): (u32, u32), fps: u32) -> u64 {
+    u64::from(width) * u64::from(height) * u64::from(fps)
+}
+
+fn scale_to(pixel_rate: u64, measured_mbps: f64) -> f64 {
+    measured_mbps * pixel_rate as f64 / BUSY_PIXEL_RATE as f64
+}
+
+/// Scale the tested ceiling like the clip size estimates, using the same
+/// budget for HEVC's matching levels, then round to a Settings step.
+pub fn suggested_ceiling_mbps(pixel_rate: u64) -> u32 {
+    let (min, max, step) = BITRATE_RANGE;
+    let steps = scale_to(pixel_rate, TESTED_CEILING_MBPS) / f64::from(step);
+    ((steps.round() * f64::from(step)) as u32).clamp(min, max)
+}
 
 /// Bytes `seconds` of video take at `mbps`.
 pub fn clip_bytes(mbps: f64, seconds: u32) -> u64 {
@@ -125,7 +160,7 @@ impl QualityOption {
             Self::High => HIGH_BUSY_MBPS,
             Self::Ultra => ULTRA_BUSY_MBPS,
         };
-        (measured * pixel_rate as f64 / BUSY_PIXEL_RATE as f64).min(f64::from(max_mbps))
+        scale_to(pixel_rate, measured).min(f64::from(max_mbps))
     }
 
     /// The option `rate` is for `codec`, or none when it is another mode or
@@ -152,6 +187,31 @@ impl std::fmt::Display for RateControl {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn suggestions_follow_the_capture_and_stay_on_the_stepper() {
+        for (w, h, fps, expected) in [
+            (2560, 1440, 120, 300),
+            (2560, 1440, 60, 150),
+            (1920, 1080, 60, 80),
+            (1920, 1080, 120, 170),
+            (1280, 720, 1, 20),
+            (3840, 2160, 240, 400),
+        ] {
+            assert_eq!(suggested_ceiling_mbps(pixel_rate((w, h), fps)), expected);
+        }
+    }
+
+    #[test]
+    fn suggested_average_follows_the_mode_for_both_codecs() {
+        for codec in ["av1", "hevc"] {
+            for (mode, average) in [("quality", None), ("flat", Some(300)), ("peak", Some(150))] {
+                let video = format!("[video]\ncodec = \"{codec}\"\nrate_control = \"{mode}\"\naverage_mbps = 70\n");
+                let rate = Config::from_toml(&video).unwrap().rate_control().unwrap();
+                assert_eq!(rate.suggested_average_mbps(300), average);
+            }
+        }
+    }
 
     #[test]
     fn rate_control_settings() {

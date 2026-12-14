@@ -26,7 +26,7 @@ use super::shadow::{LIST_SHADOW, TOOLTIP_SHADOW};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
 use crate::config::ReplayStorage;
-use crate::rate_control::RateControl;
+use crate::rate_control::{BITRATE_RANGE, RateControl, pixel_rate, suggested_ceiling_mbps};
 
 pub struct Item {
     pub rect: Rect,
@@ -403,12 +403,7 @@ impl Panel {
                 }
                 Some(lines)
             }
-            Id::QualityInfo => {
-                let cfg = self.settings();
-                let v = &cfg.video;
-                let custom = self.chosen(Select::Quality).is_none();
-                Some(format::quality_tooltip(custom, self.model.capture_size, v.fps, v.bitrate_mbps, cfg.replay.seconds))
-            }
+            Id::QualityInfo => Some(format::quality_tooltip(self.settings(), self.model.capture_size)),
             _ => None,
         }
     }
@@ -801,7 +796,7 @@ impl Panel {
         let fps = control(y, SHORT_SELECT_W);
         self.select(b, fps, Select::Fps, false);
 
-        let (min, max, _) = super::panel::BITRATE_RANGE;
+        let (min, max, _) = BITRATE_RANGE;
         let v = cfg.video.bitrate_mbps;
         let down = Rect { x: fps.right() + 2.0 * GRID, w: CONTROL_H, ..fps };
         b.push(down, Some(Id::BitrateDown), v > min, Kind::IconButton { icon: Icon::Minus, framed: true });
@@ -816,6 +811,23 @@ impl Panel {
         let info = Rect { x: quality.right() + GRID, w: CONTROL_H, ..quality };
         b.push(info, Some(Id::QualityInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
 
+        if let Some(size) = self.model.capture_size {
+            let mbps = suggested_ceiling_mbps(pixel_rate(size, cfg.video.fps));
+            // Reserve the full action width even when the bitrate matches,
+            // so applying it never moves the rows below.
+            let label = format!("Use suggested {mbps} Mbps");
+            let (bw, kind) = button(text, &label, None, ButtonStyle::Link, None, None);
+            let mut link = Rect { x: info.right() + GRID, w: bw, ..info };
+            if link.right() > right {
+                y += pitch;
+                link = control(y, bw);
+            }
+            if v == mbps {
+                b.label(link, format!("Suggested {mbps} Mbps"), Font::Control, Align::Leading, TEXT_SECONDARY);
+            } else {
+                b.push(link, Some(Id::UseBitrate(mbps)), true, kind);
+            }
+        }
         y += pitch;
 
         // Codec, with the resolution being captured beside it (read-only:
