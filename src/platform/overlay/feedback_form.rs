@@ -44,11 +44,31 @@ const DETAIL_LABEL_W: f32 = 104.0;
 /// How long "Sent" shows before the form closes itself.
 pub(super) const SENT_FOR: Duration = Duration::from_secs(3);
 
+// What the form says.
 const INFO: &str = "Sent with your message: app version, Windows version, graphics card, display and recording \
                     settings. Reports are posted publicly on GitHub, so leave out anything private.";
+const TITLE_BUG: &str = "Report a bug";
+const TITLE_FEEDBACK: &str = "Send feedback";
+const SENT: &str = "Sent, thank you";
+const DETAILS_SHOW: &str = "Show exactly what is sent";
+const DETAILS_HIDE: &str = "Hide what is sent";
+const SEND: &str = "Send";
+const SENDING: &str = "Sending\u{2026}";
+const CANCEL: &str = "Cancel";
+const CLOSE: &str = "Close";
 
+/// "Filed as report #123."
+fn filed_as(number: u64) -> String {
+    format!("Filed as report #{number}.")
+}
 
-/// The form's controls, in Tab order.
+/// "3,712 of 4,000 characters".
+fn count_line(units: usize) -> String {
+    format!("{} of {} characters", thousands(units), thousands(MAX_TEXT))
+}
+
+/// The form's controls. Tab moves through them in the order the form lays
+/// them out (`form_items`), which reads left to right, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Bug,
@@ -277,8 +297,8 @@ impl Panel {
         let mut y = top + INSET;
 
         let title = match f.kind {
-            ReportKind::Bug => "Report a bug",
-            ReportKind::Feedback => "Send feedback",
+            ReportKind::Bug => TITLE_BUG,
+            ReportKind::Feedback => TITLE_FEEDBACK,
         };
         items.push(label(Rect::new(left, y, inner_w, CONTROL_H), title, Font::BodyMedium, Align::Leading, TEXT));
         if !f.sent() {
@@ -292,10 +312,9 @@ impl Panel {
             items.push(item(card, None, true, Kind::Fill { color: CARD, radius: RADIUS }));
             let mid = card.center_y();
             items.push(item(Rect::new(left, mid - 34.0, inner_w, 24.0), None, true, Kind::Glyph { icon: Icon::Check, color: ACCENT_TEXT }));
-            items.push(label(Rect::new(left, mid - 4.0, inner_w, 20.0), "Sent, thank you", Font::BodyMedium, Align::Center, TEXT));
+            items.push(label(Rect::new(left, mid - 4.0, inner_w, 20.0), SENT, Font::BodyMedium, Align::Center, TEXT));
             if let Some(n) = number {
-                let s = format!("Filed as report #{n}.");
-                items.push(label(Rect::new(left, mid + 16.0, inner_w, LINE), s, Font::Caption, Align::Center, TEXT_SECONDARY));
+                items.push(label(Rect::new(left, mid + 16.0, inner_w, LINE), filed_as(*n), Font::Caption, Align::Center, TEXT_SECONDARY));
             }
             y += box_h + 16.0;
         } else {
@@ -308,7 +327,7 @@ impl Panel {
                 y += LINE;
             }
             y += 4.0;
-            let link = if f.details { "Hide what is sent" } else { "Show exactly what is sent" };
+            let link = if f.details { DETAILS_HIDE } else { DETAILS_SHOW };
             let (lw, kind) = button(text, link, None, ButtonStyle::Link, None, None);
             items.push(item(Rect::new(left - LINK_INSET, y, lw, LINK_H), Some(Id::Form(Part::Details)), true, kind));
             y += LINK_H;
@@ -338,23 +357,25 @@ impl Panel {
         let units = f.text.units();
         if !f.sent() && units >= COUNTER_FROM {
             let color = if units >= MAX_TEXT { AMBER } else { TEXT_TERTIARY };
-            let s = format!("{} of {} characters", thousands(units), thousands(MAX_TEXT));
-            items.push(label(Rect::new(left, y, inner_w / 2.0, CONTROL_H), s, Font::Caption, Align::Leading, color));
+            items.push(label(Rect::new(left, y, inner_w / 2.0, CONTROL_H), count_line(units), Font::Caption, Align::Leading, color));
         }
-        // Send (or Close, once sent) at the right, Cancel before it.
-        let mut bx = left + inner_w;
+        // Send (or Close, once sent) at the right, Cancel before it: placed
+        // from the right edge, then pushed left to right, the Tab order.
         let buttons: Vec<(Part, &str, ButtonStyle, bool)> = if f.sent() {
-            vec![(Part::Cancel, "Close", ButtonStyle::Primary, true)]
+            vec![(Part::Cancel, CLOSE, ButtonStyle::Primary, true)]
         } else {
-            let send = if f.sending() { "Sending\u{2026}" } else { "Send" };
-            vec![(Part::Send, send, ButtonStyle::Primary, f.can_send()), (Part::Cancel, "Cancel", ButtonStyle::Secondary, true)]
+            let send = if f.sending() { SENDING } else { SEND };
+            vec![(Part::Cancel, CANCEL, ButtonStyle::Secondary, true), (Part::Send, send, ButtonStyle::Primary, f.can_send())]
         };
-        for (part, s, style, enabled) in buttons {
+        let mut bx = left + inner_w;
+        let mut row = Vec::new();
+        for (part, s, style, enabled) in buttons.into_iter().rev() {
             let (bw, kind) = button(text, s, None, style, None, None);
             bx -= bw;
-            items.push(item(Rect::new(bx, y, bw, CONTROL_H), Some(Id::Form(part)), enabled, kind));
+            row.push(item(Rect::new(bx, y, bw, CONTROL_H), Some(Id::Form(part)), enabled, kind));
             bx -= GRID;
         }
+        items.extend(row.into_iter().rev());
         y += CONTROL_H + INSET;
 
         let surface = item(Rect::new(x, top, w, y - top), None, true, Kind::Popover { scroll: (0, 1, 1) });

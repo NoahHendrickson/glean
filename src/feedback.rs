@@ -13,7 +13,7 @@
 //! in. The form shows these exact values before anything is sent.
 //!
 //! The network call lives in `platform::feedback`; the form in
-//! `platform::overlay::feedback`.
+//! `platform::overlay::feedback_form` and `feedback_input`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -257,8 +257,8 @@ pub const MSG_NETWORK: &str = "Couldn't reach the report service. Check your con
 /// The relay may have filed it: a gateway error, no answer in time, or the
 /// connection lost after the report went out.
 pub const MSG_UNCONFIRMED: &str = "We couldn't confirm that your report was filed. Sending again may create a duplicate.";
-pub const MSG_UNAVAILABLE: &str = "Reports can't be sent right now. Try again later.";
-pub const MSG_REJECTED: &str = "The report service didn't accept this report. Check the text and try again.";
+const MSG_UNAVAILABLE: &str = "Reports can't be sent right now. Try again later.";
+const MSG_REJECTED: &str = "The report service didn't accept this report. Check the text and try again.";
 pub const MSG_GENERIC: &str = "The report couldn't be sent. Try again later.";
 const MSG_TOO_MANY: &str = "Too many reports from this connection just now.";
 
@@ -388,17 +388,6 @@ fn plain(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 160
         && !s.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '{' | '}' | '[' | ']' | '\\' | '`'))
-}
-
-impl Outcome {
-    /// The status line once a send ends.
-    pub fn message(&self) -> String {
-        match self {
-            Outcome::Sent { number: Some(n) } => format!("Sent, thank you. Filed as report #{n}."),
-            Outcome::Sent { number: None } => "Sent, thank you.".into(),
-            Outcome::Failed(s) => s.clone(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -562,37 +551,37 @@ mod tests {
     fn answers_map_to_messages() {
         let created = br#"{"ok": true, "number": 123, "url": "https://github.com/x/y/issues/123"}"#;
         assert_eq!(outcome(201, JSON, None, created), Outcome::Sent { number: Some(123) });
-        assert_eq!(outcome(201, JSON, None, created).message(), "Sent, thank you. Filed as report #123.");
         assert_eq!(outcome(201, JSON, None, b"garbage"), Outcome::Sent { number: None });
         assert_eq!(outcome(201, None, None, created), Outcome::Sent { number: None });
-        assert_eq!(outcome(201, None, None, b"").message(), "Sent, thank you.");
+        assert_eq!(outcome(201, None, None, b""), Outcome::Sent { number: None });
         assert_eq!(outcome(200, JSON, None, br#"{"ok": false}"#), Outcome::Failed(MSG_GENERIC.into()));
 
-        let msg = |status, ct, retry: Option<&str>, body: &[u8]| outcome(status, ct, retry, body).message();
+        let msg = |status, ct, retry: Option<&str>, body: &[u8]| outcome(status, ct, retry, body);
+        let failed = |s: &str| Outcome::Failed(s.into());
         let limited = br#"{"ok": false, "error": "Slow down."}"#;
         assert_eq!(
             msg(429, JSON, Some("600"), limited),
-            "Too many reports from this connection just now. Try again in 10 minutes."
+            failed("Too many reports from this connection just now. Try again in 10 minutes.")
         );
-        assert_eq!(msg(429, JSON, Some("61"), limited), "Too many reports from this connection just now. Try again in 2 minutes.");
-        assert_eq!(msg(429, JSON, Some("30"), limited), "Too many reports from this connection just now. Try again in a minute.");
+        assert_eq!(msg(429, JSON, Some("61"), limited), failed("Too many reports from this connection just now. Try again in 2 minutes."));
+        assert_eq!(msg(429, JSON, Some("30"), limited), failed("Too many reports from this connection just now. Try again in a minute."));
         // The host's firewall: plain text, no Retry-After.
         let firewall = msg(429, Some("text/plain"), None, b"Too Many Requests");
-        assert_eq!(firewall, "Too many reports from this connection just now. Try again in about 10 minutes.");
+        assert_eq!(firewall, failed("Too many reports from this connection just now. Try again in about 10 minutes."));
         // A date in Retry-After isn't read.
-        assert!(msg(429, JSON, Some("Wed, 21 Oct 2026 07:28:00 GMT"), b"").ends_with("about 10 minutes."));
+        assert_eq!(msg(429, JSON, Some("Wed, 21 Oct 2026 07:28:00 GMT"), b""), firewall);
 
-        assert_eq!(msg(503, JSON, None, br#"{"ok": false, "error": "Not configured."}"#), MSG_UNAVAILABLE);
-        assert_eq!(msg(400, JSON, None, br#"{"ok": false, "error": "The text is empty."}"#), "The text is empty.");
+        assert_eq!(msg(503, JSON, None, br#"{"ok": false, "error": "Not configured."}"#), failed(MSG_UNAVAILABLE));
+        assert_eq!(msg(400, JSON, None, br#"{"ok": false, "error": "The text is empty."}"#), failed("The text is empty."));
         // The relay's own sentence only when it is JSON, short and plain.
-        assert_eq!(msg(400, Some("text/plain"), None, br#"{"ok": false, "error": "The text is empty."}"#), MSG_REJECTED);
-        assert_eq!(msg(400, JSON, None, br#"{"ok": false, "error": "<html>bad</html>"}"#), MSG_REJECTED);
-        assert_eq!(msg(400, JSON, None, br#"{"ok": false, "error": "line one\nline two"}"#), MSG_REJECTED);
+        assert_eq!(msg(400, Some("text/plain"), None, br#"{"ok": false, "error": "The text is empty."}"#), failed(MSG_REJECTED));
+        assert_eq!(msg(400, JSON, None, br#"{"ok": false, "error": "<html>bad</html>"}"#), failed(MSG_REJECTED));
+        assert_eq!(msg(400, JSON, None, br#"{"ok": false, "error": "line one\nline two"}"#), failed(MSG_REJECTED));
         let long = format!(r#"{{"ok": false, "error": "{}"}}"#, "word ".repeat(60));
-        assert_eq!(msg(400, JSON, None, long.as_bytes()), MSG_REJECTED);
-        assert_eq!(msg(400, JSON, None, b"not json"), MSG_REJECTED);
+        assert_eq!(msg(400, JSON, None, long.as_bytes()), failed(MSG_REJECTED));
+        assert_eq!(msg(400, JSON, None, b"not json"), failed(MSG_REJECTED));
         for status in [200, 202, 204, 301, 302, 404, 405, 413, 500, 0] {
-            assert_eq!(msg(status, JSON, None, br#"{"ok": false, "error": "Something internal."}"#), MSG_GENERIC, "{status}");
+            assert_eq!(msg(status, JSON, None, br#"{"ok": false, "error": "Something internal."}"#), failed(MSG_GENERIC), "{status}");
         }
     }
 

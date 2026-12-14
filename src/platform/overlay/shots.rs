@@ -24,7 +24,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{GUID, HSTRING, Interface};
 
 use super::feedback_form::Part;
-use super::panel::{DeviceKind, Effect, Id, Panel, Select, Tab, VK_DOWN};
+use super::format::{VK_DOWN, VK_RETURN, VK_TAB, VK_UP};
+use super::panel::{DeviceKind, Effect, Id, Panel, Select, Tab};
 use super::render::Renderer;
 use super::theme::{PANEL_HEIGHT, PANEL_WIDTH, Rect};
 use super::thumbnails::Thumbnails;
@@ -131,7 +132,7 @@ fn open_feedback(p: &mut Panel, text: &super::render::Text) {
 fn type_in(p: &mut Panel, text: &super::render::Text, s: &str) {
     for c in s.chars() {
         if c == '\n' {
-            p.key_down(0x0D, Default::default());
+            p.key_down(VK_RETURN, Default::default());
         } else {
             p.char_input(c);
         }
@@ -148,7 +149,7 @@ const BUG: &str = "Saved a clip with Alt+F10 right after a match ended, and the 
 fn sent_with(p: &mut Panel, text: &super::render::Text, outcome: Option<Outcome>) {
     open_feedback(p, text);
     type_in(p, text, BUG);
-    let effects = p.key_down(0x0D, super::format::Mods { ctrl: true, ..Default::default() }).unwrap_or_default();
+    let effects = p.key_down(VK_RETURN, super::format::Mods { ctrl: true, ..Default::default() }).unwrap_or_default();
     if let (Some(o), Some(Effect::SendReport(_, pending))) = (outcome, effects.into_iter().next()) {
         *pending.lock().unwrap() = Some(o);
         p.tick();
@@ -183,7 +184,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             type_in(p, t, BUG);
             let shift = super::format::Mods { shift: true, ..Default::default() };
             for _ in 0..2 {
-                p.key_down(0x26, shift);
+                p.key_down(VK_UP, shift);
                 p.relayout(t);
             }
         }),
@@ -191,7 +192,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             open_feedback(p, t);
             type_in(p, t, "The clip had no sound.");
             for _ in 0..3 {
-                p.key_down(0x09, Default::default());
+                p.key_down(VK_TAB, Default::default());
                 p.relayout(t);
             }
         }),

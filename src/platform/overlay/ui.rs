@@ -54,7 +54,6 @@ use windows::core::{BOOL, PCWSTR, w};
 use super::format::Mods;
 use super::panel::{Effect, Panel};
 use super::render::{EndResult, Renderer};
-use super::textwrap::Utf16Join;
 use super::theme::{self, PANEL_HEIGHT, PANEL_WIDTH};
 use super::thumbnails::Thumbnails;
 use super::{Action, Model, clipboard, dialogs};
@@ -757,4 +756,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     shared.handle(hwnd, msg, wparam, lparam)
+}
+
+/// Joins the UTF-16 units `WM_CHAR` delivers into characters: one outside
+/// the Basic Multilingual Plane arrives as two messages, a high surrogate
+/// and then a low one.
+#[derive(Default)]
+struct Utf16Join(Option<u16>);
+
+impl Utf16Join {
+    fn push(&mut self, unit: u16) -> Option<char> {
+        match unit {
+            0xD800..=0xDBFF => {
+                self.0 = Some(unit);
+                None
+            }
+            0xDC00..=0xDFFF => {
+                let high = self.0.take()?;
+                char::decode_utf16([high, unit]).next()?.ok()
+            }
+            _ => {
+                self.0 = None;
+                char::from_u32(unit as u32)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surrogate_pairs_join() {
+        let mut j = Utf16Join::default();
+        let units: Vec<u16> = "a\u{1D11E}\u{e9}".encode_utf16().collect();
+        let out: Vec<char> = units.into_iter().filter_map(|u| j.push(u)).collect();
+        assert_eq!(out, ['a', '\u{1D11E}', '\u{e9}']);
+        // A lone low surrogate is dropped; a lone high one is forgotten.
+        assert_eq!(j.push(0xDC00), None);
+        assert_eq!(j.push(0xD83D), None);
+        assert_eq!(j.push(b'x' as u16), Some('x'));
+    }
 }

@@ -21,7 +21,9 @@ use crate::rate_control::{QualityOption, RateControl};
 use crate::update::Tone;
 
 use super::feedback_form::{FeedbackForm, Part};
-use super::format::{self, Mods};
+use super::format::{
+    self, Mods, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_RETURN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+};
 use super::render::Text;
 use super::view::{Item, Kind};
 use super::{Action, Model};
@@ -59,18 +61,6 @@ pub const BITRATE_RANGE: (u32, u32, u32) = (20, 400, 10);
 pub const LENGTH_RANGE: (u32, u32) = (5, 1800);
 /// The replay length field holds at most this many characters.
 const LENGTH_MAX_CHARS: usize = 12;
-
-const VK_BACK: u16 = 0x08;
-const VK_TAB: u16 = 0x09;
-const VK_RETURN: u16 = 0x0D;
-const VK_ESCAPE: u16 = 0x1B;
-const VK_SPACE: u16 = 0x20;
-const VK_END: u16 = 0x23;
-const VK_HOME: u16 = 0x24;
-const VK_UP: u16 = 0x26;
-pub(super) const VK_DOWN: u16 = 0x28;
-const VK_SNAPSHOT: u16 = 0x2C;
-const VK_F4: u16 = 0x73;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -1043,6 +1033,11 @@ impl Panel {
         }
     }
 
+    /// The point is on an open list's or the feedback form's surface.
+    pub(super) fn on_popover(&self, x: f32, y: f32) -> bool {
+        self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y))
+    }
+
     /// Returns true if the hover changed and the panel needs a repaint.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = Some((x, y));
@@ -1078,8 +1073,7 @@ impl Panel {
         // A click outside an open picker only closes it; one on the list's
         // padding does nothing.
         if self.dropdown.is_some() && id.is_none() {
-            let on_list = self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y));
-            if on_list {
+            if self.on_popover(x, y) {
                 self.pressed = None;
                 return out;
             }
@@ -1339,13 +1333,17 @@ impl Panel {
         self.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
     }
 
-    fn move_focus(&mut self, forward: bool) {
+    /// The next or previous control in the order laid out. While the
+    /// feedback form is open, only its own controls.
+    pub(super) fn move_focus(&mut self, forward: bool) {
         self.focus_visible = true;
+        let form = self.feedback.open;
         let mut order: Vec<Id> = Vec::new();
         for item in &self.items {
             if let Some(id) = item.id
                 && item.enabled
                 && !matches!(id, Id::Choice(..))
+                && (!form || matches!(id, Id::Form(_)))
                 && !order.contains(&id)
             {
                 order.push(id);

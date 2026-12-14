@@ -1333,7 +1333,7 @@ impl Panel {
             }
             Kind::TextBox { placeholder } => {
                 let focused = self.focus == item.id;
-                self.feedback.text.paint(t, text, r, placeholder, focused, s.enabled, s.hover);
+                self.feedback.text.paint(t, text, r, placeholder, focused, s);
             }
             Kind::CardButton { card, label, danger } => {
                 if !self.card_active(*card) {
@@ -1360,11 +1360,11 @@ impl Panel {
 }
 
 #[derive(Clone, Copy)]
-struct State {
-    hover: bool,
-    pressed: bool,
-    focus: bool,
-    enabled: bool,
+pub(super) struct State {
+    pub(super) hover: bool,
+    pub(super) pressed: bool,
+    pub(super) focus: bool,
+    pub(super) enabled: bool,
 }
 
 /// A raised face's fill for the state.

@@ -15,11 +15,14 @@
 
 use std::collections::HashMap;
 
-use super::format::Mods;
+use super::format::{
+    Mods, VK_A, VK_BACK, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_V, VK_X,
+};
 use super::render::{Target, Text};
 use super::theme::*;
 use super::textwrap::{GUESS_CHAR_W, Measure, next, prev, word_left, word_right, wrap};
-use super::view::{field_well, focus_border};
+use super::view::{State, field_well, focus_border};
 use crate::feedback::{cut, text_len};
 
 /// One line of text, the space around the text, and its font.
@@ -29,19 +32,6 @@ pub const INSET_Y: f32 = 7.0;
 pub const FONT: Font = Font::Body;
 /// Lines a wheel notch scrolls.
 const WHEEL_LINES: f32 = 3.0;
-
-const VK_BACK: u16 = 0x08;
-const VK_RETURN: u16 = 0x0D;
-const VK_PRIOR: u16 = 0x21;
-const VK_NEXT: u16 = 0x22;
-const VK_END: u16 = 0x23;
-const VK_HOME: u16 = 0x24;
-const VK_LEFT: u16 = 0x25;
-const VK_UP: u16 = 0x26;
-const VK_RIGHT: u16 = 0x27;
-const VK_DOWN: u16 = 0x28;
-const VK_INSERT: u16 = 0x2D;
-const VK_DELETE: u16 = 0x2E;
 
 /// One wrapped line: a byte range of the text, without its new line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,14 +223,14 @@ impl TextBox {
             VK_RETURN => {
                 self.insert("\n");
             }
-            0x41 if ctrl => {
+            VK_A if ctrl => {
                 self.anchor = 0;
                 self.caret = self.text.len();
                 self.follow = true;
             }
-            0x43 | VK_INSERT if ctrl => return if selected { KeyOutcome::Copy(self.text[a..b].to_string()) } else { KeyOutcome::Used },
-            0x58 if ctrl => return self.cut_selection(),
-            0x56 if ctrl => return KeyOutcome::Paste,
+            VK_C | VK_INSERT if ctrl => return if selected { KeyOutcome::Copy(self.text[a..b].to_string()) } else { KeyOutcome::Used },
+            VK_X if ctrl => return self.cut_selection(),
+            VK_V if ctrl => return KeyOutcome::Paste,
             VK_INSERT if shift => return KeyOutcome::Paste,
             _ => return KeyOutcome::Unused,
         }
@@ -417,10 +407,10 @@ impl TextBox {
     /// Draws the box in `r`: the field, the visible lines, the selection,
     /// the caret when focused, and a scroll indicator when the text is
     /// taller than the box.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(&self, t: &Target, text: &Text, r: Rect, placeholder: &str, focused: bool, enabled: bool, hover: bool) {
+    pub(super) fn paint(&self, t: &Target, text: &Text, r: Rect, placeholder: &str, focused: bool, s: State) {
+        let enabled = s.enabled;
         let k = if enabled { 1.0 } else { DISABLED };
-        field_well(t, r, hover && !focused);
+        field_well(t, r, s.hover && !focused);
         if focused && enabled {
             focus_border(t, r);
         }
@@ -518,7 +508,7 @@ mod tests {
         assert_eq!(b.text(), "h\n\u{1D11E}\u{1D11E}\u{1D11E}ll");
         assert!(!b.char_input('z'), "refused at the limit");
         // Replacing a selection frees its room first.
-        b.key(0x41, CTRL);
+        b.key(VK_A, CTRL);
         assert!(b.insert("new"));
         assert_eq!(b.text(), "new");
     }
@@ -596,8 +586,8 @@ mod tests {
         b.key(VK_LEFT, SHIFT);
         b.key(VK_LEFT, SHIFT);
         assert_eq!(b.selection(), (9, 11));
-        assert_eq!(b.key(0x43, CTRL), KeyOutcome::Copy("ld".into()));
-        assert_eq!(b.key(0x58, CTRL), KeyOutcome::Cut);
+        assert_eq!(b.key(VK_C, CTRL), KeyOutcome::Copy("ld".into()));
+        assert_eq!(b.key(VK_X, CTRL), KeyOutcome::Cut);
         assert_eq!(b.text(), "hello world", "deleted only once the clipboard has it");
         let mut cut = String::new();
         assert!(b.cut(|s| {
@@ -605,15 +595,15 @@ mod tests {
             true
         }));
         assert_eq!((b.text(), cut.as_str()), ("hello wor", "ld"));
-        assert_eq!(b.key(0x56, CTRL), KeyOutcome::Paste);
-        assert_eq!(b.key(0x43, CTRL), KeyOutcome::Used, "nothing selected");
+        assert_eq!(b.key(VK_V, CTRL), KeyOutcome::Paste);
+        assert_eq!(b.key(VK_C, CTRL), KeyOutcome::Used, "nothing selected");
         // AltGr (Ctrl+Alt) is typing, not a shortcut.
-        assert_eq!(b.key(0x56, Mods { alt: true, ..CTRL }), KeyOutcome::Unused);
+        assert_eq!(b.key(VK_V, Mods { alt: true, ..CTRL }), KeyOutcome::Unused);
         b.key(VK_HOME, SHIFT);
         assert_eq!(b.selection(), (0, 9));
         b.key(VK_RIGHT, NONE);
         assert_eq!((b.caret(), b.selection()), (9, (9, 9)), "Right collapses to the end");
-        b.key(0x41, CTRL);
+        b.key(VK_A, CTRL);
         b.key(VK_BACK, NONE);
         assert_eq!(b.text(), "");
     }

@@ -6,21 +6,9 @@ use std::sync::{Arc, Mutex};
 use crate::feedback::{Pending, Report, ReportKind};
 
 use super::feedback_form::{Part, Phase};
-use super::format::Mods;
+use super::format::{Mods, VK_ESCAPE, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB};
 use super::panel::{Effect, Id, Panel};
 use super::textbox::{self, KeyOutcome};
-use super::view::Kind;
-
-const VK_TAB: u16 = 0x09;
-const VK_RETURN: u16 = 0x0D;
-const VK_ESCAPE: u16 = 0x1B;
-const VK_SPACE: u16 = 0x20;
-const VK_LEFT: u16 = 0x25;
-const VK_RIGHT: u16 = 0x27;
-const VK_F4: u16 = 0x73;
-
-/// The form's controls in Tab order.
-const ORDER: [Part; 6] = [Part::Bug, Part::Feedback, Part::Text, Part::Details, Part::Cancel, Part::Send];
 
 impl Panel {
     fn form_part(&self) -> Option<Part> {
@@ -38,7 +26,7 @@ impl Panel {
         match vk {
             VK_ESCAPE => self.close_feedback(&mut out),
             VK_F4 if mods.alt => out.push(Effect::Close),
-            VK_TAB if !mods.ctrl => self.form_tab(!mods.shift),
+            VK_TAB if !mods.ctrl => self.move_focus(!mods.shift),
             // Held down, it neither sends again nor types a new line.
             VK_RETURN if mods.ctrl && !mods.alt => {
                 if !repeat {
@@ -65,22 +53,6 @@ impl Panel {
             _ => {}
         }
         out
-    }
-
-    fn form_tab(&mut self, forward: bool) {
-        self.focus_visible = true;
-        let present: Vec<Part> = ORDER.into_iter().filter(|&p| self.items.iter().any(|i| i.id == Some(Id::Form(p)) && i.enabled)).collect();
-        if present.is_empty() {
-            return;
-        }
-        let n = present.len();
-        let next = match self.form_part().and_then(|p| present.iter().position(|&q| q == p)) {
-            Some(i) if forward => (i + 1) % n,
-            Some(i) => (i + n - 1) % n,
-            None if forward => 0,
-            None => n - 1,
-        };
-        self.focus = Some(Id::Form(present[next]));
     }
 
     pub(super) fn form_activate(&mut self, part: Part, out: &mut Vec<Effect>) {
@@ -138,7 +110,7 @@ impl Panel {
     pub(super) fn form_mouse_down(&mut self, x: f32, y: f32, id: Option<Id>) -> Vec<Effect> {
         let mut out = Vec::new();
         self.focus_visible = false;
-        let inside = self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y));
+        let inside = self.on_popover(x, y);
         // Once sent, any click closes it (on the bug button, its release does).
         if self.feedback.sent() && id != Some(Id::Feedback) {
             self.close_feedback(&mut out);
@@ -238,6 +210,26 @@ mod tests {
         open(&mut p, &text);
         let gear = p.items.iter().find(|i| i.id == Some(Id::Select(super::super::panel::Select::Menu))).unwrap().rect;
         assert_eq!(p.hit(gear.x + 4.0, gear.y + 4.0), None);
+    }
+
+    #[test]
+    fn tab_stays_in_the_form_in_reading_order() {
+        let (mut p, text) = panel();
+        open(&mut p, &text);
+        type_text(&mut p, "x");
+        p.relayout(&text);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            p.key_down(VK_TAB, Mods::default());
+            seen.push(p.focus);
+        }
+        let parts = [Part::Details, Part::Cancel, Part::Send, Part::Bug, Part::Feedback, Part::Text];
+        assert_eq!(seen, parts.map(|q| Some(Id::Form(q))));
+        p.key_down(VK_TAB, Mods { shift: true, ..Mods::default() });
+        assert_eq!(p.focus, Some(Id::Form(Part::Feedback)));
+        // Cancel comes before Send in the items, and still sits left of it.
+        let x = |q| p.items.iter().find(|i| i.id == Some(Id::Form(q))).unwrap().rect.x;
+        assert!(x(Part::Cancel) < x(Part::Send));
     }
 
     #[test]
