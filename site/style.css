@@ -183,6 +183,58 @@ body {
   border-radius: 2px;
 }
 
+/* The overlay demo's hint (overlay.js): a quiet line under the download links, the key
+   drawn as the overlay draws its key caps (view.rs KEY_*: 22 tall for 12px text, 7 each
+   side, 4 corners, the raised face). Without JavaScript there is no demo and no hint. */
+.try { display: none; }
+
+.js .try {
+  display: inline-flex;
+  align-items: center;
+  margin: -12px 0 0 -6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: #eeddbe99;
+  font: 400 clamp(20px, calc(13px / var(--s) / var(--c)), 28px)/1.35 var(--sans);
+  text-align: left;
+  cursor: pointer;
+  transition: color .2s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.try kbd {
+  display: inline-block;
+  min-width: 1.83em;
+  margin: 0 .1em;
+  padding: 0 .58em;
+  border-radius: .33em;
+  background: #575757;
+  box-shadow: 0 0 0 .083em #00000024, 0 0 0 .166em #00000012, inset 0 0 0 .083em #ffffff14;
+  color: #fff;
+  font: 500 .86em/1.83 var(--sans);
+  text-align: center;
+  vertical-align: .06em;
+}
+
+.try-touch { display: none; }
+
+@media (hover: hover) {
+  .try:hover { color: var(--cream); }
+}
+
+.try:focus-visible {
+  outline: 3px solid var(--cream);
+  outline-offset: 2px;
+}
+
+/* Phones and tablets have no Alt key: the same button, worded for a tap */
+@media (hover: none) and (pointer: coarse) {
+  .try-keys { display: none; }
+  .try-touch { display: inline; }
+}
+
 
 .scene { display: contents; }
 
@@ -303,6 +355,8 @@ body {
   .download svg { width: 18px; height: 18px; }
 
   .meta { font-size: 15px; gap: 4px; white-space: normal; }
+
+  .js .try { margin-top: -10px; font-size: 15px; }
 
   .scene {
     order: 4;
