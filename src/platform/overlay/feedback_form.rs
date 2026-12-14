@@ -411,9 +411,11 @@ impl Panel {
     }
 
     /// What is sent with the text, as the form lists it: the snapshot taken
-    /// when the form opened (see `open_feedback`).
+    /// when the form opened (see `open_feedback`). Only an open form lists
+    /// or sends it, and opening always takes one; a success clears it, but
+    /// the Sent phase neither lists nor sends.
     pub(super) fn feedback_app(&self) -> AppInfo {
-        self.feedback.app.clone().unwrap_or_else(|| AppInfo::new(&SystemInfo::default(), &self.model.settings, self.model.capture_size))
+        self.feedback.app.clone().expect("the form takes its snapshot when it opens")
     }
 }
 

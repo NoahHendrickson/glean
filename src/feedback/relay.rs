@@ -33,25 +33,31 @@ struct Answer {
     error: Option<String>,
 }
 
-/// The relay's answer as an outcome. Only a 201 means the issue was filed;
-/// its body adds the number when it can be read. The body is read as JSON
-/// only when `content_type` says it is JSON: the host's own firewall answers
-/// some requests in plain text.
-pub fn outcome(status: u32, content_type: Option<&str>, retry_after: Option<&str>, body: &[u8]) -> Outcome {
+/// The relay's answer as an outcome, and its category for the log. Only a
+/// 201 means the issue was filed; its body adds the number when it can be
+/// read. The body is read as JSON only when `content_type` says it is JSON:
+/// the host's own firewall answers some requests in plain text.
+pub fn outcome(status: u32, content_type: Option<&str>, retry_after: Option<&str>, body: &[u8]) -> (Outcome, Category) {
     let answer: Option<Answer> = if is_json(content_type) { serde_json::from_slice(body).ok() } else { None };
     let failed = |s: &str| Outcome::Failed(s.to_string());
     match status {
-        201 => Outcome::Sent { number: answer.filter(|a| a.ok != Some(false)).and_then(|a| a.number).filter(|&n| n > 0) },
-        429 => Outcome::Failed(too_many(retry_after)),
-        503 => failed(MSG_UNAVAILABLE),
-        400 => match answer.and_then(|a| a.error).filter(|e| plain(e)) {
-            Some(e) => Outcome::Failed(e.trim().to_string()),
-            None => failed(MSG_REJECTED),
-        },
+        201 => {
+            let number = answer.filter(|a| a.ok != Some(false)).and_then(|a| a.number).filter(|&n| n > 0);
+            (Outcome::Sent { number }, Category::Filed)
+        }
+        429 => (Outcome::Failed(too_many(retry_after)), Category::RateLimited),
+        503 => (failed(MSG_UNAVAILABLE), Category::Unavailable),
+        400 => {
+            let shown = match answer.and_then(|a| a.error).filter(|e| plain(e)) {
+                Some(e) => Outcome::Failed(e.trim().to_string()),
+                None => failed(MSG_REJECTED),
+            };
+            (shown, Category::Rejected)
+        }
         // The relay's contract: a gateway error can come after the issue
         // was created.
-        502 | 504 => failed(MSG_UNCONFIRMED),
-        _ => failed(MSG_GENERIC),
+        502 | 504 => (failed(MSG_UNCONFIRMED), Category::Unconfirmed),
+        _ => (failed(MSG_GENERIC), Category::Unexpected),
     }
 }
 
@@ -107,18 +113,6 @@ pub enum Category {
 }
 
 impl Category {
-    /// The category of an answer with this status, as `outcome` maps it.
-    pub fn of_status(status: u32) -> Self {
-        match status {
-            201 => Category::Filed,
-            429 => Category::RateLimited,
-            503 => Category::Unavailable,
-            400 => Category::Rejected,
-            502 | 504 => Category::Unconfirmed,
-            _ => Category::Unexpected,
-        }
-    }
-
     fn words(self) -> &'static str {
         match self {
             Category::Filed => "filed",
@@ -156,18 +150,23 @@ fn plain(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// What the form shows for this answer.
+    fn shown(status: u32, content_type: Option<&str>, retry_after: Option<&str>, body: &[u8]) -> Outcome {
+        outcome(status, content_type, retry_after, body).0
+    }
+
     const JSON: Option<&str> = Some("application/json; charset=utf-8");
 
     #[test]
     fn answers_map_to_messages() {
         let created = br#"{"ok": true, "number": 123, "url": "https://github.com/x/y/issues/123"}"#;
-        assert_eq!(outcome(201, JSON, None, created), Outcome::Sent { number: Some(123) });
-        assert_eq!(outcome(201, JSON, None, b"garbage"), Outcome::Sent { number: None });
-        assert_eq!(outcome(201, None, None, created), Outcome::Sent { number: None });
-        assert_eq!(outcome(201, None, None, b""), Outcome::Sent { number: None });
-        assert_eq!(outcome(200, JSON, None, br#"{"ok": false}"#), Outcome::Failed(MSG_GENERIC.into()));
+        assert_eq!(shown(201, JSON, None, created), Outcome::Sent { number: Some(123) });
+        assert_eq!(shown(201, JSON, None, b"garbage"), Outcome::Sent { number: None });
+        assert_eq!(shown(201, None, None, created), Outcome::Sent { number: None });
+        assert_eq!(shown(201, None, None, b""), Outcome::Sent { number: None });
+        assert_eq!(shown(200, JSON, None, br#"{"ok": false}"#), Outcome::Failed(MSG_GENERIC.into()));
 
-        let msg = |status, ct, retry: Option<&str>, body: &[u8]| outcome(status, ct, retry, body);
+        let msg = |status, ct, retry: Option<&str>, body: &[u8]| shown(status, ct, retry, body);
         let failed = |s: &str| Outcome::Failed(s.into());
         let limited = br#"{"ok": false, "error": "Slow down."}"#;
         assert_eq!(
@@ -197,23 +196,37 @@ mod tests {
     }
 
     #[test]
+    fn each_answer_has_its_category() {
+        let category = |status| outcome(status, JSON, None, b"{}").1;
+        assert_eq!(category(201), Category::Filed);
+        assert_eq!(category(429), Category::RateLimited);
+        assert_eq!(category(503), Category::Unavailable);
+        assert_eq!(category(400), Category::Rejected);
+        assert_eq!(category(502), Category::Unconfirmed);
+        assert_eq!(category(504), Category::Unconfirmed);
+        for status in [200, 202, 404, 500, 0] {
+            assert_eq!(category(status), Category::Unexpected, "{status}");
+        }
+    }
+
+    #[test]
     fn only_201_means_sent() {
         let generic = Outcome::Failed("The report couldn't be sent. Try again later.".into());
-        assert_eq!(outcome(200, Some("text/html"), None, b"<html>Welcome</html>"), generic);
-        assert_eq!(outcome(200, JSON, None, b"{}"), generic);
-        assert_eq!(outcome(200, JSON, None, br#"{"ok": true, "number": 5}"#), generic);
-        assert_eq!(outcome(204, None, None, b""), generic);
+        assert_eq!(shown(200, Some("text/html"), None, b"<html>Welcome</html>"), generic);
+        assert_eq!(shown(200, JSON, None, b"{}"), generic);
+        assert_eq!(shown(200, JSON, None, br#"{"ok": true, "number": 5}"#), generic);
+        assert_eq!(shown(204, None, None, b""), generic);
         // A 201 whose body can't be read still filed the issue.
-        assert_eq!(outcome(201, JSON, None, b"{not json"), Outcome::Sent { number: None });
-        assert_eq!(outcome(201, Some("text/html"), None, b"<html></html>"), Outcome::Sent { number: None });
+        assert_eq!(shown(201, JSON, None, b"{not json"), Outcome::Sent { number: None });
+        assert_eq!(shown(201, Some("text/html"), None, b"<html></html>"), Outcome::Sent { number: None });
     }
 
     #[test]
     fn gateway_errors_may_have_filed_it() {
         let unconfirmed = Outcome::Failed("We couldn't confirm that your report was filed. Sending again may create a duplicate.".into());
         for status in [502, 504] {
-            assert_eq!(outcome(status, JSON, None, br#"{"ok": false}"#), unconfirmed, "{status}");
-            assert_eq!(outcome(status, Some("text/html"), None, b"<html>Bad gateway</html>"), unconfirmed, "{status}");
+            assert_eq!(shown(status, JSON, None, br#"{"ok": false}"#), unconfirmed, "{status}");
+            assert_eq!(shown(status, Some("text/html"), None, b"<html>Bad gateway</html>"), unconfirmed, "{status}");
         }
     }
 
@@ -221,13 +234,13 @@ mod tests {
     fn json_is_the_media_type_and_retry_after_plain_seconds() {
         let rejected = Outcome::Failed("The report service didn't accept this report. Check the text and try again.".into());
         let body = br#"{"ok": false, "error": "The text is empty."}"#;
-        assert_eq!(outcome(400, Some("text/plain; note=json"), None, body), rejected);
-        assert_eq!(outcome(400, Some("application/jsonx"), None, body), rejected);
-        assert_eq!(outcome(400, Some("application/problem+json"), None, body), rejected);
+        assert_eq!(shown(400, Some("text/plain; note=json"), None, body), rejected);
+        assert_eq!(shown(400, Some("application/jsonx"), None, body), rejected);
+        assert_eq!(shown(400, Some("application/problem+json"), None, body), rejected);
         let ok = Outcome::Failed("The text is empty.".into());
-        assert_eq!(outcome(400, Some("Application/JSON"), None, body), ok);
-        assert_eq!(outcome(400, Some(" application/json ; charset=utf-8"), None, body), ok);
-        let wait = |retry| match outcome(429, None, Some(retry), b"") {
+        assert_eq!(shown(400, Some("Application/JSON"), None, body), ok);
+        assert_eq!(shown(400, Some(" application/json ; charset=utf-8"), None, body), ok);
+        let wait = |retry| match shown(429, None, Some(retry), b"") {
             Outcome::Failed(m) => m,
             o => panic!("{o:?}"),
         };
@@ -248,12 +261,12 @@ mod tests {
         let types = [Some("application/json"), Some(secret), None];
         for status in [200, 201, 400, 429, 500, 502, 503, 504] {
             for ct in types {
-                let o = outcome(status, ct, Some(secret), error.as_bytes());
-                let line = log_line(ReportKind::Bug, Some(status), Duration::from_millis(812), Category::of_status(status), None);
+                let (o, category) = outcome(status, ct, Some(secret), error.as_bytes());
+                let line = log_line(ReportKind::Bug, Some(status), Duration::from_millis(812), category, None);
                 assert!(!line.contains(secret) && !line.contains("4242"), "{line}");
                 assert!(line.contains(&format!("HTTP {status}")) && line.contains("812 ms"), "{line}");
                 // The category agrees with the outcome.
-                assert_eq!(matches!(o, Outcome::Sent { .. }), Category::of_status(status) == Category::Filed, "{status}");
+                assert_eq!(matches!(o, Outcome::Sent { .. }), category == Category::Filed, "{status}");
             }
         }
         assert_eq!(

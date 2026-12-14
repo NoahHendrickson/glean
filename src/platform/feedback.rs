@@ -19,7 +19,7 @@ use windows::core::w;
 
 use super::http;
 use crate::config::Config;
-use crate::feedback::{self, Category, MAX_RESPONSE_BYTES, Outcome, RELAY_URL, Report, SystemInfo};
+use crate::feedback::{self, MAX_RESPONSE_BYTES, Outcome, RELAY_URL, Report, SystemInfo};
 
 /// Per-step timeouts, in milliseconds (resolve, connect, send, receive):
 /// 15 s in all.
@@ -101,8 +101,8 @@ fn send(report: &Report) -> Outcome {
     let body = Some(("application/json", json.as_bytes()));
     let (outcome, status, category, error) = match http::request("POST", RELAY_URL, body, &opts) {
         Ok(r) => {
-            let outcome = feedback::outcome(r.status, r.content_type.as_deref(), r.retry_after.as_deref(), &r.body);
-            (outcome, Some(r.status), Category::of_status(r.status), None)
+            let (outcome, category) = feedback::outcome(r.status, r.content_type.as_deref(), r.retry_after.as_deref(), &r.body);
+            (outcome, Some(r.status), category, None)
         }
         Err(e) => {
             let (outcome, category) = feedback::no_answer(e.may_have_reached_server());

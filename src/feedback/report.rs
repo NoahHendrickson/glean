@@ -86,7 +86,7 @@ impl AppInfo {
 }
 
 /// "2560x1440 at 240 Hz", or without the rate when it isn't known.
-pub fn display_line(w: u32, h: u32, hz: u32) -> String {
+fn display_line(w: u32, h: u32, hz: u32) -> String {
     if hz > 1 { format!("{w}x{h} at {hz} Hz") } else { format!("{w}x{h}") }
 }
 
@@ -104,7 +104,7 @@ pub fn os_line(build: u32, revision: Option<u32>) -> String {
 /// The recording settings in one short line, such as "AV1, 120 fps, High,
 /// Max 150 Mbps, 1 min buffer on the SSD". Only parsed values and numbers
 /// are used, never the text of a setting.
-pub fn settings_line(cfg: &Config) -> String {
+fn settings_line(cfg: &Config) -> String {
     let codec = cfg.codec().ok();
     let codec_name = codec.map_or("unknown codec", |c| c.label());
     let quality = match (cfg.rate_control(), codec) {
@@ -166,7 +166,7 @@ pub fn cut(s: &str, max: usize) -> &str {
 
 /// One `app` field: control characters become spaces, runs of spaces one,
 /// and it is cut to `MAX_FIELD`.
-pub fn field(s: &str) -> String {
+fn field(s: &str) -> String {
     let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let words: Vec<&str> = clean.split_whitespace().collect();
     cut(&words.join(" "), MAX_FIELD).to_string()

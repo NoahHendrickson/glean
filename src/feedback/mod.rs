@@ -38,7 +38,7 @@ pub const RELAY_URL: &str = "https://reverie-feedback.vercel.app/api/feedback";
 pub const MAX_TEXT: usize = 4000;
 
 /// The longest `app` field.
-pub const MAX_FIELD: usize = 200;
+const MAX_FIELD: usize = 200;
 
 /// The largest answer read from the relay. Its answers are a few dozen bytes.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024;

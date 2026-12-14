@@ -38,7 +38,7 @@ pub struct Send {
 
 /// A send as the form sees it at some moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SendView {
+enum SendView {
     Waiting,
     /// `SEND_DEADLINE` passed with no outcome.
     Unconfirmed,
@@ -46,7 +46,7 @@ pub enum SendView {
 }
 
 impl Send {
-    pub fn view(&self, now: Instant) -> SendView {
+    fn view(&self, now: Instant) -> SendView {
         match &self.outcome {
             Some(o) => SendView::Done(o.clone()),
             None if now.saturating_duration_since(self.started) >= SEND_DEADLINE => SendView::Unconfirmed,
@@ -68,7 +68,7 @@ pub struct Feedback {
 
 impl Feedback {
     /// The id for a new send.
-    pub fn next_id(&self) -> u64 {
+    fn next_id(&self) -> u64 {
         self.send.as_ref().map_or(1, |s| s.id + 1)
     }
 
