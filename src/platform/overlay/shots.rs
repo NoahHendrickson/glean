@@ -108,6 +108,21 @@ fn hover(p: &mut Panel, text: &super::render::Text, id: Id) {
 /// What a scene does to the panel before it is painted.
 type Setup = fn(&mut Panel, &super::render::Text);
 
+/// The Settings tab scrolled to its end, where the chime volume is, with
+/// the volume at `volume`.
+fn chime_row(p: &mut Panel, text: &super::render::Text, volume: u8) {
+    p.model.settings.notice.volume = volume;
+    p.tab = Tab::Settings;
+    p.scroll[1] = f32::MAX;
+    p.relayout(text);
+}
+
+/// The pointer on the volume slider's thumb.
+fn volume_thumb(p: &Panel) -> (f32, f32) {
+    let r = rect_of(p, Id::Volume);
+    (super::view::slider_x(r, p.settings().notice.volume), r.center_y())
+}
+
 fn open_menu(p: &mut Panel, text: &super::render::Text) {
     click(p, text, Id::Select(Select::Menu));
 }
@@ -384,6 +399,38 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.model.capture_size = None;
             p.model.capture_label = "Starting capture".into();
             p.relayout(t);
+        }),
+        // The chime volume slider, at the default (67%) unless named.
+        ("settings-chime-rest", |p, t| chime_row(p, t, 67)),
+        ("settings-chime-hover", |p, t| {
+            chime_row(p, t, 67);
+            let (x, y) = volume_thumb(p);
+            p.mouse_move(x, y);
+            p.relayout(t);
+        }),
+        // Taken by the thumb and dragged down to 40%, the button still held.
+        ("settings-chime-dragging", |p, t| {
+            chime_row(p, t, 67);
+            let (x, y) = volume_thumb(p);
+            p.mouse_move(x, y);
+            p.mouse_down(x, y);
+            let to = super::view::slider_x(rect_of(p, Id::Volume), 40);
+            p.mouse_move(to, y);
+            p.relayout(t);
+        }),
+        ("settings-chime-off", |p, t| chime_row(p, t, 0)),
+        ("settings-chime-max", |p, t| chime_row(p, t, 100)),
+        // Reached with Tab from the saved notice: the focus ring.
+        ("settings-chime-keyboard", |p, t| {
+            chime_row(p, t, 67);
+            p.focus = Some(Id::Select(Select::Notice));
+            p.key_down(VK_TAB, Default::default());
+            p.relayout(t);
+        }),
+        // `notice.sound = false` in reverie.toml: dimmed, with the reason.
+        ("settings-chime-disabled", |p, t| {
+            p.model.settings.notice.sound = false;
+            chime_row(p, t, 67);
         }),
     ]
 }
