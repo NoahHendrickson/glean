@@ -200,6 +200,11 @@ mod tests {
     }
 
     #[test]
+    fn a_201_with_only_ok_is_sent_without_a_number() {
+        assert_eq!(outcome(201, JSON, None, Some(br#"{"ok":true}"#)), (Outcome::Sent { number: None }, Category::Filed));
+    }
+
+    #[test]
     fn each_answer_has_its_category() {
         let category = |status| outcome(status, JSON, None, Some(b"{}")).1;
         assert_eq!(category(201), Category::Filed);

@@ -547,6 +547,28 @@ mod tests {
     }
 
     #[test]
+    fn a_report_filed_without_a_number_shows_sent_without_one() {
+        let (mut p, text) = panel();
+        open(&mut p, &text);
+        type_text(&mut p, "it froze");
+        let (id, started, _) = report_of(p.form_key(VK_RETURN, Mods { ctrl: true, ..Mods::default() }, false));
+        // The relay's answer with neither a number nor a link.
+        let (answer, _) = crate::feedback::outcome(201, Some("application/json"), None, Some(br#"{"ok":true}"#));
+        app_replies(&mut p, id, started, Some(answer));
+        p.relayout(&text);
+        let labels: Vec<&str> = p
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                Kind::Label { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&SENT), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.starts_with("Filed as")), "{labels:?}");
+    }
+
+    #[test]
     fn the_wheel_scrolls_the_text_box_only_over_it() {
         let (mut p, text) = panel();
         p.tab = super::super::panel::Tab::Settings;
