@@ -358,6 +358,8 @@ impl UpdateState {
 mod tests {
     use super::*;
 
+    /// Its text still says "rewind.exe": the glean signature below covers
+    /// these bytes, and that throwaway key is gone, so they can't change.
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/update/fixture.bin");
     /// Signed by a throwaway test key with trusted comment "reverie 0.2.0".
     const FIXTURE_SIG: &str = include_str!("../tests/fixtures/update/fixture.bin.minisig");
