@@ -36,7 +36,7 @@ pub const STOPPED: &str = "the save stopped unexpectedly";
 
 /// Passes a save's events to `report`, and when dropped sends `Finished`
 /// with `STOPPED` if `Started` went out and `Finished` did not: the worker
-/// panicked in between (a poisoned buffer lock, an `expect` in the muxer),
+/// panicked in between (a retry's buffer lock poisoned, a muxer `expect`),
 /// and the UI thread must not wait for that save forever.
 struct Reporter<F: FnMut(SaveEvent)> {
     report: F,

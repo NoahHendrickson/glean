@@ -14,11 +14,11 @@
 //!   its error, naming the clip, in the overlay, since over a fullscreen
 //!   game no card can be shown. One refused before it started (no chime)
 //!   only shows its error, as before;
-//! - clip chimes do not cut the failure sound off: a start chime that
+//! - clip start chimes do not cut the failure sound off: a start chime that
 //!   would begin while it still plays (for its whole length,
 //!   `Chime::duration`) is skipped, though its card still shows. Only clip
-//!   chimes are held back; other sounds, such as the recording-saved chime,
-//!   can still cut it off.
+//!   start chimes are held back; another failure's sound, or other sounds
+//!   such as the recording-saved chime, can still cut it off.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
