@@ -123,6 +123,16 @@ fn volume_thumb(p: &Panel) -> (f32, f32) {
     (super::view::slider_x(r, p.settings().notice.volume), r.center_y())
 }
 
+/// The settings menu after a check that failed for a reason too long for
+/// its row.
+fn long_check_failure(p: &mut Panel, text: &super::render::Text) {
+    let reason = "the update feed points somewhere other than Reverie's GitHub releases";
+    open_menu(p, text);
+    p.set_model(with_update(|u| u.checking = true));
+    p.set_model(with_update(|u| u.last_check = Some(CheckOutcome::Failed(reason.into()))));
+    p.relayout(text);
+}
+
 fn open_menu(p: &mut Panel, text: &super::render::Text) {
     click(p, text, Id::Select(Select::Menu));
 }
@@ -303,6 +313,13 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.set_model(with_update(|u| u.checking = true));
             p.set_model(with_update(|u| u.last_check = Some(CheckOutcome::Failed("couldn't reach GitHub".into()))));
             p.relayout(t);
+        }),
+        // Cut short in its row, and whole under the list while the row is
+        // highlighted.
+        ("menu-check-failed-long", |p, t| long_check_failure(p, t)),
+        ("menu-check-failed-long-hover", |p, t| {
+            long_check_failure(p, t);
+            hover(p, t, Id::Choice(Select::Menu, 2));
         }),
         ("menu-update-found", |p, t| {
             p.set_model(with_update(|u| u.available = Some(release())));
