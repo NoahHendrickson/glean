@@ -83,7 +83,7 @@ body {
   zoom: var(--c);
   position: absolute;
   left: calc(915px / var(--c));
-  top: calc(443px / var(--c));
+  top: calc(339px / var(--c));
   width: 667.5px;
   display: flex;
   flex-direction: column;
@@ -94,18 +94,19 @@ body {
 .copy > :nth-child(2) { animation-delay: 70ms; }
 .copy > :nth-child(3) { animation-delay: 140ms; }
 
+/* The design's stacked lockup: the mark over the word, centred on each other */
 .lockup {
   margin: 0;
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
-  gap: 19.6px;
-  padding: 13.1px;
+  gap: 12.8px;
   color: var(--cream);
-  font: 600 58.9px/53.8px var(--mono);
+  font: 600 51.2px/1 var(--mono);
   letter-spacing: 0;
 }
 
-.lockup img { width: 77.8px; height: 40.9px; flex: none; }
+.lockup img { width: 228px; height: 120px; flex: none; }
 
 .pitch {
   margin: 40px 0 0;
@@ -276,13 +277,11 @@ body {
   .lockup {
     order: 1;
     align-self: flex-start;
-    gap: 13px;
-    padding: 0;
-    font-size: 40px;
-    line-height: 37px;
+    gap: 9px;
+    font-size: 36px;
   }
 
-  .lockup img { width: 53px; height: 28px; }
+  .lockup img { width: 160px; height: 84px; }
 
   .pitch { order: 2; margin-top: 24px; font-size: clamp(26px, 6.6vw, 40px); line-height: 1.22; }
   .pitch span { display: inline; white-space: normal; }
@@ -308,8 +307,8 @@ body {
   .meta { font-size: 15px; gap: 4px; white-space: normal; }
 
   @media (min-width: 600px) {
-    .lockup { font-size: 52px; line-height: 48px; gap: 17px; }
-    .lockup img { width: 69px; height: 36px; }
+    .lockup { font-size: 51.2px; gap: 12.8px; }
+    .lockup img { width: 228px; height: 120px; }
   }
 
   .scene {
