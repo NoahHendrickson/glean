@@ -15,7 +15,10 @@ use std::io::Write;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::movie::{MDAT_HEADER_LEN, PacketInfo, Track, audio_track, ftyp_box, mdat_header, moov_box, video_track};
+use super::movie::{
+    MDAT_HEADER_LEN, MovieTimes, PacketInfo, Track, audio_track, drop_hidden_video_tail, ftyp_box, mdat_header,
+    moov_box, video_track,
+};
 use crate::media::{AudioParams, Packet, StreamId, VideoParams};
 use crate::ring::RingEntry;
 
@@ -28,12 +31,14 @@ pub struct Clip<'a> {
     /// Packets as returned by `ReplayRing::snapshot`: video in decode order,
     /// audio in arrival order.
     pub packets: &'a [Packet],
+    /// When the clip was saved.
+    pub times: MovieTimes,
 }
 
 /// Writes a clip whose payloads are in memory, straight from the packets'
 /// shared buffers (nothing is copied).
 pub fn write_mp4<W: Write>(mut out: W, clip: &Clip) -> Result<()> {
-    write_mp4_from(&mut out, clip.video, clip.audio, clip.packets, |p, w| Ok(w.write_all(&p.data)?))
+    write_mp4_from(&mut out, clip.video, clip.audio, clip.packets, clip.times, |p, w| Ok(w.write_all(&p.data)?))
 }
 
 /// Writes a clip from its packet index: `entries` as returned by
@@ -42,12 +47,16 @@ pub fn write_mp4<W: Write>(mut out: W, clip: &Clip) -> Result<()> {
 /// entry's bytes; it is called once per sample, in `mdat` order (samples of
 /// every track interleaved by decode time), after `ftyp` and `moov` are
 /// out. Its errors end the write unchanged, so a caller can tell its own
-/// apart (see `replay::write_clip`).
+/// apart (see `replay::write_clip`). Video samples that would only be
+/// hidden after the audio's end are left out when that is safe (see
+/// `drop_hidden_video_tail`); `payload` is then never called for them.
+/// `times` go into `mvhd`, `tkhd` and `mdhd`.
 pub fn write_mp4_from<W: Write, E: RingEntry>(
     out: &mut W,
     video_params: &VideoParams,
     audio: &[(u8, AudioParams)],
     entries: &[E],
+    times: MovieTimes,
     mut payload: impl FnMut(&E, &mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let video: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Video).collect();
@@ -75,11 +84,13 @@ pub fn write_mp4_from<W: Write, E: RingEntry>(
         }
     }
 
+    drop_hidden_video_tail(&mut tracks);
+
     let ftyp = ftyp_box(video_params.codec);
     let order = interleave(&tracks);
     // moov's size doesn't depend on offset values (co64 is fixed width), so
     // measure it with zeros, then fill in the real offsets.
-    let moov_size = moov_box(&tracks).len() as u64;
+    let moov_size = moov_box(&tracks, times).len() as u64;
     let mdat_start = ftyp.len() as u64 + moov_size;
     let mut pos = mdat_start + MDAT_HEADER_LEN;
     for &(t, s) in &order {
@@ -87,7 +98,7 @@ pub fn write_mp4_from<W: Write, E: RingEntry>(
         sample.offset = pos;
         pos += sample.size as u64;
     }
-    let moov = moov_box(&tracks);
+    let moov = moov_box(&tracks, times);
     debug_assert_eq!(moov.len() as u64, moov_size);
 
     out.write_all(&ftyp)?;

@@ -33,8 +33,8 @@ use super::nvenc::{EncodedPacket, Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
 use crate::health::{Counter, Health};
-use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
-use crate::pacing::{RateGuard, Verdict};
+use crate::holds::{Drain, Feed, HoldTracker};
+use crate::media::{HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
 use crate::replay::ReplayBuffer;
 
 /// How many packets a recording's writer may fall behind before the
@@ -69,10 +69,13 @@ pub struct Shared {
     pub thumbnail: Mutex<Option<PathBuf>>,
     /// Counters and problems, for the health line and the tray icon.
     pub health: Health,
+    /// Why ticks found no new frame: diagnostics only (`crate::holds`).
+    holds: Mutex<HoldTracker>,
 }
 
 impl Shared {
-    pub fn new(ring: ReplayBuffer) -> Self {
+    /// Shared state for an engine recording at `fps`.
+    pub fn new(ring: ReplayBuffer, fps: u32) -> Self {
         Self {
             ring: Mutex::new(ring),
             video: Mutex::new(None),
@@ -81,6 +84,32 @@ impl Shared {
             tap_ended: Mutex::new(None),
             thumbnail: Mutex::new(None),
             health: Health::default(),
+            holds: Mutex::new(HoldTracker::new(fps)),
+        }
+    }
+
+    /// The held-frame tracker, for reports. It only counts, so a lock
+    /// poisoned by a panicking thread is still fine to use. The video thread
+    /// never takes this lock in a way that waits (see `holds::Feed`), so it
+    /// is held only to copy what a report needs: private, so that the two
+    /// methods below are the only ways in.
+    fn holds(&self) -> std::sync::MutexGuard<'_, HoldTracker> {
+        self.holds.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The held-frame running totals, for the once-a-minute line.
+    pub fn held_frame_totals(&self) -> crate::holds::Stats {
+        self.holds().totals()
+    }
+
+    /// Logs why frames in `what` (a saved clip or recording spanning `span`)
+    /// were held. The tracker is copied under its lock and the report worked
+    /// out after it (the video thread never waits for it either way; see
+    /// `holds::Feed`).
+    pub fn log_held_frames(&self, what: &str, span: TickSpan) {
+        let tracker = self.holds().clone();
+        for line in tracker.span_report(what, span) {
+            log::info!("{line}");
         }
     }
 
@@ -114,14 +143,18 @@ impl Shared {
         false
     }
 
-    pub fn finish_tap(&self, end: i64) {
+    /// Ends the running recording at tick `end`. Returns its first frame's
+    /// tick (its time 0) when it has one and so gets that end; a recording
+    /// without a frame yet is ended at once.
+    pub fn finish_tap(&self, end: i64) -> Option<i64> {
         let mut guard = self.tap();
-        let Some(tap) = guard.as_mut() else { return };
-        if tap.first_frame.is_none() {
-            *guard = None;
-        } else {
-            tap.end = Some(end);
+        let tap = guard.as_mut()?;
+        let first = tap.first_frame;
+        match first {
+            Some(_) => tap.end = Some(end),
+            None => *guard = None,
         }
+        first
     }
 
     /// Ends the recording, if one runs: dropping the sender ends its
@@ -319,7 +352,7 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
 
 fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let (device, context) = create_device()?;
-    let mut capture = Capture::new(&device, monitor(cfg.video.monitor), cfg.video.fps)?;
+    let mut capture = Capture::new(&device, monitor(cfg.video.monitor))?;
     let pacer = Pacer::new()?;
     let fps = cfg.video.fps;
     let frame = HNS_PER_SECOND / fps as i64;
@@ -328,10 +361,12 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
     let mut thumbs = Thumbnailer::default();
     let mut sink = VideoSink::new(shared, fps);
     let mut next_tick = now_hns();
-    // Two seconds of ticks per judgement; see `crate::pacing::RateGuard`.
-    let mut rate_guard = RateGuard::new(2 * fps);
     let mut had_error = shared.health.capture_error().is_some();
     let mut ticks: u64 = 0;
+    // Diagnostics only: feeds `crate::holds` without ever waiting for it
+    // while ticking; when this pipeline ends it applies what is queued and
+    // ends the tracker's run.
+    let mut holds = Feed::new(&shared.holds);
 
     while !shared.stop.load(Ordering::Relaxed) {
         pacer.sleep_until(next_tick);
@@ -372,24 +407,14 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
         }
 
         let latest = capture.latest()?;
+        // Diagnostics only: what this tick found, for `crate::holds`, fed
+        // below once `prepare_input` has decided whether anything is kept.
+        let read_at = now_hns();
+        let drain = latest.as_ref().map_or(Drain::NONE, |f| f.drain);
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;
             health.set_capture_error(None);
-        }
-        if capture.is_limited() {
-            match rate_guard.tick(latest.is_some()) {
-                Verdict::Fine => {}
-                Verdict::ShiftPhase => {
-                    // Ticks were landing right on the frame arrivals.
-                    log::info!("capture: ticks lined up with frame arrivals; moving them half a frame");
-                    next_tick += frame / 2;
-                }
-                Verdict::RemoveLimit => {
-                    log::info!("capture: frame interval was skipping frames (variable refresh?); taking every frame");
-                    capture.remove_limit();
-                }
-            }
         }
         thumbs.poll(&context);
         if let Some(f) = &latest {
@@ -429,7 +454,15 @@ fn run_once(cfg: &Config, shared: &Shared) -> Result<()> {
             }
         }
         let Some(enc) = encoder.as_mut() else { continue };
-        if !sink.prepare_input(enc, &context, latest)? {
+        // Whether anything keeps video (the buffer, or a recording).
+        let active = shared.active();
+        let prepared = sink.prepare_input(enc, &context, latest, active)?;
+        // Ticks while nothing is kept (buffer paused, no recording) are left
+        // out; the gap they leave starts a new run.
+        if active {
+            holds.tick(tick, read_at, drain);
+        }
+        if !prepared {
             continue;
         }
         if let Some(path) = shared.thumbnail.lock().unwrap().take() {
@@ -464,8 +497,14 @@ impl<'shared> VideoSink<'shared> {
         Self { shared, fps, image: Image::Empty }
     }
 
-    fn prepare_input(&mut self, enc: &mut Encoder, context: &ID3D11DeviceContext, latest: Option<Frame>) -> Result<bool> {
-        let active = self.shared.active();
+    /// `active`: whether anything keeps video (`Shared::active`).
+    fn prepare_input(
+        &mut self,
+        enc: &mut Encoder,
+        context: &ID3D11DeviceContext,
+        latest: Option<Frame>,
+        active: bool,
+    ) -> Result<bool> {
         if active {
             self.readback(enc)?;
         } else if self.image == Image::Submitted {
@@ -596,7 +635,7 @@ mod tests {
 
     #[test]
     fn resume_excludes_queued_packets_without_interrupting_the_recording() {
-        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20), 120);
         let (sender, receiver) = sync_channel(10);
         shared.set_tap(sender);
         assert!(shared.begin_recording_frame(0));
@@ -620,7 +659,7 @@ mod tests {
 
     #[test]
     fn recording_excludes_queued_pictures_from_before_start() {
-        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20), 120);
         let (sender, receiver) = sync_channel(10);
         shared.set_tap(sender);
         let push = |pts| shared.push_to(Packet {
@@ -637,7 +676,7 @@ mod tests {
 
     #[test]
     fn stop_uses_exclusive_video_boundary_even_when_audio_arrives_first() {
-        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20), 120);
         let (sender, receiver) = sync_channel(10);
         shared.set_tap(sender);
         shared.set_paused(true);
@@ -660,7 +699,7 @@ mod tests {
     #[test]
     fn encoded_video_bytes_count_once_on_every_route() {
         use crate::health::Counter;
-        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20), 120);
         let packet = |stream, pts, len: usize| Packet { stream, pts, duration: 1, keyframe: true, data: Arc::from(vec![0u8; len]) };
         shared.push(packet(StreamId::Video, 0, 100));
         // Only to a recording, as a flush on a resolution change sends it.
@@ -672,7 +711,7 @@ mod tests {
 
     #[test]
     fn stop_before_first_submission_does_not_wait_for_video() {
-        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20));
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 1 << 20), 120);
         let (sender, receiver) = sync_channel(1);
         shared.set_tap(sender);
         shared.finish_tap(0);
@@ -683,7 +722,7 @@ mod tests {
     #[ignore = "requires a Windows NVIDIA adapter supporting high-rate AV1"]
     fn hardware_retirement_delivers_only_to_recording() -> Result<()> {
         let (device, context) = create_device()?;
-        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 32 << 20));
+        let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 32 << 20), 120);
         let (sender, receiver) = sync_channel(32);
         let fps = 120;
         let frame = HNS_PER_SECOND / i64::from(fps);
@@ -718,7 +757,7 @@ mod tests {
         let pixels = vec![0xff303030u32; 2560 * 1440];
         for (codec, mbps) in [(VideoCodec::Av1, 150), (VideoCodec::Av1, 100), (VideoCodec::Hevc, 150)] {
             for end in 20..=22 {
-                let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 32 << 20));
+                let shared = Shared::new(ReplayBuffer::in_memory(HNS_PER_SECOND, 32 << 20), 120);
                 let (sender, receiver) = sync_channel(32);
                 let mut enc = Encoder::new(&device, EncoderSettings {
                     codec, width: 2560, height: 1440, fps, bitrate_bps: mbps * 1_000_000, rate_control: RateControl::Flat, gop: fps,
@@ -728,12 +767,12 @@ mod tests {
                 unsafe { context.UpdateSubresource(enc.next_input()?, 0, None, pixels.as_ptr().cast(), 2560 * 4, 0) };
                 sink.submit(&mut enc, 0)?;
                 for tick in 1..10 {
-                    assert!(sink.prepare_input(&mut enc, &context, None)?);
+                    assert!(sink.prepare_input(&mut enc, &context, None, shared.active())?);
                     sink.submit(&mut enc, tick * frame)?;
                 }
                 shared.set_paused(true);
-                assert!(!sink.prepare_input(&mut enc, &context, None)?);
-                assert!(!sink.prepare_input(&mut enc, &context, None)?);
+                assert!(!sink.prepare_input(&mut enc, &context, None, shared.active())?);
+                assert!(!sink.prepare_input(&mut enc, &context, None, shared.active())?);
                 shared.set_tap(sender);
                 for tick in 10..32 {
                     if tick == 14 {
@@ -742,7 +781,7 @@ mod tests {
                     if tick == end {
                         shared.finish_tap(end * frame);
                     }
-                    assert!(sink.prepare_input(&mut enc, &context, None)?);
+                    assert!(sink.prepare_input(&mut enc, &context, None, shared.active())?);
                     sink.submit(&mut enc, tick * frame)?;
                 }
                 assert!(!shared.recording());

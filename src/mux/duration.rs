@@ -111,7 +111,7 @@ mod tests {
 
     use super::*;
     use crate::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
-    use crate::mux::{Clip, Mp4Recorder, SampleConverter, write_mp4};
+    use crate::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
 
     /// Real HEVC parameter sets (x265, 64x64), so the writers can build
     /// `hvcC`. The slices are placeholders: nothing here decodes them.
@@ -169,7 +169,8 @@ mod tests {
         let packets = packets(3);
         let mut out = Cursor::new(Vec::new());
         let audio: Vec<(u8, AudioParams)> = Vec::new();
-        write_mp4(&mut out, &Clip { video: &video_params(), audio: &audio, packets: &packets }).unwrap();
+        let times = MovieTimes::at(std::time::UNIX_EPOCH);
+        write_mp4(&mut out, &Clip { video: &video_params(), audio: &audio, packets: &packets, times }).unwrap();
         let d = read_duration(&mut Cursor::new(out.into_inner())).unwrap();
         assert_eq!(d, Duration::from_secs(3));
     }
@@ -180,7 +181,7 @@ mod tests {
         for p in packets(4) {
             rec.push(&p).unwrap();
         }
-        let bytes = rec.finish().unwrap().into_inner();
+        let bytes = rec.finish(MovieTimes::at(std::time::UNIX_EPOCH)).unwrap().into_inner();
         assert_eq!(&bytes[4..8], b"ftyp");
         let d = read_duration(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(d, Duration::from_secs(4));

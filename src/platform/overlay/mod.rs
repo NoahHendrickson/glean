@@ -20,6 +20,9 @@ mod format;
 mod notice;
 mod panel;
 mod render;
+mod shadow;
+#[cfg(test)]
+mod shots;
 mod theme;
 mod thumbnails;
 mod ui;
@@ -114,6 +117,45 @@ pub struct Model {
     /// Update checks: the last result, work in progress, and the update on
     /// offer, if any.
     pub update: UpdateState,
+}
+
+/// A quiet model for tests: replay on with nothing buffered, no clips or
+/// devices, and no update known.
+#[cfg(test)]
+fn test_model(settings: Config) -> Model {
+    Model {
+        replay_on: true,
+        buffered: Duration::ZERO,
+        buffer_max: Duration::from_secs(120),
+        buffer_bytes: 0,
+        recording: None,
+        capture_label: String::new(),
+        capture_size: None,
+        game: None,
+        clips: Vec::new(),
+        clips_bytes: 0,
+        settings,
+        settings_pending: false,
+        autostart: false,
+        notice: None,
+        system_ram_mb: 32_768,
+        storage: StorageInfo::default(),
+        audio_devices: AudioDevices::default(),
+        update: UpdateState::default(),
+    }
+}
+
+/// A release for tests: only the version is set.
+#[cfg(test)]
+fn test_release(version: &str) -> crate::update::Release {
+    crate::update::Release {
+        version: version.into(),
+        notes: String::new(),
+        pub_date: String::new(),
+        url: String::new(),
+        signature: String::new(),
+        sha256: String::new(),
+    }
 }
 
 #[derive(Clone, Debug)]

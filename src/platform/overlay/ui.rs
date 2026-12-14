@@ -600,7 +600,11 @@ impl Shared {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wparam.0 & 0xFFFF) as u16;
-                let used = self.panel.try_borrow_mut().ok().and_then(|mut p| p.key_down(vk, mods()));
+                // Bit 30: the key was already down (auto-repeat).
+                let repeat = lparam.0 & (1 << 30) != 0;
+                let used = self.panel.try_borrow_mut().ok().and_then(|mut p| {
+                    if repeat { p.key_repeat(vk, mods()) } else { p.key_down(vk, mods()) }
+                });
                 match used {
                     Some(effects) => {
                         self.relayout();

@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 
 use super::{EncodedPacket, Encoder, EncoderSettings};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, VideoParams};
-use crate::mux::{Clip, write_mp4};
+use crate::mux::{Clip, MovieTimes, write_mp4};
 use crate::rate_control::RateControl;
 
 /// Writes `outputs`, everything `enc` encoded, into an MP4 and decodes it
@@ -30,7 +30,8 @@ pub(super) fn decode(enc: &mut Encoder, outputs: Vec<EncodedPacket>, filter: &st
         })
         .collect();
     let mut mp4 = Vec::new();
-    write_mp4(&mut mp4, &Clip { video: &video, audio: &[], packets: &packets })?;
+    let times = MovieTimes::at(std::time::UNIX_EPOCH);
+    write_mp4(&mut mp4, &Clip { video: &video, audio: &[], packets: &packets, times })?;
     let mut decoder = Command::new("ffmpeg")
         .args([
             "-v", "error", "-xerror", "-i", "pipe:0", "-vf", filter, "-fps_mode", "passthrough", "-f", "rawvideo",
