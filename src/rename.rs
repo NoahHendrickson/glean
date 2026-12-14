@@ -14,7 +14,8 @@
 //! it got: "pending" from just before the copy until the last step, "done"
 //! after it (or when there was nothing to bring across). A start that was
 //! cut short leaves "pending", and the next start finishes the steps left,
-//! using the settings file already there. With no marker, an existing
+//! using the settings file already there if it is still glean's, byte
+//! for byte (otherwise it stops there). With no marker, an existing
 //! `reverie.toml` means there is nothing to do. A marker that can't be
 //! read or written, or says anything else, fails closed: nothing more is
 //! carried over, and there is no takeover and no card. The log isn't
@@ -185,16 +186,23 @@ fn resume(glean: &GleanDirs, to: &Targets) -> Step {
     {
         return failed(to, &e);
     }
-    // Checked here, before the loader can swap a file that doesn't load for
-    // the defaults: a later start must never take those for glean's.
-    match fs::read(&to.config_file).map_err(anyhow::Error::from).and_then(|bytes| Config::from_file(&bytes)) {
-        Ok(_) => {
+    // One read decides, before the loader can replace a file that doesn't
+    // load. The carry-over goes on only while Reverie's settings file is
+    // glean's, unchanged, and loads: a file made any other way (defaults
+    // the loader wrote while the marker couldn't be read or written, say)
+    // is never taken for glean's.
+    let check = match (fs::read(&to.config_file), fs::read(glean.config_file())) {
+        (Ok(ours), Ok(glean)) if ours == glean => Config::from_file(&ours).map(|_| ()),
+        _ => Err(anyhow::anyhow!("reverie.toml isn't glean's settings file as it is")),
+    };
+    match check {
+        Ok(()) => {
             let (copied, failed) = copy_thumbs(&glean.thumbs(), &to.thumbs);
             log::info!("rename: {copied} thumbnails copied, {failed} failed");
             Step::Loaded
         }
         Err(e) => {
-            log::warn!("rename: glean's settings don't load ({e:#}), so nothing else is carried over");
+            log::warn!("rename: {e:#}, so nothing else is carried over");
             mark(to, DONE);
             Step::Nothing
         }
@@ -539,16 +547,22 @@ mod tests {
         assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
         assert_eq!(s.marker().as_deref(), Some(DONE));
 
-        // A start cut short after the copy, then the file edited by hand:
-        // the next start keeps the edit and finishes the rest.
-        let s = Scratch::new("exists-pending");
-        s.glean_install();
-        s.cut_after_copy();
-        fs::write(s.config(), "[video]\nfps = 30\n").unwrap();
-        let mut run = with_glean();
-        assert_eq!(s.start(&mut run), [CARD]);
-        assert_eq!(fs::read_to_string(s.config()).unwrap(), "[video]\nfps = 30\n");
-        assert!(run.exists(OWN));
+        // A start cut short after the copy, then the file edited by hand,
+        // or glean's changed: the next start keeps Reverie's file as it is
+        // and stops there, since it is no longer glean's as copied.
+        for edited in ["reverie", "glean"] {
+            let s = Scratch::new(&format!("exists-pending-{edited}"));
+            s.glean_install();
+            s.cut_after_copy();
+            let file = if edited == "reverie" { s.config() } else { s.glean().config_file() };
+            fs::write(file, "[video]\nfps = 30\n").unwrap();
+            let before = fs::read(s.config()).unwrap();
+            let mut run = with_glean();
+            assert!(s.start(&mut run).is_empty(), "{edited}");
+            assert_eq!(fs::read(s.config()).unwrap(), before);
+            assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+            assert_eq!(s.marker().as_deref(), Some(DONE));
+        }
     }
 
     #[test]
@@ -584,8 +598,6 @@ mod tests {
         let s = Scratch::new("cut-settings");
         s.glean_install();
         s.cut_after_copy();
-        // glean's file changing in between doesn't matter: the copy stays.
-        fs::write(s.glean().config_file(), "[video]\nfps = 30\n").unwrap();
         let mut run = with_glean();
         assert_eq!(s.start(&mut run), [CARD]);
         assert_eq!(fs::read_to_string(s.config()).unwrap(), SETTINGS);
@@ -700,7 +712,7 @@ mod tests {
                 fs::write(s.settings_dir().join(MARKER), PENDING).unwrap();
             }
             let marker = s.settings_dir().join(MARKER);
-            let _guard = unreadable(&marker);
+            let guard = unreadable(&marker);
             if fs::read(&marker).is_ok() {
                 return; // Rights that read anything (root): nothing to test.
             }
@@ -708,6 +720,17 @@ mod tests {
             assert!(s.start(&mut run).is_empty(), "{copied}");
             assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
             assert!(!s.thumbs().exists());
+            // Readable again: glean's copy is finished; the defaults written
+            // meanwhile are never taken for it.
+            drop(guard);
+            if copied {
+                assert_eq!(s.start(&mut run), [CARD]);
+                assert!(run.exists(OWN) && !run.exists(GLEAN_RUN_VALUE));
+            } else {
+                assert!(s.start(&mut run).is_empty());
+                assert_eq!(fs::read_to_string(s.config()).unwrap(), DEFAULTS);
+                assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+            }
         }
     }
 
@@ -731,10 +754,13 @@ mod tests {
         let s = Scratch::new("write-pending");
         s.glean_install();
         s.make_folder();
-        block_marker_writes(&s);
+        let blocked = block_marker_writes(&s);
         let mut run = with_glean();
         assert_eq!(s.start(&mut run), ["glean's settings didn't come across"]);
         assert_eq!(fs::read_to_string(s.config()).unwrap(), DEFAULTS);
+        assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+        fs::remove_dir(&blocked).unwrap();
+        assert!(s.start(&mut run).is_empty(), "and never later");
         assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
 
         // "done", after a copy that doesn't load: the loader's notice only.
@@ -743,9 +769,15 @@ mod tests {
         fs::write(s.glean().config_file(), "[video\n").unwrap();
         s.make_folder();
         fs::write(s.settings_dir().join(MARKER), PENDING).unwrap();
-        block_marker_writes(&s);
+        let blocked = block_marker_writes(&s);
         let mut run = with_glean();
         assert_eq!(s.start(&mut run), ["Settings reset"]);
+        assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+        // Still "pending", over the defaults: they are never taken for
+        // glean's settings.
+        fs::remove_dir(&blocked).unwrap();
+        assert!(s.start(&mut run).is_empty());
+        assert_eq!(fs::read_to_string(s.config()).unwrap(), DEFAULTS);
         assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
 
         // "done", after the takeover: no card.
@@ -753,15 +785,38 @@ mod tests {
         s.glean_install();
         s.make_folder();
         fs::write(s.settings_dir().join(MARKER), PENDING).unwrap();
-        block_marker_writes(&s);
+        let blocked = block_marker_writes(&s);
         let mut run = with_glean();
         assert!(s.start(&mut run).is_empty());
         assert_eq!(s.marker().as_deref(), Some(PENDING));
+        // The next start that can write it shows the card.
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(s.start(&mut run), [CARD]);
+        assert!(run.exists(OWN) && !run.exists(GLEAN_RUN_VALUE));
+
+        // "done", after a copy that fails: the notice, and later starts
+        // never take the defaults for glean's settings.
+        let s = Scratch::new("write-done-failed");
+        s.glean_install();
+        s.make_folder();
+        fs::write(s.settings_dir().join(MARKER), PENDING).unwrap();
+        let blocked = block_marker_writes(&s);
+        let guard = unreadable(&s.glean().config_file());
+        if fs::read(s.glean().config_file()).is_ok() {
+            return; // Rights that read anything (root): nothing to test.
+        }
+        let mut run = with_glean();
+        assert_eq!(s.start(&mut run), ["glean's settings didn't come across"]);
+        drop(guard);
+        fs::remove_dir(&blocked).unwrap();
+        assert!(s.start(&mut run).is_empty());
+        assert_eq!(fs::read_to_string(s.config()).unwrap(), DEFAULTS);
+        assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
     }
 
     /// Holds a file so it can't be read: on Windows, open with no
     /// sharing; elsewhere, with its permissions removed.
-    fn unreadable(path: &Path) -> impl Drop {
+    fn unreadable(path: &Path) -> impl Drop + use<> {
         #[allow(dead_code)]
         struct Guard(fs::File, PathBuf);
         impl Drop for Guard {
