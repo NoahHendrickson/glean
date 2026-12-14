@@ -337,6 +337,11 @@ pub enum Id {
     HotkeyReset(HotkeyField),
     /// The chime volume slider (`notice.volume`).
     Volume,
+    /// The speaker button before the slider: turns the chime off, or back
+    /// on so it can be heard (see `toggle_mute`).
+    Mute,
+    /// "Test" after the slider's value: plays the clip-saved chime once.
+    TestChime,
     /// "Update to X.Y.Z" in the header, once an update is known: installs
     /// it, like the menu's updates row.
     UpdateLink,
@@ -1153,6 +1158,9 @@ impl Panel {
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Vec<Effect> {
         let mut out = Vec::new();
         self.pointer = Some((x, y));
+        // A drag still held at a press lost its release: it ends where it
+        // is, silently, and the press is taken for what it is on.
+        self.volume_grab = None;
         let id = self.hit(x, y);
         if self.feedback.open {
             return self.form_mouse_down(x, y, id);
@@ -1400,6 +1408,24 @@ impl Panel {
         (n.sound && n.volume > 0).then_some(Effect::Send(Action::PreviewChime(n.volume)))
     }
 
+    /// The mute button. A chime that can be heard is turned off
+    /// (`notice.sound`), keeping its volume. Otherwise it is turned on, at
+    /// the default volume if it was at 0, and heard once at its new level.
+    fn toggle_mute(&mut self, out: &mut Vec<Effect>) {
+        let n = &self.settings().notice;
+        if n.sound && n.volume > 0 {
+            self.edit(|c| c.notice.sound = false);
+            return;
+        }
+        self.edit(|c| {
+            c.notice.sound = true;
+            if c.notice.volume == 0 {
+                c.notice.volume = crate::chime_volume::DEFAULT;
+            }
+        });
+        out.extend(self.preview_chime());
+    }
+
     /// Where an item is on screen, as last laid out.
     fn rect_of(&self, id: Id) -> Option<super::theme::Rect> {
         self.items.iter().find(|i| i.id == Some(id)).map(|i| i.rect)
@@ -1634,6 +1660,9 @@ impl Panel {
             // Nothing to do: their tooltips show on hover and focus. The
             // volume slider moves with the pointer and the arrow keys.
             Id::BufferInfo | Id::QualityInfo | Id::Volume => {}
+            Id::Mute => self.toggle_mute(&mut out),
+            // Changes nothing: the chime at the level shown.
+            Id::TestChime => out.extend(self.preview_chime()),
             Id::Select(select) => {
                 if self.dropdown.is_some_and(|d| d.select == select) {
                     self.close_dropdown();
@@ -1764,7 +1793,7 @@ mod tests {
     use super::super::test_release as release;
     use crate::max_bitrate::Running;
     use crate::update::CheckOutcome;
-    use super::super::view::{DROPDOWN_MAX_W, MENU_DIVIDER_H, Mark};
+    use super::super::view::{ButtonStyle, DROPDOWN_MAX_W, Icon, MENU_DIVIDER_H, Mark};
 
     fn panel(cfg: Config) -> Panel {
         let mut p = Panel::new(super::super::test_model(cfg), (920.0, 944.0));
@@ -2243,7 +2272,6 @@ mod tests {
 
     #[test]
     fn a_crowded_header_hides_the_wordmark_before_a_chip() {
-        use super::super::view::Icon;
         let text = Text::new().unwrap();
         let mut p = panel(Config::default());
         let word = |p: &Panel| p.items.iter().any(|i| matches!(i.kind, Kind::Glyph { icon: Icon::Wordmark, .. }));
@@ -2957,8 +2985,8 @@ mod tests {
         let text = Text::new().unwrap();
         let mut p = panel(Config::default());
         p.relayout(&text);
-        // In the tab order, right after the saved notice.
-        p.focus = Some(Id::Select(Select::Notice));
+        // In the tab order, right after the mute button.
+        p.focus = Some(Id::Mute);
         p.key_down(VK_TAB, Mods::default());
         assert_eq!(p.focus, Some(Id::Volume));
         assert!(p.focus_visible);
@@ -3021,7 +3049,7 @@ mod tests {
         assert!(shows(&p, "Off"));
         assert!(p.items.iter().any(|i| i.id == Some(Id::Volume) && i.enabled));
 
-        // `notice.sound = false`: dimmed, out of reach, and says why.
+        // `notice.sound = false`: dimmed and out of reach.
         cfg.notice.volume = 40;
         cfg.notice.sound = false;
         p = panel(cfg);
@@ -3029,7 +3057,7 @@ mod tests {
         let item = p.items.iter().find(|i| i.id == Some(Id::Volume)).unwrap();
         assert!(!item.enabled);
         assert!(matches!(item.kind, Kind::Slider { value: 40, dragging: false }));
-        assert!(shows(&p, "Off") && shows(&p, "Turned off in reverie.toml (notice.sound)"));
+        assert!(shows(&p, "Off"));
         let r = item.rect;
         assert_eq!(p.hit(slider_x(r, 40), r.center_y()), None);
         p.mouse_down(slider_x(r, 90), r.center_y());
@@ -3041,5 +3069,276 @@ mod tests {
         p.focus = Some(Id::Volume);
         assert!(p.key_down(VK_RIGHT, Mods::default()).is_none());
         assert_eq!(p.settings().notice.volume, 40);
+    }
+
+    /// A click on a control as `ui.rs` delivers it: down, then up, in its
+    /// middle. Returns what the release did.
+    fn click(p: &mut Panel, id: Id) -> Vec<Effect> {
+        let r = p.rect_of(id).expect("laid out");
+        let mut out = p.mouse_down(r.x + r.w / 2.0, r.center_y());
+        out.extend(p.mouse_up(r.x + r.w / 2.0, r.center_y()));
+        out
+    }
+
+    /// The mute button's icon, as laid out.
+    fn mute_icon(p: &Panel) -> Icon {
+        p.items
+            .iter()
+            .find_map(|i| match i.kind {
+                Kind::IconButton { icon, .. } if i.id == Some(Id::Mute) => Some(icon),
+                _ => None,
+            })
+            .expect("the mute button")
+    }
+
+    fn enabled(p: &Panel, id: Id) -> bool {
+        p.items.iter().find(|i| i.id == Some(id)).expect("laid out").enabled
+    }
+
+    fn chime(sound: bool, volume: u8) -> Config {
+        let mut cfg = Config::default();
+        cfg.notice.sound = sound;
+        cfg.notice.volume = volume;
+        cfg
+    }
+
+    #[test]
+    fn the_chime_row_reads_mute_slider_value_test_and_fits() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let rect = |id| p.items.iter().find(|i| i.id == Some(id)).unwrap().rect;
+        let row = [Id::Mute, Id::Volume, Id::TestChime].map(rect);
+        for pair in row.windows(2) {
+            assert!(pair[0].right() < pair[1].x, "{pair:?}");
+            assert_eq!((pair[0].y, pair[0].h), (pair[1].y, pair[1].h));
+        }
+        // The mute button and the slider are as wide as the dropdowns
+        // above them, and the mute button is an info button's size.
+        let notice = rect(Id::Select(Select::Notice));
+        assert_eq!((row[0].x, row[1].right()), (notice.x, notice.right()));
+        assert_eq!((row[0].w, row[0].h), (rect(Id::QualityInfo).w, rect(Id::QualityInfo).h));
+        // The value between the slider and Test.
+        let value = p.items.iter().find(|i| matches!(&i.kind, Kind::Label { text, .. } if text == "67%")).unwrap().rect;
+        assert!(row[1].right() < value.x && value.right() < row[2].x);
+        // Narrower than the quality row, so it fits wherever that does.
+        assert!(row[2].right() <= rect(Id::QualityInfo).right());
+        assert!(row[2].right() <= p.size.0 - 24.0);
+    }
+
+    #[test]
+    fn the_mute_button_turns_a_heard_chime_off_silently_and_keeps_its_volume() {
+        let text = Text::new().unwrap();
+        let mut p = panel(chime(true, 40));
+        p.relayout(&text);
+        assert_eq!(mute_icon(&p), Icon::Speaker);
+        assert_eq!(p.tooltip(Id::Mute), Some(vec!["Mute the chime".to_string()]));
+        assert!(enabled(&p, Id::TestChime));
+
+        assert!(previews(&click(&mut p, Id::Mute)).is_empty(), "muting is silent");
+        assert!(!p.settings().notice.sound);
+        assert_eq!(p.settings().notice.volume, 40);
+        p.relayout(&text);
+        // The slider's own off state: dimmed at its kept value, "Off".
+        assert_eq!(mute_icon(&p), Icon::SpeakerMuted);
+        assert_eq!(p.tooltip(Id::Mute), Some(vec!["Unmute the chime".to_string()]));
+        assert_eq!(slider_shown(&p), (40, false));
+        assert!(!enabled(&p, Id::Volume) && !enabled(&p, Id::TestChime));
+        assert!(shows(&p, "Off") && !shows(&p, "40%"));
+        // Saved the usual way: once, after the pause.
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        let saved = sent_settings(p.tick()).expect("saved");
+        assert_eq!((saved.notice.sound, saved.notice.volume), (false, 40));
+        assert!(!sends_settings(&p.tick()));
+    }
+
+    #[test]
+    fn unmuting_turns_the_chime_on_and_is_heard_once_at_its_level() {
+        let text = Text::new().unwrap();
+        // Off in the settings file, at 40: on at 40, heard at 40.
+        let mut p = panel(chime(false, 40));
+        p.relayout(&text);
+        assert_eq!(mute_icon(&p), Icon::SpeakerMuted);
+        assert_eq!(previews(&click(&mut p, Id::Mute)), [40]);
+        assert_eq!((p.settings().notice.sound, p.settings().notice.volume), (true, 40));
+        p.relayout(&text);
+        assert_eq!(mute_icon(&p), Icon::Speaker);
+        assert!(enabled(&p, Id::Volume) && enabled(&p, Id::TestChime) && shows(&p, "40%"));
+
+        // Off, and at 0 as well: on at the default, so it can be heard.
+        let mut p = panel(chime(false, 0));
+        p.relayout(&text);
+        assert_eq!(previews(&click(&mut p, Id::Mute)), [crate::chime_volume::DEFAULT]);
+        assert_eq!((p.settings().notice.sound, p.settings().notice.volume), (true, crate::chime_volume::DEFAULT));
+    }
+
+    #[test]
+    fn the_mute_button_at_volume_0_brings_back_the_default() {
+        let text = Text::new().unwrap();
+        let mut p = panel(chime(true, 0));
+        p.relayout(&text);
+        assert_eq!(mute_icon(&p), Icon::SpeakerMuted);
+        assert_eq!(p.tooltip(Id::Mute), Some(vec!["Unmute the chime".to_string()]));
+        // The slider stays usable at 0; Test has nothing to play.
+        assert!(enabled(&p, Id::Volume) && !enabled(&p, Id::TestChime));
+        assert_eq!(previews(&click(&mut p, Id::Mute)), [67]);
+        assert_eq!((p.settings().notice.sound, p.settings().notice.volume), (true, 67));
+        p.relayout(&text);
+        assert_eq!(slider_shown(&p), (67, false));
+        assert!(shows(&p, "67%"));
+    }
+
+    #[test]
+    fn test_plays_the_chime_at_the_level_shown_and_changes_nothing() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        assert_eq!(previews(&click(&mut p, Id::TestChime)), [67]);
+        assert!(p.draft.is_none() && !p.save_pending() && !p.dirty());
+        assert!(!sends_settings(&p.tick()));
+
+        // A level not saved yet is the one heard.
+        p.focus = Some(Id::Volume);
+        p.key_down(VK_LEFT, Mods::default());
+        p.key_up(VK_LEFT, Mods::default());
+        p.relayout(&text);
+        assert_eq!(previews(&click(&mut p, Id::TestChime)), [62]);
+        assert_eq!(p.settings().notice.volume, 62);
+    }
+
+    #[test]
+    fn test_is_disabled_while_the_chime_cannot_be_heard() {
+        let text = Text::new().unwrap();
+        for (sound, volume) in [(false, 67), (true, 0)] {
+            let mut p = panel(chime(sound, volume));
+            p.relayout(&text);
+            let item = p.items.iter().find(|i| i.id == Some(Id::TestChime)).unwrap();
+            assert!(!item.enabled);
+            assert!(matches!(&item.kind, Kind::Button { label, style: ButtonStyle::Secondary, .. } if label == "Test"));
+            let r = item.rect;
+            assert_eq!(p.hit(r.x + r.w / 2.0, r.center_y()), None);
+            p.mouse_down(r.x + r.w / 2.0, r.center_y());
+            assert!(previews(&p.mouse_up(r.x + r.w / 2.0, r.center_y())).is_empty());
+            // Not reached from the keyboard either.
+            p.focus = Some(Id::TestChime);
+            assert!(previews(&p.key_down(VK_RETURN, Mods::default()).unwrap_or_default()).is_empty());
+            assert!(p.draft.is_none());
+        }
+    }
+
+    #[test]
+    fn the_chime_row_in_the_tab_order() {
+        let text = Text::new().unwrap();
+        let tab = |p: &mut Panel, forward: bool| {
+            p.key_down(VK_TAB, Mods { shift: !forward, ..Mods::default() });
+            p.focus
+        };
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        p.focus = Some(Id::Select(Select::Notice));
+        assert_eq!(tab(&mut p, true), Some(Id::Mute));
+        assert!(p.focus_visible);
+        assert_eq!(tab(&mut p, true), Some(Id::Volume));
+        assert_eq!(tab(&mut p, true), Some(Id::TestChime));
+        assert_eq!(tab(&mut p, false), Some(Id::Volume));
+        assert_eq!(tab(&mut p, false), Some(Id::Mute));
+        assert_eq!(tab(&mut p, false), Some(Id::Select(Select::Notice)));
+
+        // Muted: the slider and Test are passed over.
+        let mut p = panel(chime(false, 67));
+        p.relayout(&text);
+        p.focus = Some(Id::Select(Select::Notice));
+        assert_eq!(tab(&mut p, true), Some(Id::Mute));
+        let next = tab(&mut p, true);
+        assert!(!matches!(next, Some(Id::Volume | Id::TestChime)), "{next:?}");
+    }
+
+    #[test]
+    fn enter_and_space_press_the_chime_buttons_once_per_press() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let none = Mods::default();
+        p.focus = Some(Id::Mute);
+        // Enter mutes; held, it doesn't unmute again.
+        assert!(previews(&p.key_down(VK_RETURN, none).unwrap()).is_empty());
+        assert!(!p.settings().notice.sound);
+        assert!(p.key_repeat(VK_RETURN, none).unwrap().is_empty());
+        assert!(!p.settings().notice.sound);
+        p.key_up(VK_RETURN, none);
+        p.relayout(&text);
+        // Space unmutes, heard once; held, nothing more.
+        assert_eq!(previews(&p.key_down(VK_SPACE, none).unwrap()), [67]);
+        assert!(p.settings().notice.sound);
+        assert!(p.key_repeat(VK_SPACE, none).unwrap().is_empty());
+        assert!(p.key_up(VK_SPACE, none).is_none_or(|out| previews(&out).is_empty()));
+        assert_eq!(p.focus, Some(Id::Mute));
+        p.relayout(&text);
+
+        p.focus = Some(Id::TestChime);
+        for vk in [VK_RETURN, VK_SPACE] {
+            assert_eq!(previews(&p.key_down(vk, none).unwrap()), [67]);
+            assert!(p.key_repeat(vk, none).unwrap().is_empty());
+            assert!(p.key_up(vk, none).is_none_or(|out| previews(&out).is_empty()));
+        }
+        assert!(p.settings().notice.sound && p.settings().notice.volume == 67);
+    }
+
+    #[test]
+    fn a_press_on_a_chime_button_ends_a_drag_whose_release_was_lost() {
+        let text = Text::new().unwrap();
+        for button in [Id::TestChime, Id::Mute] {
+            let mut p = panel(Config::default());
+            p.relayout(&text);
+            let r = p.rect_of(Id::Volume).unwrap();
+            let (at, y) = (|v| slider_x(r, v), r.center_y());
+            p.mouse_down(at(67), y);
+            p.mouse_move(at(50), y);
+            // No button-up: the next press is on the button.
+            let out = click(&mut p, button);
+            assert!(p.volume_grab.is_none());
+            // The slider stays where the drag left it, never under the
+            // button; Test plays that level once, Mute is silent.
+            assert_eq!(p.settings().notice.volume, 50);
+            let heard = previews(&out);
+            if button == Id::TestChime {
+                assert_eq!(heard, [50]);
+                assert!(p.settings().notice.sound);
+            } else {
+                assert!(heard.is_empty());
+                assert!(!p.settings().notice.sound);
+            }
+            // And it is saved once, as a drag's end would be.
+            p.save_at = Some(Instant::now() - Duration::from_millis(1));
+            let saved = sent_settings(p.tick()).expect("saved once");
+            assert_eq!(saved.notice.volume, 50);
+            assert!(!sends_settings(&p.tick()), "saved twice");
+        }
+    }
+
+    #[test]
+    fn the_chime_buttons_during_a_save_in_flight() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        p.focus = Some(Id::Volume);
+        p.key_down(VK_HOME, Mods::default());
+        p.key_down(VK_END, Mods::default());
+        p.key_up(VK_END, Mods::default());
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(sent_settings(p.tick()).expect("sent").notice.volume, 100);
+        assert!(p.saving());
+        p.relayout(&text);
+
+        // Test sends nothing and leaves the save in flight alone.
+        assert_eq!(previews(&click(&mut p, Id::TestChime)), [100]);
+        assert!(!sends_settings(&p.tick()) && !p.save_pending() && p.saving());
+        assert!(!p.dirty());
+
+        // Mute before the app reports 100% back: muted at 100% is what is
+        // sent, on close as on the next tick.
+        click(&mut p, Id::Mute);
+        let saved = sent_settings(p.on_close()).expect("muted saved");
+        assert_eq!((saved.notice.sound, saved.notice.volume), (false, 100));
     }
 }

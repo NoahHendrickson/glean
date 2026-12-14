@@ -481,6 +481,10 @@ impl Panel {
     pub(super) fn tooltip(&self, id: Id) -> Option<Vec<String>> {
         match id {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
+            Id::Mute => {
+                let n = &self.settings().notice;
+                Some(vec![if n.sound && n.volume > 0 { "Mute the chime" } else { "Unmute the chime" }.into()])
+            }
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
             Id::Feedback => Some(vec!["Send feedback or report a bug".into()]),
@@ -1070,22 +1074,26 @@ impl Panel {
         self.select(b, control(y, select_w), Select::Notice, false);
         y += pitch;
 
-        // The chime's volume, as wide as the dropdowns, with its value
-        // after it ("Off" at 0). `notice.sound` has no control here: while
-        // it is off in reverie.toml, the slider is dimmed and out of the
-        // tab order, and the row says why.
+        // The chime's volume: a mute button, then the slider, together as
+        // wide as the dropdowns, its value after them ("Off" at 0 or while
+        // `notice.sound` is off), then a button that plays the chime. While
+        // the chime can't be heard, the slider and Test are dimmed and out
+        // of the tab order, and the mute button shows the muted speaker.
         row_label(b, y, "Chime volume");
         let sound = cfg.notice.sound;
         let volume = cfg.notice.volume;
-        let slider = control(y, select_w);
+        let heard = sound && volume > 0;
+        let mute = control(y, CONTROL_H);
+        let icon = if heard { Icon::Speaker } else { Icon::SpeakerMuted };
+        b.push(mute, Some(Id::Mute), true, Kind::IconButton { icon, framed: true });
+        let slider = Rect { x: mute.right() + GRID, w: (select_w - CONTROL_H - GRID).max(SLIDER_THUMB), ..mute };
         b.push(slider, Some(Id::Volume), sound, Kind::Slider { value: volume, dragging: self.volume_grab.is_some() });
-        let reading = if !sound || volume == 0 { "Off".to_string() } else { format!("{volume}%") };
+        let reading = if heard { format!("{volume}%") } else { "Off".to_string() };
         let reading_w = text.measure("100%", Font::Control) + 1.0;
         let value = Rect { x: slider.right() + GRID, w: reading_w, ..slider };
         b.label(value, reading, Font::Control, Align::Leading, if sound { TEXT } else { TEXT.fade(DISABLED) });
-        if !sound {
-            status(b, value.right() + 2.0 * GRID, y, right, "Turned off in reverie.toml (notice.sound)".into(), TEXT_TERTIARY);
-        }
+        let (bw, kind) = button(text, "Test", None, ButtonStyle::Secondary, None, None);
+        b.push(Rect { x: value.right() + 2.0 * GRID, w: bw, ..value }, Some(Id::TestChime), heard, kind);
         y += pitch;
 
         let content_h = y + GRID - viewport.y;
