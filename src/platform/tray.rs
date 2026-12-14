@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_DWORD, RegCloseKey,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
@@ -32,7 +32,7 @@ use windows::Win32::UI::Shell::{
     NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, HICON, ICONINFO, SM_CXSMICON, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, HICON, ICONINFO, SM_CXSMICON, WM_SETTINGCHANGE, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, IDI_APPLICATION, IDI_WARNING, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
@@ -303,8 +303,9 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 /// The tray icon: the logo at the taskbar's icon size, in the accent colour
-/// (it reads on dark and light taskbars alike), amber while something is
-/// wrong. The mark is wide: it fills the square's width, centred.
+/// on a dark taskbar and a darker shade of it on a light one (the accent
+/// is only 2.7:1 on a light taskbar), amber while something is wrong. The
+/// mark is wide: it fills the square's width, centred.
 /// The caller destroys it once the shell has copied it. If drawing it
 /// fails, the stock icons stand in (shared: never destroyed).
 fn icon(problem: bool) -> Option<TrayIcon> {
@@ -340,8 +341,12 @@ fn logo_icon(problem: bool) -> windows::core::Result<HICON> {
     let [r, g, b] = if problem {
         // theme::NOTICE.
         [0xc6, 0x8e, 0x2f]
+    } else if light_taskbar() {
+        // theme::ACCENT darkened in OKLCH (L 0.662 to 0.535, same hue) until
+        // it is 4.5:1 on the light taskbar's #f3f3f3.
+        [0x01, 0x79, 0x98]
     } else {
-        // theme::ACCENT.
+        // theme::ACCENT: 5.5:1 on the dark taskbar's #202020.
         [0x04, 0xa2, 0xca]
     };
     unsafe {
@@ -377,6 +382,37 @@ fn logo_icon(problem: bool) -> windows::core::Result<HICON> {
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());
         icon
+    }
+}
+
+/// Whether the taskbar is light (Settings > Personalization > Colors).
+/// Read-only; dark when the value is missing.
+fn light_taskbar() -> bool {
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && value == 1
+}
+
+/// Redraws the tray icon (a problem came or went, or the theme changed).
+fn refresh_icon(hwnd: HWND) {
+    let problem = with_state(|st| st.problem.is_some()).unwrap_or(false);
+    let Some(icon) = icon(problem) else { return };
+    unsafe {
+        let mut nid = icon_data(hwnd);
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = icon.handle;
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -941,6 +977,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TIMER_TICK => {
             tick(hwnd);
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Light or dark taskbar: the icon follows.
+            refresh_icon(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER if wparam.0 == TIMER_UPDATE_CHECK => {
             // After the first, once a day (re-arming replaces the timer).

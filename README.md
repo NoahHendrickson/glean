@@ -84,7 +84,7 @@ glean has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table say
 
 ## Using it
 
-1. Copy `glean.exe` anywhere, for example `C:\Tools\glean\`, and run it. glean's logo appears in the tray, in the panel's blue accent (amber while something needs attention).
+1. Copy `glean.exe` anywhere, for example `C:\Tools\glean\`, and run it. glean's logo appears in the tray, in the panel's blue accent on a dark taskbar and a darker blue on a light one (amber while something needs attention).
 2. The hotkeys:
 
    | Key | Does |
