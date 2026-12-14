@@ -465,6 +465,13 @@ fn presented_durations(tracks: &[Track]) -> Vec<u64> {
         .collect()
 }
 
+/// The video track's presented duration in movie units (ms), as its edit
+/// list says (`presented_durations`); `None` without a video track.
+pub(super) fn presented_video(tracks: &[Track]) -> Option<u64> {
+    let i = tracks.iter().position(|t| matches!(t.kind, TrackKind::Video { .. }))?;
+    Some(presented_durations(tracks)[i])
+}
+
 /// Leaves out the video samples that the edit list hides after the end of
 /// the audio (see `presented_durations`), when that is safe: only when the
 /// video is stored in presentation order, every composition offset zero

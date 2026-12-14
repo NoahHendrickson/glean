@@ -17,9 +17,9 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::movie::{
     MDAT_HEADER_LEN, MovieTimes, PacketInfo, Track, audio_track, drop_hidden_video_tail, ftyp_box, mdat_header,
-    moov_box, video_track,
+    moov_box, presented_video, video_track,
 };
-use crate::media::{AudioParams, Packet, StreamId, VideoParams};
+use crate::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoParams};
 use crate::ring::RingEntry;
 
 /// Everything needed to write one clip held in memory.
@@ -59,31 +59,7 @@ pub fn write_mp4_from<W: Write, E: RingEntry>(
     times: MovieTimes,
     mut payload: impl FnMut(&E, &mut dyn Write) -> Result<()>,
 ) -> Result<()> {
-    let video: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Video).collect();
-    let Some(first) = video.first() else {
-        bail!("clip has no video");
-    };
-    if !first.keyframe() {
-        bail!("clip must start on a video keyframe");
-    }
-    let clip_start = video.iter().map(|p| p.pts()).min().expect("non-empty");
-
-    // Each track's entries, paired by index with its samples.
-    let mut sources: Vec<Vec<&E>> = Vec::new();
-    let infos: Vec<PacketInfo> = video.iter().map(|p| info(*p)).collect::<Result<_>>()?;
-    let mut tracks = vec![video_track(video_params, &infos, clip_start)?];
-    sources.push(video);
-
-    for (i, (index, params)) in audio.iter().enumerate() {
-        let mut packets: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Audio(*index)).collect();
-        packets.sort_by_key(|p| p.pts());
-        let infos: Vec<PacketInfo> = packets.iter().map(|p| info(*p)).collect::<Result<_>>()?;
-        if let Some(track) = audio_track(i, params, &infos, clip_start)? {
-            tracks.push(track);
-            sources.push(packets);
-        }
-    }
-
+    let ClipTracks { mut tracks, sources, .. } = clip_tracks(video_params, audio, entries)?;
     drop_hidden_video_tail(&mut tracks);
 
     let ftyp = ftyp_box(video_params.codec);
@@ -116,6 +92,61 @@ pub fn write_mp4_from<W: Write, E: RingEntry>(
     }
     out.flush()?;
     Ok(())
+}
+
+/// Where the file `write_mp4_from` makes of `entries` stops showing video,
+/// in tick time: where its video edit ends, exactly as the file says it
+/// (in whole ms from its first frame). That is the end of the audio when
+/// it trails the video by at most a second, else the end of the video
+/// (see `movie::presented_durations`).
+pub fn presented_video_end<E: RingEntry>(
+    video_params: &VideoParams,
+    audio: &[(u8, AudioParams)],
+    entries: &[E],
+) -> Result<i64> {
+    let ClipTracks { tracks, start, .. } = clip_tracks(video_params, audio, entries)?;
+    let ms = presented_video(&tracks).context("clip has no video")?;
+    Ok(start + ms as i64 * (HNS_PER_SECOND / 1000))
+}
+
+/// A clip's tracks, video first.
+struct ClipTracks<'e, E> {
+    tracks: Vec<Track>,
+    /// Each track's entries, paired by index with its samples.
+    sources: Vec<Vec<&'e E>>,
+    /// The clip's start: its first frame's pts.
+    start: i64,
+}
+
+fn clip_tracks<'e, E: RingEntry>(
+    video_params: &VideoParams,
+    audio: &[(u8, AudioParams)],
+    entries: &'e [E],
+) -> Result<ClipTracks<'e, E>> {
+    let video: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Video).collect();
+    let Some(first) = video.first() else {
+        bail!("clip has no video");
+    };
+    if !first.keyframe() {
+        bail!("clip must start on a video keyframe");
+    }
+    let clip_start = video.iter().map(|p| p.pts()).min().expect("non-empty");
+
+    let mut sources: Vec<Vec<&E>> = Vec::new();
+    let infos: Vec<PacketInfo> = video.iter().map(|p| info(*p)).collect::<Result<_>>()?;
+    let mut tracks = vec![video_track(video_params, &infos, clip_start)?];
+    sources.push(video);
+
+    for (i, (index, params)) in audio.iter().enumerate() {
+        let mut packets: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Audio(*index)).collect();
+        packets.sort_by_key(|p| p.pts());
+        let infos: Vec<PacketInfo> = packets.iter().map(|p| info(*p)).collect::<Result<_>>()?;
+        if let Some(track) = audio_track(i, params, &infos, clip_start)? {
+            tracks.push(track);
+            sources.push(packets);
+        }
+    }
+    Ok(ClipTracks { tracks, sources, start: clip_start })
 }
 
 fn info(e: &impl RingEntry) -> Result<PacketInfo> {

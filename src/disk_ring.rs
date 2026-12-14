@@ -21,7 +21,8 @@
 //! through the store's separate read handle. The writer publishes how far
 //! it has started writing before each write, so a read that raced an
 //! overwrite is detected as soon as the block is read, and the save starts
-//! again from a new snapshot. A clip read this way is the same packets,
+//! again from what is left of the same snapshot (`DiskRing::clip_until`),
+//! never from newer packets. A clip read this way is the same packets,
 //! byte for byte, that the RAM ring would have returned.
 //!
 //! Everything here is platform-independent: the file is behind `Store`,
@@ -545,7 +546,26 @@ impl DiskRing {
     /// index entries, the used part of the staging block, and references
     /// to the queued blocks.
     pub fn clip(&self, duration: i64) -> DiskClip {
-        let entries = self.index.snapshot(duration);
+        let end = ClipEnd { writer: self.writer.clone(), head: self.head(), newest_end: self.index.newest_end() };
+        self.located(self.index.snapshot(duration), end)
+    }
+
+    /// The clip of the last `duration` HNS that ended at `end`, taken
+    /// again from what this ring still holds: the packets `clip` chose
+    /// then, less any evicted (overwritten) since, so it starts later but
+    /// still on a keyframe. It holds no packet pushed after `end` was
+    /// taken, in any stream (see `ClipEnd`). `None` if `end` is from
+    /// another ring. Cheap, like `clip`.
+    pub fn clip_until(&self, duration: i64, end: &ClipEnd) -> Option<DiskClip> {
+        if !Arc::ptr_eq(&self.writer, &end.writer) {
+            return None;
+        }
+        let entries = self.index.snapshot_before(duration, end.newest_end, end.head);
+        Some(self.located(entries, end.clone()))
+    }
+
+    /// A `DiskClip` for `entries`, which this ring's index holds.
+    fn located(&self, entries: Vec<DiskEntry>, end: ClipEnd) -> DiskClip {
         let staging_start = self.staging_block * self.block as u64;
         let staging = entries
             .iter()
@@ -554,6 +574,7 @@ impl DiskRing {
         let pending = self.writer.queue.lock().unwrap().blocks.iter().map(|(n, b)| (*n, b.clone())).collect();
         DiskClip {
             entries,
+            end,
             staging_block: self.staging_block,
             staging,
             pending,
@@ -650,10 +671,30 @@ fn write_loop(store: &dyn Store, w: &Writer, block: usize, stats: &WriteStats) {
     w.idle.notify_all();
 }
 
+/// Where a clip taken with `DiskRing::clip` ended, so that taking it again
+/// (`DiskRing::clip_until`) ends there too. Exact for every stream: each
+/// packet's payload starts at the stream position the ring had reached
+/// when it was pushed, which only grows, so every packet pushed after the
+/// clip was taken starts at or after `head`, and `clip_until` keeps only
+/// those starting before it. (A packet with an empty payload pushed last
+/// before the clip was taken starts at `head` too, so it is left out as
+/// well; it holds no picture or sound.)
+#[derive(Clone)]
+pub struct ClipEnd {
+    /// The ring the clip came from (its writer is its own).
+    writer: Arc<Writer>,
+    /// The stream position the next packet was to start at.
+    head: u64,
+    /// The index's newest end then, which places the clip's start.
+    newest_end: i64,
+}
+
 /// A clip's packets, located. `write_mp4` streams it into an MP4 with
 /// only a few blocks in RAM at a time; `read` fetches every payload.
 pub struct DiskClip {
     entries: Vec<DiskEntry>,
+    /// Where the ring stood when the clip was first taken.
+    end: ClipEnd,
     staging_block: u64,
     /// The staging block's filled part, if the clip needs any of it.
     staging: Option<Vec<u8>>,
@@ -686,6 +727,11 @@ impl DiskClip {
     /// The clip's index entries, in the order the ring returned them.
     pub fn entries(&self) -> &[DiskEntry] {
         &self.entries
+    }
+
+    /// Where the clip ended, to take it again with `DiskRing::clip_until`.
+    pub fn end(&self) -> ClipEnd {
+        self.end.clone()
     }
 
     /// A reader for the payloads, in any order.

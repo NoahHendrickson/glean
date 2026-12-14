@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteFontCollection1, IDWriteTextFormat,
@@ -153,6 +153,41 @@ impl Text {
             return 0.0;
         }
         m.widthIncludingTrailingWhitespace.ceil()
+    }
+
+    /// Width of one line of `s` without its trailing spaces, unrounded: for
+    /// wrapping the feedback form's text.
+    pub fn line_width(&self, s: &str, font: Font) -> f32 {
+        let Some(layout) = self.layout(s, font, Align::Leading, 100_000.0, 100.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut m) }.is_err() {
+            return 0.0;
+        }
+        m.width
+    }
+
+    /// The caret's x before each character of `s` on one line and after the
+    /// last: one more value than there are characters. Where DirectWrite
+    /// doesn't say, `guess` DIPs a character.
+    pub fn caret_stops(&self, s: &str, font: Font, guess: f32) -> Vec<f32> {
+        let count = s.chars().count();
+        let guessed = || (0..=count).map(|i| i as f32 * guess).collect();
+        let Some(layout) = self.layout(s, font, Align::Leading, 100_000.0, 100.0) else { return guessed() };
+        let at = |unit: u32, trailing: bool| {
+            let (mut x, mut y) = (0.0, 0.0);
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            unsafe { layout.HitTestTextPosition(unit, trailing, &mut x, &mut y, &mut m) }.ok().map(|_| x)
+        };
+        let mut out = Vec::with_capacity(count + 1);
+        let mut unit = 0u32;
+        let mut last = 0u32;
+        for c in s.chars() {
+            out.push(at(unit, false).unwrap_or(unit as f32 * guess));
+            last = unit;
+            unit += c.len_utf16() as u32;
+        }
+        out.push(if count == 0 { 0.0 } else { at(last, true).unwrap_or(unit as f32 * guess) });
+        out
     }
 }
 

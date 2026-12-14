@@ -5,7 +5,8 @@
 //! Windows hotkey API; nothing hooks the keyboard.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -34,26 +35,33 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, HICON, ICONINFO, SM_CXSMICON, WM_SETTINGCHANGE, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, IDI_APPLICATION, IDI_WARNING, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    KillTimer, MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
     WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::app::{self, App, SaveResult};
-use super::overlay::{Action, Model, Overlay, clip_detail, show_notice};
+use super::app::{self, App, Notice};
+use super::clip_save::SaveEvent;
+use super::overlay::{Action, Model, NoticeKind, Overlay, show_notice};
+use super::save_card::{SaveCards, Step};
 use super::updater;
 use crate::chime::Chime;
-use crate::config::{Hotkey, Key, NoticeCorner};
+use crate::config::NoticeCorner;
+use crate::feedback::{MSG_GENERIC, Outcome, Report};
+use crate::hotkey::{Hotkey, Key};
 use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;
-const WM_SAVED: u32 = WM_APP + 2;
+/// A clip save's `SaveEvent`, with the save's id.
+const WM_SAVE_EVENT: u32 = WM_APP + 2;
 const WM_OVERLAY_ACTION: u32 = WM_APP + 3;
 /// An update check finished on its worker thread.
 const WM_UPDATE_CHECKED: u32 = WM_APP + 4;
 /// An update download finished (verified, or failed).
 const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 5;
+/// A feedback report's send finished: its id and outcome.
+const WM_FEEDBACK_SENT: u32 = WM_APP + 6;
 
 /// The background update check: first about 30 s after startup, so it
 /// never competes with starting capture, then once a day.
@@ -65,6 +73,9 @@ const CHECK_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
 /// SSD after a fallback, notes for the user, and the tray icon's state.
 const TIMER_TICK: usize = 2;
 const TICK_MS: u32 = 5_000;
+
+/// A clip save's error card has been up its time (`SaveCards::expire`).
+const TIMER_SAVE_CARD: usize = 3;
 
 const HK_SAVE: i32 = 1;
 const HK_RECORD: i32 = 2;
@@ -146,12 +157,22 @@ struct State {
     /// The tray icon is in the notification area. Adding it fails while
     /// Explorer isn't ready (at sign-in, say): `tick` tries again.
     icon_added: bool,
+    /// The overlay has the global hotkeys suspended (`SuspendHotkeys`):
+    /// they are registered when it restores them, not before.
+    hotkeys_suspended: bool,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     /// The last model built, served if the overlay asks while STATE is busy.
     static LAST_MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+    /// The clip saves the card follows. Apart from STATE, so no event is
+    /// lost while STATE is busy; borrowed only to decide.
+    static SAVE_CARDS: RefCell<SaveCards> =
+        RefCell::new(SaveCards::new(Duration::from_millis(NoticeKind::Error.show_ms().into())));
+    /// A failed save's note for the overlay that couldn't be set while
+    /// STATE was busy; the housekeeping tick sets it (`set_note`).
+    static UNSET_NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Run `f` with the app state. Returns None if the state is already
@@ -193,6 +214,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 problem: None,
                 icon_added: false,
+                hotkeys_suspended: false,
             })
         });
         // Capture and hotkeys run without the icon; `tick` keeps trying.
@@ -509,14 +531,14 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-/// A chime after a save, unless `notice.sound` is off. Asynchronous: Windows
+/// A chime for a save, unless `notice.sound` is off. Asynchronous: Windows
 /// plays it from glean's own copy of the WAV (`crate::chime`), which must
 /// stay alive while it plays, hence the statics.
 fn chime(chime: Chime) {
-    if !with_state(|st| st.app.cfg.notice.sound).unwrap_or(false) {
+    if !app::NOTICE_SOUND.load(Ordering::Relaxed) {
         return;
     }
-    static WAVS: OnceLock<[Box<[u8]>; 2]> = OnceLock::new();
+    static WAVS: OnceLock<[Box<[u8]>; Chime::ALL.len()]> = OnceLock::new();
     let wavs = WAVS.get_or_init(|| Chime::ALL.map(|c| c.wav().into_boxed_slice()));
     let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
     // SND_MEMORY takes the bytes through the string pointer.
@@ -533,14 +555,24 @@ fn chime(chime: Chime) {
 /// only when nothing is fullscreen, so it never draws over a game; over a
 /// game it is only logged (the overlay still shows the result).
 fn notify(hwnd: HWND, title: &str, text: &str, error: bool) {
+    notify_as(hwnd, title, text, if error { NoticeKind::Error } else { NoticeKind::Done });
+}
+
+/// `notify` for any kind of notice. One of work in progress is shown only
+/// as the card: its result follows, and a tray notification for each
+/// would be two per clip.
+fn notify_as(hwnd: HWND, title: &str, text: &str, kind: NoticeKind) {
     let (index, corner) = with_state(|st| (st.app.cfg.video.monitor, st.app.cfg.notice_corner()))
         .unwrap_or((0, Ok(NoticeCorner::DEFAULT)));
     let recorded = super::capture::monitor(index);
     let busy = super::game::fullscreen_monitor();
-    if show_notice(recorded, busy, corner.unwrap_or(NoticeCorner::DEFAULT), title, text, error) {
+    if show_notice(recorded, busy, corner.unwrap_or(NoticeCorner::DEFAULT), title, text, kind) {
         return;
     }
-    if busy.is_none() {
+    let error = kind == NoticeKind::Error;
+    if kind == NoticeKind::Working {
+        log::debug!("no card for: {title} {text}");
+    } else if busy.is_none() {
         balloon(hwnd, title, text, error);
     } else {
         log::info!("notice not shown over a fullscreen window: {title} {text}");
@@ -559,18 +591,69 @@ fn balloon(hwnd: HWND, title: &str, text: &str, error: bool) {
     }
 }
 
+/// Saves a clip. Its events come back as `WM_SAVE_EVENT`, posted from the
+/// save's thread in order, so the card and the chime follow the save
+/// (`save_event`), each with the save's id.
 fn save_clip(hwnd: HWND) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let target = hwnd.0 as isize;
     with_state(|st| {
-        st.app.save_clip(move |result| {
-            let boxed = Box::into_raw(Box::new(result));
+        st.app.save_clip(move |event| {
+            let boxed = Box::into_raw(Box::new((id, event)));
             unsafe {
-                if PostMessageW(Some(HWND(target as _)), WM_SAVED, WPARAM(0), LPARAM(boxed as isize)).is_err() {
-                    drop(Box::from_raw(boxed));
+                if PostMessageW(Some(HWND(target as _)), WM_SAVE_EVENT, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+                    let (id, event) = *Box::from_raw(boxed);
+                    // An end must arrive, or the save stays "writing".
+                    if matches!(event, SaveEvent::Finished { .. }) {
+                        UNPOSTED.lock().unwrap_or_else(PoisonError::into_inner).push((id, event));
+                    }
                 }
             }
         })
     });
+}
+
+/// Save ends that couldn't be posted (a full message queue); `tick`'s
+/// timer hands them to `save_event`.
+static UNPOSTED: Mutex<Vec<(u64, SaveEvent)>> = Mutex::new(Vec::new());
+
+fn save_event(hwnd: HWND, id: u64, event: SaveEvent) {
+    let step = SAVE_CARDS.with(|c| c.borrow_mut().event(id, event, Instant::now()));
+    save_step(hwnd, step);
+}
+
+/// Carries out what `SaveCards` decided: the chime when a clip's content
+/// is settled, so it is never in the clip it announces (`crate::chime`).
+fn save_step(hwnd: HWND, step: Step) {
+    if let Some(sound) = step.sound {
+        chime(sound);
+    }
+    if let Some(note) = step.note {
+        set_note(note);
+    }
+    if let Some(card) = step.card {
+        let (title, text, kind) = card.text();
+        notify_as(hwnd, &title, &text, kind);
+    }
+    if let Some(at) = step.expire_at {
+        let ms = at.saturating_duration_since(Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32;
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_SAVE_CARD, ms, None);
+        }
+    }
+}
+
+/// Keeps a failed save's error in the overlay's notice, or, while STATE
+/// is busy, leaves it for the housekeeping tick to set; a newer note
+/// replaces one still waiting.
+fn set_note(note: String) {
+    let mut note = Some(note);
+    if with_state(|st| st.app.notice = note.take().map(Notice::Other)).is_none() {
+        UNSET_NOTE.with(|n| *n.borrow_mut() = note);
+    } else {
+        UNSET_NOTE.with(|n| n.borrow_mut().take());
+    }
 }
 
 fn toggle_recording(hwnd: HWND) {
@@ -680,6 +763,7 @@ fn overlay_action(hwnd: HWND, action: Action) {
         // The overlay is capturing a new hotkey: release ours so the keypress
         // reaches it instead of triggering the action.
         Action::SuspendHotkeys(true) => {
+            with_state(|st| st.hotkeys_suspended = true);
             for id in [HK_SAVE, HK_RECORD, HK_OVERLAY] {
                 unsafe {
                     let _ = UnregisterHotKey(Some(hwnd), id);
@@ -687,20 +771,31 @@ fn overlay_action(hwnd: HWND, action: Action) {
             }
             log::info!("hotkeys suspended for capture");
         }
-        Action::SuspendHotkeys(false) => register_hotkeys(hwnd),
+        Action::SuspendHotkeys(false) => {
+            with_state(|st| st.hotkeys_suspended = false);
+            register_hotkeys(hwnd);
+        }
         Action::OpenClipsFolder => open_clips_folder(),
         Action::SetAutostart(on) => change_autostart(hwnd, on),
         Action::CheckForUpdates => check_for_updates(hwnd, false),
         Action::InstallUpdate => install_update(hwnd),
+        Action::SendReport { id, started, report } => send_report(hwnd, id, started, *report),
+        Action::KeepFeedback { draft, seen } => {
+            with_state(|st| st.app.feedback.keep(*draft, seen));
+        }
         Action::ApplySettings(cfg) => {
             match with_state(|st| st.app.apply_settings(*cfg)) {
                 Some(Ok(())) => {
-                    register_hotkeys(hwnd);
+                    // While the overlay holds them suspended, restoring them
+                    // registers the new ones: once.
+                    if with_state(|st| st.hotkeys_suspended) == Some(false) {
+                        register_hotkeys(hwnd);
+                    }
                     update_tip(hwnd);
                 }
                 Some(Err(e)) => {
                     log::error!("apply settings: {e:#}");
-                    with_state(|st| st.app.notice = Some(format!("Settings not applied: {e:#}")));
+                    with_state(|st| st.app.notice = Some(Notice::Other(format!("Settings not applied: {e:#}"))));
                     notify(hwnd, "Settings not applied", &format!("{e:#}"), true);
                 }
                 None => {}
@@ -720,6 +815,18 @@ fn post_boxed<T: Send + 'static>(target: isize, msg: u32, value: T) {
         if PostMessageW(Some(HWND(target as _)), msg, WPARAM(0), LPARAM(boxed as isize)).is_err() {
             drop(Box::from_raw(boxed));
         }
+    }
+}
+
+/// Sends a feedback report on a worker thread, which posts its outcome
+/// back here. If it can't be posted (the app is quitting), the form's
+/// deadline ends the wait.
+fn send_report(hwnd: HWND, id: u64, started: Instant, report: Report) {
+    with_state(|st| st.app.feedback.begin(id, started, &report.text));
+    let target = hwnd.0 as isize;
+    if let Err(e) = super::feedback::spawn(report, move |outcome| post_boxed(target, WM_FEEDBACK_SENT, (id, outcome))) {
+        log::error!("feedback: couldn't start the worker thread: {e}");
+        with_state(|st| st.app.feedback.finish(id, Outcome::Failed(MSG_GENERIC.into())));
     }
 }
 
@@ -829,7 +936,7 @@ fn install_downloaded(hwnd: HWND, result: Downloaded) {
             log::error!("update: install failed: {e:#}");
             if let Some(Err(e)) = with_state(|st| st.app.resume_capture()) {
                 log::error!("update: restarting capture failed: {e:#}");
-                with_state(|st| st.app.notice = Some(format!("Capture didn't restart after the failed update: {e:#}")));
+                with_state(|st| st.app.notice = Some(Notice::Other(format!("Capture didn't restart after the failed update: {e:#}"))));
             }
             update_failed(hwnd, format!("{e:#}"));
         }
@@ -938,17 +1045,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             command(hwnd, wparam.0 & 0xFFFF);
             LRESULT(0)
         }
-        WM_SAVED => {
-            let result = unsafe { Box::from_raw(lparam.0 as *mut SaveResult) };
-            match *result {
-                Ok(path) => {
-                    chime(Chime::ClipSaved);
-                    notify(hwnd, "Clip saved", &clip_detail(&path), false);
-                }
-                Err(e) => {
-                    notify(hwnd, "Clip not saved", &e, true);
-                }
+        WM_SAVE_EVENT => {
+            let (id, event) = *unsafe { Box::from_raw(lparam.0 as *mut (u64, SaveEvent)) };
+            save_event(hwnd, id, event);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SAVE_CARD => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SAVE_CARD);
             }
+            let step = SAVE_CARDS.with(|c| c.borrow_mut().expire(Instant::now()));
+            save_step(hwnd, step);
             LRESULT(0)
         }
         WM_OVERLAY_ACTION => {
@@ -968,7 +1075,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             install_downloaded(hwnd, *result);
             LRESULT(0)
         }
+        WM_FEEDBACK_SENT => {
+            let sent = unsafe { Box::from_raw(lparam.0 as *mut (u64, Outcome)) };
+            let (id, outcome) = *sent;
+            if with_state(|st| st.app.feedback.finish(id, outcome)) == Some(false) {
+                log::info!("feedback: the outcome of an older send was dropped");
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_TICK => {
+            let unposted = std::mem::take(&mut *UNPOSTED.lock().unwrap_or_else(PoisonError::into_inner));
+            for (id, event) in unposted {
+                save_event(hwnd, id, event);
+            }
+            if let Some(note) = UNSET_NOTE.with(|n| n.borrow_mut().take()) {
+                set_note(note);
+            }
             tick(hwnd);
             LRESULT(0)
         }

@@ -21,6 +21,6 @@ pub mod stream;
 pub use duration::{mp4_duration, read_duration};
 pub use journal::{Recovered, recover_recording};
 pub use movie::MovieTimes;
-pub use mp4::{Clip, write_mp4, write_mp4_from};
+pub use mp4::{Clip, presented_video_end, write_mp4, write_mp4_from};
 pub use sample::{CodecConfig, SampleConverter};
 pub use stream::Mp4Recorder;
