@@ -55,40 +55,37 @@ body {
   zoom: var(--s);
 }
 
-/* Portrait */
+/* Copy column, vertically centred, with the portrait at its head */
 
-.portrait {
-  position: absolute;
-  left: 22px;
-  top: 103px;
-  width: 730px;
-  height: 1200px;
-  user-select: none;
-  animation: develop .9s steps(6, end) both;
-}
-
-/* Copy column */
-
-/* On big screens the copy is drawn smaller than the portrait and panel: --c is 1
-   up to a 1440-wide window (s = .5625) and eases to .8 by about 1800 wide (s = .7).
+/* On big screens the copy is drawn smaller than the panel: --c is 1 up to a
+   1440-wide window (s = .5625) and eases to .8 by about 1800 wide (s = .7).
    The copy's own offsets are divided by --c because zoom scales them too. */
 .copy {
   --c: clamp(.8, calc(1.818 - 1.4545 * var(--s)), 1);
   zoom: var(--c);
   position: absolute;
-  left: calc(1040px / var(--c));
-  top: calc(332px / var(--c));
-  bottom: calc(134px / var(--c));
+  left: calc(640px / var(--c));
+  top: 0;
+  bottom: 0;
   width: 760px;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   align-items: flex-start;
 }
 
 .copy > * { animation: rise .8s var(--out) both; }
-.copy > :nth-child(2) { animation-delay: 70ms; }
-.copy > :nth-child(3) { animation-delay: 140ms; }
-.copy > :nth-child(4) { animation-delay: 260ms; }
+.copy > :nth-child(3) { animation-delay: 70ms; }
+.copy > :nth-child(4) { animation-delay: 140ms; }
+.copy > :nth-child(5) { animation-delay: 260ms; }
+
+.portrait {
+  width: 183px;
+  height: 300px;
+  margin-bottom: 40px;
+  user-select: none;
+  animation: develop .9s steps(6, end) both;
+}
 
 .lockup {
   margin: 0;
@@ -182,9 +179,8 @@ body {
 }
 
 .epigraph {
-  margin: auto 0 0;
+  margin: 96px 0 0;
   max-width: 689px;
-  padding-top: 32px;
   font: 400 clamp(24px, calc(14px / var(--s) / var(--c)), 30px)/1.32 var(--sans);
 }
 
@@ -266,7 +262,9 @@ body {
 
   .copy { display: contents; zoom: 1; --c: 1; }
 
-  .copy > *, .portrait, .shot { position: static; }
+  .copy > *, .shot { position: static; }
+
+  .portrait { order: 0; width: 110px; height: auto; margin-bottom: 24px; }
 
   .lockup {
     order: 1;
@@ -313,21 +311,14 @@ body {
     margin-top: 56px;
   }
 
-  .portrait {
-    display: block;
-    width: min(64%, 380px);
-    height: auto;
-  }
-
-  /* Overlap the panel on the portrait and let it run off the right edge, as on desktop */
-  .shot { width: 0; margin: calc(min(64%, 380px) * -1.3) 0 0 28%; }
+  /* Let the panel run off the right edge, as on desktop */
+  .shot { width: 0; }
 
   .panel { width: min(95vw, 900px); }
 
   .epigraph {
     order: 6;
     margin-top: 48px;
-    padding-top: 0;
     font-size: 16px;
     max-width: 34em;
   }
