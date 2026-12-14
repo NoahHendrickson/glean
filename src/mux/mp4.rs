@@ -59,7 +59,7 @@ pub fn write_mp4_from<W: Write, E: RingEntry>(
     times: MovieTimes,
     mut payload: impl FnMut(&E, &mut dyn Write) -> Result<()>,
 ) -> Result<()> {
-    let (mut tracks, sources, _) = clip_tracks(video_params, audio, entries)?;
+    let ClipTracks { mut tracks, sources, .. } = clip_tracks(video_params, audio, entries)?;
     drop_hidden_video_tail(&mut tracks);
 
     let ftyp = ftyp_box(video_params.codec);
@@ -104,18 +104,25 @@ pub fn presented_video_end<E: RingEntry>(
     audio: &[(u8, AudioParams)],
     entries: &[E],
 ) -> Result<i64> {
-    let (tracks, _, clip_start) = clip_tracks(video_params, audio, entries)?;
+    let ClipTracks { tracks, start, .. } = clip_tracks(video_params, audio, entries)?;
     let ms = presented_video(&tracks).context("clip has no video")?;
-    Ok(clip_start + ms as i64 * (HNS_PER_SECOND / 1000))
+    Ok(start + ms as i64 * (HNS_PER_SECOND / 1000))
 }
 
-/// The clip's tracks, video first, each with its entries paired by index
-/// with its samples, and the clip's start: its first frame's pts.
+/// A clip's tracks, video first.
+struct ClipTracks<'e, E> {
+    tracks: Vec<Track>,
+    /// Each track's entries, paired by index with its samples.
+    sources: Vec<Vec<&'e E>>,
+    /// The clip's start: its first frame's pts.
+    start: i64,
+}
+
 fn clip_tracks<'e, E: RingEntry>(
     video_params: &VideoParams,
     audio: &[(u8, AudioParams)],
     entries: &'e [E],
-) -> Result<(Vec<Track>, Vec<Vec<&'e E>>, i64)> {
+) -> Result<ClipTracks<'e, E>> {
     let video: Vec<&E> = entries.iter().filter(|p| p.stream() == StreamId::Video).collect();
     let Some(first) = video.first() else {
         bail!("clip has no video");
@@ -139,7 +146,7 @@ fn clip_tracks<'e, E: RingEntry>(
             sources.push(packets);
         }
     }
-    Ok((tracks, sources, clip_start))
+    Ok(ClipTracks { tracks, sources, start: clip_start })
 }
 
 fn info(e: &impl RingEntry) -> Result<PacketInfo> {
