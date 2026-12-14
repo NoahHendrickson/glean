@@ -6,7 +6,7 @@ use std::{fs, io};
 
 // The overlay's accent (theme::ACCENT), the brand blue: visible on light
 // and dark backgrounds.
-const ACCENT: [u8; 3] = [0x04, 0xa2, 0xca];
+const ACCENT: [u8; 3] = [0x19, 0x5e, 0xc5];
 
 /// The mark centred in a square at its full width, as in the `.ico`.
 fn svg() -> String {
