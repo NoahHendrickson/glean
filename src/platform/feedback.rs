@@ -32,8 +32,18 @@ const DEADLINE: Duration = Duration::from_secs(15);
 /// captures (Settings' choice).
 pub fn system_info(cfg: &Config) -> SystemInfo {
     static GPU: OnceLock<String> = OnceLock::new();
-    let gpu = GPU.get_or_init(|| super::video::gpu_name().unwrap_or_default()).clone();
+    let gpu = found_once(&GPU, super::video::gpu_name);
     SystemInfo { os: os_version(), gpu, display: super::capture::display_mode(super::capture::monitor(cfg.video.monitor)) }
+}
+
+/// What `find` finds, kept in `slot` once it finds it: a failure is tried
+/// again next time. Empty while it finds nothing.
+fn found_once(slot: &OnceLock<String>, find: impl FnOnce() -> Option<String>) -> String {
+    if let Some(found) = slot.get() {
+        return found.clone();
+    }
+    let Some(found) = find() else { return String::new() };
+    slot.get_or_init(|| found).clone()
 }
 
 /// "Windows 11 26300.7019", from the build number and update revision in
@@ -121,4 +131,17 @@ fn send(report: &Report) -> Outcome {
         log::warn!("{line}");
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_is_kept_only_once_it_succeeds() {
+        let slot = OnceLock::new();
+        assert_eq!(found_once(&slot, || None), "");
+        assert_eq!(found_once(&slot, || Some("NVIDIA GeForce RTX 5090".into())), "NVIDIA GeForce RTX 5090", "tried again");
+        assert_eq!(found_once(&slot, || panic!("not looked up again")), "NVIDIA GeForce RTX 5090");
+    }
 }
