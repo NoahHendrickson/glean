@@ -60,4 +60,3 @@ pub(super) fn app_replies(p: &mut Panel, id: u64, started: Instant, outcome: Opt
     p.set_model(m);
     p.feedback_tick(&mut Vec::new());
 }
-
