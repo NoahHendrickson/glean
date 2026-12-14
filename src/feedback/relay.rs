@@ -36,9 +36,12 @@ struct Answer {
 /// The relay's answer as an outcome, and its category for the log. Only a
 /// 201 means the issue was filed; its body adds the number when it can be
 /// read. The body is read as JSON only when `content_type` says it is JSON:
-/// the host's own firewall answers some requests in plain text.
-pub fn outcome(status: u32, content_type: Option<&str>, retry_after: Option<&str>, body: &[u8]) -> (Outcome, Category) {
-    let answer: Option<Answer> = if is_json(content_type) { serde_json::from_slice(body).ok() } else { None };
+/// the host's own firewall answers some requests in plain text. `body` is
+/// None when it couldn't be read (too large, too slow, or the connection
+/// lost on the way): the status and headers still decide, so a 201 is still
+/// a filed report.
+pub fn outcome(status: u32, content_type: Option<&str>, retry_after: Option<&str>, body: Option<&[u8]>) -> (Outcome, Category) {
+    let answer: Option<Answer> = body.filter(|_| is_json(content_type)).and_then(|b| serde_json::from_slice(b).ok());
     let failed = |s: &str| Outcome::Failed(s.to_string());
     match status {
         201 => {
@@ -129,7 +132,8 @@ impl Category {
 /// The log line for a finished send. Only the status code is taken from
 /// the answer: its body (which could repeat the report's text), its type
 /// and its other headers never reach the log. `error` is the app's own
-/// description of a failure that had no answer.
+/// description of a failure: of the request, or of reading the answer's
+/// body.
 pub fn log_line(kind: ReportKind, status: Option<u32>, elapsed: Duration, category: Category, error: Option<&str>) -> String {
     let kind = kind.label().to_ascii_lowercase();
     let status = status.map(|s| format!(" (HTTP {s})")).unwrap_or_default();
@@ -152,7 +156,7 @@ mod tests {
 
     /// What the form shows for this answer.
     fn shown(status: u32, content_type: Option<&str>, retry_after: Option<&str>, body: &[u8]) -> Outcome {
-        outcome(status, content_type, retry_after, body).0
+        outcome(status, content_type, retry_after, Some(body)).0
     }
 
     const JSON: Option<&str> = Some("application/json; charset=utf-8");
@@ -197,7 +201,7 @@ mod tests {
 
     #[test]
     fn each_answer_has_its_category() {
-        let category = |status| outcome(status, JSON, None, b"{}").1;
+        let category = |status| outcome(status, JSON, None, Some(b"{}")).1;
         assert_eq!(category(201), Category::Filed);
         assert_eq!(category(429), Category::RateLimited);
         assert_eq!(category(503), Category::Unavailable);
@@ -207,6 +211,17 @@ mod tests {
         for status in [200, 202, 404, 500, 0] {
             assert_eq!(category(status), Category::Unexpected, "{status}");
         }
+    }
+
+    #[test]
+    fn an_answer_whose_body_was_not_read_keeps_its_status_and_headers() {
+        assert_eq!(outcome(201, JSON, None, None), (Outcome::Sent { number: None }, Category::Filed));
+        let (wait, category) = outcome(429, JSON, Some("120"), None);
+        assert_eq!(wait, Outcome::Failed("Too many reports from this connection just now. Try again in 2 minutes.".into()));
+        assert_eq!(category, Category::RateLimited);
+        assert_eq!(outcome(200, JSON, None, None), (Outcome::Failed(MSG_GENERIC.into()), Category::Unexpected));
+        assert_eq!(outcome(400, JSON, None, None), (Outcome::Failed(MSG_REJECTED.into()), Category::Rejected));
+        assert_eq!(outcome(502, JSON, None, None), (Outcome::Failed(MSG_UNCONFIRMED.into()), Category::Unconfirmed));
     }
 
     #[test]
@@ -261,7 +276,7 @@ mod tests {
         let types = [Some("application/json"), Some(secret), None];
         for status in [200, 201, 400, 429, 500, 502, 503, 504] {
             for ct in types {
-                let (o, category) = outcome(status, ct, Some(secret), error.as_bytes());
+                let (o, category) = outcome(status, ct, Some(secret), Some(error.as_bytes()));
                 let line = log_line(ReportKind::Bug, Some(status), Duration::from_millis(812), category, None);
                 assert!(!line.contains(secret) && !line.contains("4242"), "{line}");
                 assert!(line.contains(&format!("HTTP {status}")) && line.contains("812 ms"), "{line}");

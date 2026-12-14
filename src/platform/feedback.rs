@@ -92,6 +92,7 @@ fn send(report: &Report) -> Outcome {
         // The report must not be sent on to wherever a redirect points.
         follow_redirects: false,
         timeouts: TIMEOUTS,
+        started,
         deadline: DEADLINE,
         max_bytes: MAX_RESPONSE_BYTES,
         accept: None,
@@ -100,9 +101,13 @@ fn send(report: &Report) -> Outcome {
     // Exactly this type: the relay refuses others.
     let body = Some(("application/json", json.as_bytes()));
     let (outcome, status, category, error) = match http::request("POST", RELAY_URL, body, &opts) {
+        // An answer whose body couldn't be read still has its status: a 201
+        // is a filed report.
         Ok(r) => {
-            let (outcome, category) = feedback::outcome(r.status, r.content_type.as_deref(), r.retry_after.as_deref(), &r.body);
-            (outcome, Some(r.status), category, None)
+            let body = r.body.as_deref().ok();
+            let (outcome, category) = feedback::outcome(r.status, r.content_type.as_deref(), r.retry_after.as_deref(), body);
+            let unread = r.body.as_ref().err().map(|e| format!("the answer's body was not read: {e}"));
+            (outcome, Some(r.status), category, unread)
         }
         Err(e) => {
             let (outcome, category) = feedback::no_answer(e.may_have_reached_server());

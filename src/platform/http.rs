@@ -84,6 +84,9 @@ pub struct Options<'a> {
     /// WinHTTP's own timeouts for each step, in milliseconds: resolving the
     /// name, connecting, sending and receiving.
     pub timeouts: [i32; 4],
+    /// When the caller started timing the transfer: `deadline` counts from
+    /// here.
+    pub started: Instant,
     /// The whole transfer, checked as the body is read.
     pub deadline: Duration,
     /// The largest body read.
@@ -94,14 +97,27 @@ pub struct Options<'a> {
     pub accept: Option<u32>,
 }
 
-/// An answer, whatever its status.
+/// An answer, whatever its status. It holds the request open: its handles
+/// close when it is dropped.
 pub struct Response {
     pub status: u32,
     pub content_type: Option<String>,
     pub retry_after: Option<String>,
-    pub body: Vec<u8>,
+    /// The body, or why it couldn't be read (too large, too slow, or the
+    /// connection lost while reading); the status and headers are known
+    /// either way.
+    pub body: Result<Vec<u8>, Error>,
     /// Where the redirects ended, when they are followed; empty otherwise.
     pub final_url: String,
+    _handles: Handles,
+}
+
+/// A request's handles, in the order they close: the request, then its
+/// connection, then the session.
+struct Handles {
+    _request: Handle,
+    _connect: Handle,
+    _session: Handle,
 }
 
 /// Why `request` got no answer, or an answer it couldn't read.
@@ -171,8 +187,8 @@ impl std::fmt::Display for Error {
             Error::NotHttps => write!(f, "not an HTTPS URL"),
             Error::WinHttp(step, e) => write!(f, "network error while {} ({e})", step.words()),
             Error::InsecureRedirect => write!(f, "the server redirected to a non-HTTPS address"),
-            Error::TooLarge(Some(len)) => write!(f, "the answer is too large ({len} bytes)"),
-            Error::TooLarge(None) => write!(f, "the answer is too large"),
+            // Fixed words: the size an answer declares is the server's.
+            Error::TooLarge(_) => write!(f, "the answer is too large"),
             Error::TooSlow => write!(f, "the answer took too long"),
         }
     }
@@ -181,9 +197,10 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Sends one request to `url` and reads the answer, whatever its status
-/// (see `Options::accept`). `body` is the request body and its type.
+/// (see `Options::accept`). `body` is the request body and its type. An
+/// error is a request that got no answer; an answer whose body couldn't be
+/// read is still an answer (`Response::body`).
 pub fn request(method: &str, url: &str, body: Option<(&str, &[u8])>, opts: &Options) -> Result<Response, Error> {
-    let started = Instant::now();
     let Some((host, path)) = update::split_https_url(url) else {
         return Err(Error::NotHttps);
     };
@@ -251,38 +268,43 @@ pub fn request(method: &str, url: &str, body: Option<(&str, &[u8])>, opts: &Opti
             }
         }
         let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
-        let mut response = Response { status, content_type: None, retry_after: None, body: Vec::new(), final_url };
-        match opts.accept {
-            Some(wanted) if status != wanted => return Ok(response),
-            Some(_) => {}
-            None => {
-                response.content_type = query_string(&request, WINHTTP_QUERY_CONTENT_TYPE);
-                response.retry_after = query_string(&request, WINHTTP_QUERY_RETRY_AFTER);
-            }
+        let (mut content_type, mut retry_after) = (None, None);
+        if opts.accept.is_none() {
+            content_type = query_string(&request, WINHTTP_QUERY_CONTENT_TYPE);
+            retry_after = query_string(&request, WINHTTP_QUERY_RETRY_AFTER);
         }
-        if let Some(len) = query_number(&request, WINHTTP_QUERY_CONTENT_LENGTH)
-            && len as usize > opts.max_bytes
-        {
-            return Err(Error::TooLarge(Some(len)));
-        }
+        let body = match opts.accept {
+            Some(wanted) if status != wanted => Ok(Vec::new()),
+            _ => read_body(&request, opts),
+        };
+        let _handles = Handles { _request: request, _connect: connect, _session: session };
+        Ok(Response { status, content_type, retry_after, body, final_url, _handles })
+    }
+}
 
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            if started.elapsed() > opts.deadline {
-                return Err(Error::TooSlow);
-            }
-            let mut read = 0u32;
-            WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
-                .map_err(|e| Error::WinHttp(Step::Read, e))?;
-            if read == 0 {
-                break;
-            }
-            if response.body.len() + read as usize > opts.max_bytes {
-                return Err(Error::TooLarge(None));
-            }
-            response.body.extend_from_slice(&buf[..read as usize]);
+/// The answer's body, within `max_bytes` and the deadline.
+fn read_body(request: &Handle, opts: &Options) -> Result<Vec<u8>, Error> {
+    if let Some(len) = query_number(request, WINHTTP_QUERY_CONTENT_LENGTH)
+        && len as usize > opts.max_bytes
+    {
+        return Err(Error::TooLarge(Some(len)));
+    }
+    let mut body = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if opts.started.elapsed() > opts.deadline {
+            return Err(Error::TooSlow);
         }
-        Ok(response)
+        let mut read = 0u32;
+        unsafe { WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) }
+            .map_err(|e| Error::WinHttp(Step::Read, e))?;
+        if read == 0 {
+            return Ok(body);
+        }
+        if body.len() + read as usize > opts.max_bytes {
+            return Err(Error::TooLarge(None));
+        }
+        body.extend_from_slice(&buf[..read as usize]);
     }
 }
 
@@ -290,30 +312,36 @@ pub fn request(method: &str, url: &str, body: Option<(&str, &[u8])>, opts: &Opti
 /// body over `max_bytes`, and if the whole transfer takes longer than
 /// `deadline`.
 pub fn get(url: &str, max_bytes: usize, deadline: Duration) -> Result<Vec<u8>> {
+    // One clock, from here: the deadline and the log line both count from
+    // when the caller asked.
     let started = Instant::now();
     let agent = update::user_agent();
     let opts = Options {
         user_agent: &agent,
         follow_redirects: true,
         timeouts: [RESOLVE_MS, CONNECT_MS, SEND_MS, RECEIVE_MS],
+        started,
         deadline,
         max_bytes,
         accept: Some(200),
     };
-    let response = request("GET", url, None, &opts).map_err(|e| match e {
+    let words = |e: Error| match e {
         Error::NotHttps => anyhow!("not an HTTPS URL: {url}"),
         Error::WinHttp(step, e) => friendly(e, github_words(step)),
         Error::InsecureRedirect => anyhow!("the server redirected to a non-HTTPS address"),
         Error::TooLarge(Some(len)) => anyhow!("the file is larger than expected ({len} bytes)"),
         Error::TooLarge(None) => anyhow!("the file is larger than expected (over {max_bytes} bytes)"),
         Error::TooSlow => anyhow!("the download took too long"),
-    })?;
+    };
+    let response = request("GET", url, None, &opts).map_err(words)?;
     if response.status != 200 {
         return Err(HttpStatus(response.status).into());
     }
+    let body = response.body.map_err(words)?;
     let host_now = update::split_https_url(&response.final_url).map(|(h, _)| h).unwrap_or("?");
-    log::info!("update: fetched {} bytes from {host_now} in {} ms", response.body.len(), started.elapsed().as_millis());
-    Ok(response.body)
+    log::info!("update: fetched {} bytes from {host_now} in {} ms", body.len(), started.elapsed().as_millis());
+    // The request's handles close here, after the line, as `response` drops.
+    Ok(body)
 }
 
 /// A failed step as the update errors name it.
@@ -418,5 +446,10 @@ mod tests {
         for e in [Error::InsecureRedirect, Error::TooLarge(Some(9000)), Error::TooLarge(None), Error::TooSlow] {
             assert!(e.may_have_reached_server(), "{e}");
         }
+    }
+
+    #[test]
+    fn an_answers_declared_size_is_not_in_its_words() {
+        assert_eq!(Error::TooLarge(Some(424_242)).to_string(), "the answer is too large");
     }
 }
