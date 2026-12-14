@@ -64,7 +64,8 @@ body {
   width: 621px;
   height: 1020px;
   user-select: none;
-  animation: develop .9s steps(6, end) both;
+  will-change: opacity;
+  animation: develop 1.1s ease-out both;
 }
 
 /* Copy column */
@@ -223,7 +224,8 @@ body {
   border-radius: 8px;
   box-shadow: -8px 0 32px #00000033, -40px 40px 80px -40px #0a2f3d66;
   user-select: none;
-  animation: slide 1s var(--out) .18s both;
+  will-change: transform, opacity;
+  animation: slide .9s var(--out) .12s both;
 }
 
 .settings {
@@ -242,8 +244,12 @@ body {
 
 @keyframes develop { from { opacity: 0; } }
 @keyframes rise { from { opacity: 0; transform: translateY(18px); } }
-@keyframes slide { from { opacity: 0; transform: translateX(72px); } }
+@keyframes slide { from { opacity: 0; transform: translateX(48px); } }
 @keyframes live { 50% { opacity: .35; } }
+
+.hold .portrait,
+.hold .panel,
+.hold .copy > * { animation-play-state: paused; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

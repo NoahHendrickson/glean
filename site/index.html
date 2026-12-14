@@ -26,6 +26,20 @@
       }
       fit();
       window.addEventListener('resize', fit);
+
+      // Hold the entrance until the fonts and the portrait are ready, so the first
+      // heavy paint and the font swap happen before anything moves.
+      root.classList.add('hold');
+      function go() { requestAnimationFrame(function () { root.classList.remove('hold'); }); }
+      var timer = setTimeout(go, 1500);
+      document.addEventListener('DOMContentLoaded', function () {
+        var img = document.querySelector('.portrait');
+        var art = img && img.decode ? img.decode().catch(function () {}) : null;
+        Promise.all([document.fonts && document.fonts.ready, art]).then(function () {
+          clearTimeout(timer);
+          go();
+        });
+      });
     })();
   </script>
 </head>
