@@ -2,7 +2,7 @@
 
 Reverie was called glean until 0.5.0, and rewind before 0.4.0.
 
-An always-on replay buffer and recorder for Windows and NVIDIA GPUs. It sits in the tray from login, keeps the last N seconds of your screen in a fixed-size file on the SSD (or in RAM, if you prefer), and saves them as an MP4 when you press a hotkey. It can also record full-length videos, and Alt+P opens a panel over whatever you're doing.
+An always-on replay buffer and recorder for Windows and NVIDIA GPUs. It sits in the tray from login, keeps the last N seconds of your screen in a fixed-size file on the SSD (or in RAM, if you prefer), and saves them as an MP4 when you press a hotkey. It can also record full-length videos, and Alt+O opens a panel over whatever you're doing.
 
 It is built to fix three problems with NVIDIA Instant Replay:
 
@@ -62,7 +62,7 @@ These are one GPU's results on one synthetic scene, not guarantees. There, no se
 **Anti-cheat safety comes first.** [ANTICHEAT.md](ANTICHEAT.md) lists what Reverie never does, and `tests/anticheat_guard.rs` enforces it. The main rules:
 - No handles to game processes, no injection, no hooks.
 - No input simulation, no admin rights, no drivers.
-- No in-game overlay. The Alt+P panel is an ordinary window, like alt-tabbing to another app. It is never drawn into the game, never kept on top, and uses the normal Windows cursor.
+- No in-game overlay. The Alt+O panel is an ordinary window, like alt-tabbing to another app. It is never drawn into the game, never kept on top, and uses the normal Windows cursor.
 
 ## Status
 
@@ -95,12 +95,12 @@ Reverie has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table s
    |---|---|
    | **Alt+F10** | Save the last minute (or the length you set) to `Videos\Reverie\` |
    | **Alt+F9** | Start or stop a full-length recording |
-   | **Alt+P** | Open or close the overlay |
+   | **Alt+O** | Open or close the overlay |
 
    If NVIDIA's overlay still owns one of these, Reverie shows a notification; change it in Settings.
 
    Saves and recordings are confirmed with a short, quiet chime and a small card in a corner of a monitor Reverie isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, Reverie confirms with a tray notification when nothing is fullscreen, and over a game only the chime plays: the clip appears in the overlay. The chime plays once the file is written, so it is never in the clip it confirms, but the PC sound tracks of a later clip or of a running recording can pick it up. Turn it off with `notice.sound = false` in the settings file.
-3. **The overlay (Alt+P)** is a panel centered on your primary monitor (or, under Settings > Screens, on the monitor you're using) with:
+3. **The overlay (Alt+O)** is a panel centered on your primary monitor (or, under Settings > Screens, on the monitor you're using) with:
    - a header with a pause/resume button for the replay buffer, its status and how much is buffered, and the game Reverie detected;
    - a Save clip button;
    - Start/Stop recording with the running time;
@@ -110,7 +110,7 @@ Reverie has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table s
 
    The replay buffer's length costs space: about 0.9 GB per minute for each 120 Mbps of maximum bitrate, so about 2.25 GB per minute at Auto's 300 Mbps for 1440p120 (up to that in the variable rate-control modes, which size it for the ceiling). On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and Reverie never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
 
-   It takes focus like any window, so press Alt+P or Esc, or click back into the game, to close it.
+   It takes focus like any window, so press Alt+O or Esc, or click back into the game, to close it.
 4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it; replay is on from the moment Reverie starts), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
 5. **Updates.** About 30 s after startup and then once a day, Reverie quietly checks GitHub for a new version (to turn this off, set `updates.check_automatically = false` in the settings file). When one is out, the overlay header shows "Update to X.Y.Z" (click it to install), the updates row in the overlay's settings menu reads "Update to X.Y.Z" instead of "Check for updates", and the tray menu offers it too. A check you start from the menu keeps the menu open, so the result shows where you clicked; for half a second after the row changes, clicks on it are ignored, so a double-click on "Check for updates" can't start an install. If an install fails, the row says why and turns back into "Check for updates", which fetches fresh release details (and finds a newer version, if one is out) before you try again. Nothing installs until you click it, and never during a recording (the header and the menu say "stop recording first"). Updating restarts Reverie, which clears the replay buffer. Reverie must be in a folder your account can write to (not Program Files); it never asks for admin rights.
 6. Settings live in `%APPDATA%\reverie\reverie.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time Reverie starts.
@@ -237,4 +237,4 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
 5. **Game and PC sounds tracks.** Record in a borderless game with Discord or a browser playing: the Game track should contain only the game, and PC sounds everything but the game. Switch to another game during the recording; both should follow it.
 6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then Reverie. Once a minute the `nvenc: lock wait` log reports average and maximum waits per output, then the time to drain a whole batch, including sample conversion and input unmapping. A batch can contain several outputs when B-frames are enabled.
 7. **Recording.** Press Alt+F9, play for a few minutes with an alt-tab in the middle, then press Alt+F9 again. The file should play from start to end with its audio, and the replay buffer should keep working throughout.
-8. **Overlay and the mouse.** In a game's menus, open and close Alt+P a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.
+8. **Overlay and the mouse.** In a game's menus, open and close Alt+O a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.

@@ -55,7 +55,7 @@ pub fn expand(s: &str) -> String {
 }
 
 const HEADER: &str = "\
-# Reverie settings. Change them here or in the overlay (Alt+P > Settings).
+# Reverie settings. Change them here or in the overlay (Alt+O > Settings).
 # Edits made in this file apply the next time Reverie starts.
 #
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"

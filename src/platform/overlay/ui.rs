@@ -710,7 +710,7 @@ impl Shared {
                     let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
                 }
                 // Lets the app drop its handle, freeing the render target and
-                // thumbnails now rather than at the next Alt+P.
+                // thumbnails now rather than at the next Alt+O.
                 self.send(Action::Closed);
                 LRESULT(0)
             }
