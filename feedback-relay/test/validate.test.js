@@ -71,3 +71,13 @@ test('null app and null or empty app fields are treated as absent', () => {
 test('app fields are flattened to one line', () => {
   assert.equal(ok({ kind: 'bug', text: 'x', app: { os: 'Windows\n11\r\n## hi' } }).app.os, 'Windows 11 ## hi');
 });
+
+test('the 200-character limit applies to app fields as received, before spaces are collapsed', () => {
+  bad({ kind: 'bug', text: 'x', app: { os: 'a' + ' '.repeat(199) + 'b' } }, /app.os is longer than 200/);
+  assert.equal(ok({ kind: 'bug', text: 'x', app: { os: 'a' + ' '.repeat(198) + 'b' } }).app.os, 'a b');
+});
+
+test('the 4000-character limit applies to the text as received, after trimming', () => {
+  bad({ kind: 'bug', text: 'a'.repeat(3000) + '\u0001'.repeat(1001) + 'b' }, /longer than 4000/);
+  ok({ kind: 'bug', text: '  ' + 'a'.repeat(3999) + '\u0001  ' });
+});

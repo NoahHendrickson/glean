@@ -1,15 +1,17 @@
 // Vercel Function: POST /api/feedback. The logic is in lib/relay.js.
 
-import { handleRequest, limiterFromEnv } from '../lib/relay.js';
+import { handleRequest, stateFromEnv } from '../lib/relay.js';
 
-// One limiter per function instance; see lib/ratelimit.js for what that means.
-const limiter = limiterFromEnv(process.env);
+// One limiter and one daily gate per function instance; see lib/ratelimit.js
+// and lib/daily.js for what that means.
+const { limiter, daily } = stateFromEnv(process.env);
 
 function handle(request) {
   return handleRequest(request, {
     env: process.env,
     fetch: globalThis.fetch,
     limiter,
+    daily,
     now: Date.now,
     log: (line) => console.log(line),
   });

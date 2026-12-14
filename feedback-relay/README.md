@@ -15,9 +15,11 @@ Layout:
 api/feedback.js     the function (thin adapter)
 lib/relay.js        request handling, in order: method, type, size, JSON, validation, config, limits, GitHub
 lib/validate.js     body validation
-lib/format.js       cleaning, title, body, labels
-lib/ratelimit.js    per-caller and per-day limits, IP handling
-lib/github.js       the GitHub REST calls
+lib/format.js       cleaning, title, body, labels, the body marker
+lib/ratelimit.js    per-caller limit, IP handling
+lib/daily.js        daily cap: reservations, one request at a time
+lib/deadline.js     the one deadline per request
+lib/github.js       the GitHub REST calls, including the daily count
 test/               unit tests (node:test, GitHub mocked)
 ```
 
@@ -42,12 +44,15 @@ No dependencies. Node 24.
 ```
 
 - `kind`: `"bug"` or `"feedback"`, exactly.
-- `text`: required string, 1 to 4000 characters after trimming (counted in
-  Unicode code points, so an emoji is one character). Control characters and
-  bidi override characters are removed before the length is checked.
+- `text`: required string, at most 4000 characters as received after
+  trimming (counted in Unicode code points, so an emoji is one character).
+  It must not be empty after trimming and after control characters and bidi
+  override characters are removed.
 - `app`: optional object. Each field is optional and a string of at most 200
-  characters. `null` for `app` or for a field, and empty strings, are treated
-  as absent. Newlines inside a field are flattened to spaces.
+  characters as received, before anything is collapsed or removed.
+  `null` for `app` or for a field, and an empty or all-space string, mean
+  "absent": accepted, and left out of the issue. This leniency is part of the
+  contract. Newlines inside a field are flattened to spaces.
 - Any other field, at the top level or in `app`, is refused.
 - The body must be at most 16 KB (16384 bytes). This is checked from
   `Content-Length` and again while reading, before anything is parsed.
@@ -60,16 +65,19 @@ where noted:
 | 201 | `{"ok": true, "number": 123, "url": "https://github.com/.../issues/123"}` | Issue created. |
 | 400 | `{"ok": false, "error": "<short sentence>"}` | Bad body: wrong kind, empty or long text, unknown or long fields, not JSON, not UTF-8, wrong `Content-Type`, over 16 KB. |
 | 405 | `{"ok": false, "error": "Only POST is accepted."}` and `Allow: POST, OPTIONS` | Any method but POST and OPTIONS. |
-| 204 | no body, `Allow: POST, OPTIONS` | OPTIONS. No CORS headers: the caller is a desktop app, not a browser. |
+| 204 | no body, `Allow: POST, OPTIONS` | OPTIONS. This is part of the contract: OPTIONS is answered, not refused. No CORS headers: the caller is a desktop app, not a browser. |
 | 429 | `{"ok": false, "error": "..."}` and `Retry-After: <seconds>` | Too many from this address, or the day's cap is reached. |
 | 429 | plain text `Too Many Requests`, no `Retry-After` | The Vercel Firewall rule (below) stopped a caller that is hammering the endpoint. A well-behaved app hits the function's own JSON 429 first. |
-| 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached. |
+| 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached; the day's count could not be taken (nothing is created then); GitHub's answer was unusable; or the request ran out of time (10 s for the whole request, including reading the body). |
 | 503 | `{"ok": false, "error": "The relay is not configured yet."}` | No `GITHUB_TOKEN`, or `GITHUB_REPO` is not `owner/name`. |
 | 500 | `{"ok": false, "error": "Something went wrong in the relay."}` | An unexpected error. Should not happen. |
 
 Validation runs before the configuration check, so a bad body is a 400 even
 while the relay has no token. No response ever contains the token, GitHub's
 error body or a stack trace.
+
+A 502 can mean the issue was created anyway (when GitHub's answer was lost).
+The app can offer to try again; a rare duplicate is the cost.
 
 The app should treat any 429 as "slow down": parse the body only when the
 response says it is JSON, use `Retry-After` when present, and wait about 10
@@ -81,14 +89,27 @@ minutes when it is not.
 - Title: `Bug: <first line>` or `Feedback: <first line>`. The first non-empty
   line is cut at 80 characters, at a word boundary when there is one in the
   second half, and `...` marks the cut.
-- Body: the person's text in a code block, then a "Sent from the app" section
-  with the `app` fields that were given (also in a code block), then a one-line
-  note that it came from the in-app button.
-- Labels: `from-app` plus `bug` or `feedback`. If GitHub rejects the labels
-  (they do not exist and cannot be added implicitly), the relay creates them
-  and tries again; if that still fails, it creates the issue without labels.
-  The log line has `"labelled": false` when labels were not applied. Today
-  the repository has `bug` but not `from-app` or `feedback`.
+- Body: a hidden marker line, `<!-- reverie-feedback-relay -->`, then the
+  person's text in a code block, then a "Sent from the app" section with the
+  `app` fields that were given (also in a code block), then a one-line note
+  that it came from the in-app button. The daily cap counts issues by the
+  marker, so do not remove it from an issue's body (an issue edited that way
+  stops counting).
+- Labels: `from-app` plus `bug` or `feedback`. If GitHub answers 422 and its
+  error is clearly about labels (an entry in `errors` with `resource: Label`
+  or `field: labels`), the relay creates the labels and tries again; if
+  creating them fails in any way, or GitHub still rejects them, it creates
+  the issue without labels. Any other 422 (a bad field, or GitHub refusing
+  the issue as spam) is a 502 straight away. Each retry follows a definite
+  refusal; a creation whose outcome is unknown (timeout, dropped connection)
+  is never repeated. The log line has `"labelled": false` when labels were
+  not applied. Today the repository has `bug` but not `from-app` or
+  `feedback`. The exact shape of GitHub's 422 for missing labels has not been
+  checked against the real API.
+- A 201 from GitHub must carry a positive whole issue number, or the relay
+  answers 502 without writing again. If its `html_url` is missing or not a
+  `https://github.com/` address, the URL is built from `GITHUB_REPO` and the
+  number.
 
 ## How the text is made harmless
 
@@ -113,10 +134,19 @@ tracker, so the relay assumes the worst of every field.
    otherwise a hard cut that never splits a character), and runs of more than
    two blank lines are shortened, so the block does not scroll far sideways.
    The app fields are single lines of at most 200 characters.
-5. **The title is plain text, but GitHub still links `#12` and `@name` in
-   titles,** so the relay puts a zero-width space after every `@` and `#` and
-   inside `GH-12`. The title reads the same but links nothing. Newlines,
-   control characters and runs of spaces are removed from it.
+5. **The title is plain text, and the relay treats it conservatively.**
+   Newlines, control characters and runs of spaces are removed. Then
+   zero-width spaces (invisible) break up everything GitHub could link:
+   after every `@` (mentions, team mentions, e-mail addresses) and every `#`
+   (issue references, including `owner/repo#12`), inside `GH-12`, between a
+   URL scheme's `:` and `//`, after `www`, and after every 6 hex digits in a
+   longer run (so nothing reads as a commit hash). Backticks become straight
+   quotes, so nothing becomes inline code. The title reads the same.
+
+   **Not verified:** how GitHub renders issue titles has not been checked
+   against the real site (it needs a token and a real issue). The tests only
+   check that the patterns above no longer appear in the title. See "Check
+   with the first real report" below.
 
 The tests in `test/format.test.js` feed a body full of mentions, references,
 issue URLs, fences, HTML, images and very long lines through `buildBody` and
@@ -140,12 +170,31 @@ Three layers, each with honest limits:
    such rule per project and a window of at most 10 minutes. Its 429 is plain
    text with no `Retry-After`. Counters are per Vercel region.
 3. **Per day, for everyone: 50 issues** (`DAILY_CAP`, at most 100), reset at
-   00:00 UTC. Before creating an issue, the relay asks GitHub for the newest
-   100 issues labelled `from-app` and counts those created today, so the cap
-   survives restarts and covers all instances. An in-memory count backs it
-   up. Limits: two requests at the same moment can both see room, so a burst
-   can go a little over; an issue that loses its `from-app` label stops
-   counting; if GitHub cannot answer the count, the in-memory count decides.
+   00:00 UTC. GitHub is the record. Before each issue the relay lists the
+   issues updated since 00:00 UTC, newest created first, page by page, and
+   counts those created today whose body starts with the relay's marker,
+   leaving out pull requests. It does not depend on labels, so issues whose
+   labels were dropped or that were created by the unlabelled fallback still
+   count. It reads at most 5 pages (500 issues of any kind created today);
+   a busier day than that is not counted and the relay refuses.
+   - **Fail closed:** if the count cannot be taken (GitHub errors, rate
+     limits, unreachable, out of time), the relay answers 502 and creates
+     nothing.
+   - **Reservations:** a request that passes the count holds a place until
+     its issue exists. A definite failure gives the place back at once; an
+     uncertain one (timeout, dropped connection) keeps it for a minute in
+     case the issue exists after all.
+   - **One at a time:** within an instance, count-and-reserve runs for one
+     request at a time, so two requests at 49 of 50 cannot both pass.
+     **Across instances the cap is best effort:** two instances counting at
+     the same moment can both see room.
+   - **Day boundary:** each count belongs to the day it asked about; if
+     midnight passes while it runs, it is asked again for the new day.
+   - Anyone can open an issue on the public repository whose body starts
+     with the marker. Such issues count against the cap; they can only make
+     the relay stop earlier, never let more through. The relay does not also
+     filter by the token's account, since the owner's own hand-written issues
+     come from the same account.
 
 There is no durable store of its own. Vercel's first-party stores on the
 Hobby plan (Edge Config, Blob) are not built for counters that change on
@@ -155,11 +204,21 @@ per-caller limit in `lib/ratelimit.js` is the part to move into it.
 
 Bodies over 16 KB are refused before parsing.
 
+## Time limit
+
+The whole request has one deadline of 10 seconds (`REQUEST_DEADLINE_MS` in
+`lib/relay.js`), well under the function's `maxDuration` of 20 seconds in
+`vercel.json`. It covers reading the request body, waiting for the daily-cap
+queue, every GitHub call and reading every GitHub answer. When it runs out,
+the relay answers the JSON 502 and logs the request, rather than letting the
+host cut it off with its own error.
+
 ## Logs
 
 One JSON line per request in the function logs (`vercel logs`), with the time,
 method, status, outcome (`created`, `invalid`, `too_large`, `method`,
-`not_configured`, `limited_caller`, `limited_daily`, `github_refused`,
+`options`, `not_configured`, `limited_caller`, `limited_daily`,
+`count_failed`, `timeout` with the `step` it was at, `github_refused`,
 `github_unreachable`, `error`), the kind, the length of the text, the number
 of app fields, the issue number, GitHub's status code when it refused, and the
 IP cut to /24 (IPv4) or /48 (IPv6). The text itself and the full IP are never
@@ -214,8 +273,26 @@ short-lived Vercel token; both are ignored by Git and by deploys.
    Sensitive. Or from this folder: `vercel env add GITHUB_TOKEN production --sensitive`.
 3. Redeploy so the variable is picked up: Deployments, the latest production
    deployment, Redeploy; or `vercel deploy --prod` from this folder.
-4. Send one test report from the app and check that the issue appears with
-   its labels.
+4. Send one test report from the app and go through "Check with the first
+   real report" below.
+
+## Check with the first real report
+
+These could not be checked without a token and a real issue:
+
+1. **The title.** Send a report whose first line holds `@` and `#`
+   references, a URL, `www.` and a long hex string, and check on the issue
+   page, in the issue list and in the notification e-mail that nothing in the
+   title is linked, highlighted as code or mentions anyone, and that it reads
+   normally.
+2. **The body.** Check that the text and the app details show as plain text
+   in code blocks and that the marker line does not show.
+3. **Labels.** Check that `from-app` and `bug` or `feedback` are on the issue
+   and that the log line says `"labelled": true`. If GitHub creates missing
+   labels by itself, the relay's own label creation is simply never used.
+4. **The daily count.** The log line for the next report should be
+   `created`, not `count_failed`; a `count_failed` means the token cannot
+   list the repository's issues.
 
 ## Rotate the token
 

@@ -1,7 +1,7 @@
 import './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTitle, buildBody, buildLabels, wrapLines, fenceFor, cleanText, truncateAtWord } from '../lib/format.js';
+import { buildTitle, buildBody, buildLabels, wrapLines, fenceFor, cleanText, truncateAtWord, MARKER } from '../lib/format.js';
 
 const ZWSP = '\u200B';
 
@@ -119,7 +119,7 @@ test('body keeps all caller text inside code blocks', () => {
 
 test('body text block cannot be closed early by backticks in the text', () => {
   const body = buildBody({ kind: 'bug', text: 'before\n`````\nafter', app: {} });
-  assert.ok(body.startsWith('``````text\nbefore\n`````\nafter\n``````\n'));
+  assert.ok(body.startsWith(MARKER + '\n``````text\nbefore\n`````\nafter\n``````\n'));
 });
 
 test('body lists only the app fields that were given, one per line', () => {
@@ -143,4 +143,38 @@ test('body lines are at most 100 characters wide', () => {
 test('labels are from-app plus the kind', () => {
   assert.deepEqual(buildLabels('bug'), ['from-app', 'bug']);
   assert.deepEqual(buildLabels('feedback'), ['from-app', 'feedback']);
+});
+
+// Finding 9: the title is plain text, but GitHub may still link parts of it.
+// Whatever could be linked or formatted is broken up with zero-width spaces
+// or replaced, and the title still reads the same.
+test('title: URLs, www. addresses and e-mail addresses cannot be autolinked', () => {
+  const title = buildTitle('bug', 'Crash at https://example.com/x, see www.example.org or ftp://h and mail a@b.co');
+  assert.ok(!/[a-z][a-z0-9+.-]*:\/\//i.test(title), title);
+  assert.ok(!/www\./i.test(title), title);
+  assert.ok(!/@[A-Za-z0-9]/.test(title), title);
+  assert.equal(title.replaceAll(ZWSP, ''), 'Bug: Crash at https://example.com/x, see www.example.org or ftp://h and mail a@b.co');
+});
+
+test('title: backticks cannot start inline code', () => {
+  const title = buildTitle('bug', 'Typing `rm -rf` in ```the``` name box');
+  assert.ok(!title.includes('`'), title);
+  assert.equal(title, "Bug: Typing 'rm -rf' in '''the''' name box");
+});
+
+test('title: runs of 7 or more hex digits cannot read as a commit hash', () => {
+  const title = buildTitle('bug', 'Broke in a1b2c3d4e5f60718293a4b5c6d7e8f901234 and deadbeef, build 1234567');
+  assert.ok(!/[0-9a-f]{7,}/i.test(title), title);
+  assert.equal(title.replaceAll(ZWSP, ''), 'Bug: Broke in a1b2c3d4e5f60718293a4b5c6d7e8f901234 and deadbeef, build 1234567');
+  // Short runs are left alone.
+  assert.ok(buildTitle('bug', 'ok 26300 cafe').endsWith('ok 26300 cafe'));
+});
+
+test('title: everything at once still reads the same', () => {
+  const text = '@a #1 GH-2 `x` https://y.z www.q.r 0123456789abcdef';
+  const title = buildTitle('feedback', text);
+  assert.equal(title.replaceAll(ZWSP, ''), "Feedback: @a #1 GH-2 'x' https://y.z www.q.r 0123456789abcdef");
+  // The prefix is the relay's own ("Feedbac" is a hex run, inside a word).
+  const summary = title.slice('Feedback: '.length);
+  for (const re of [/@\w/, /#\d/, /GH-\d/, /`/, /:\/\//, /www\./, /[0-9a-f]{7,}/i]) assert.ok(!re.test(summary), `${re} in ${summary}`);
 });

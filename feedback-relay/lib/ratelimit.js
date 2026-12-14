@@ -1,10 +1,9 @@
-// In-memory limits: a sliding window per caller and a cap per UTC day.
+// The per-caller limit: a sliding window of attempts per IP, in memory.
 //
 // This lives in the memory of one function instance. It is reset when the
 // instance is recycled and is not shared between instances or regions, so on
-// its own it is best effort. The relay also counts today's issues on GitHub
-// before creating one (see relay.js), which is durable, and the Vercel
-// Firewall rule in the README limits each IP before the function runs.
+// its own it is best effort. The Vercel Firewall rule in the README limits
+// each IP before the function runs. The daily cap is in daily.js.
 
 import { isIP } from 'node:net';
 
@@ -20,58 +19,27 @@ export function secondsUntilNextUtcDay(ms) {
 }
 
 export class RateLimiter {
-  constructor({ perIpLimit = 5, windowMs = HOUR_MS, dailyCap = 50, now = Date.now, maxKeys = 10000 } = {}) {
+  constructor({ perIpLimit = 5, windowMs = HOUR_MS, now = Date.now, maxKeys = 10000 } = {}) {
     this.perIpLimit = perIpLimit;
     this.windowMs = windowMs;
-    this.dailyCap = dailyCap;
     this.now = now;
     this.maxKeys = maxKeys;
     this.hits = new Map(); // key -> ascending timestamps inside the window
-    this.day = startOfUtcDay(now());
-    this.dayCount = 0;
-  }
-
-  rollDay(t) {
-    const day = startOfUtcDay(t);
-    if (day !== this.day) {
-      this.day = day;
-      this.dayCount = 0;
-    }
   }
 
   // Checks one attempt by key and records it when allowed.
-  // Returns { ok: true } or { ok: false, reason: 'caller' | 'daily', retryAfter } (seconds).
+  // Returns { ok: true } or { ok: false, retryAfter } (seconds).
   check(key) {
     const t = this.now();
-    this.rollDay(t);
-
     const recent = (this.hits.get(key) ?? []).filter((ts) => ts > t - this.windowMs);
     if (recent.length >= this.perIpLimit) {
       this.store(key, recent);
       const retryAfter = Math.max(1, Math.ceil((recent[0] + this.windowMs - t) / 1000));
-      return { ok: false, reason: 'caller', retryAfter };
+      return { ok: false, retryAfter };
     }
-    if (this.dayCount >= this.dailyCap) {
-      this.store(key, recent);
-      return { ok: false, reason: 'daily', retryAfter: secondsUntilNextUtcDay(t) };
-    }
-
     recent.push(t);
     this.store(key, recent);
-    this.dayCount++;
     return { ok: true };
-  }
-
-  // Raises today's count to what GitHub reports, so a new instance learns
-  // about issues that other instances created.
-  observeDailyCount(count) {
-    this.rollDay(this.now());
-    if (count > this.dayCount) this.dayCount = count;
-  }
-
-  dailyFull() {
-    this.rollDay(this.now());
-    return this.dayCount >= this.dailyCap;
   }
 
   store(key, recent) {

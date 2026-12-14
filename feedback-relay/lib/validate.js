@@ -42,9 +42,11 @@ export function validateReport(value) {
   if (!KINDS.includes(value.kind)) return fail('kind must be "bug" or "feedback".');
 
   if (typeof value.text !== 'string') return fail('text must be a string.');
+  // The limit applies to the text as received (trimmed); emptiness to what is
+  // left after cleaning.
+  if (charCount(value.text.trim()) > MAX_TEXT_CHARS) return fail(`text is longer than ${MAX_TEXT_CHARS} characters.`);
   const text = cleanText(value.text).trim();
   if (text.length === 0) return fail('text is empty.');
-  if (charCount(text) > MAX_TEXT_CHARS) return fail(`text is longer than ${MAX_TEXT_CHARS} characters.`);
 
   const app = {};
   if (value.app !== undefined && value.app !== null) {
@@ -54,10 +56,11 @@ export function validateReport(value) {
       const raw = value.app[key];
       if (raw === undefined || raw === null) continue;
       if (typeof raw !== 'string') return fail(`app.${key} must be a string.`);
-      const clean = cleanLine(raw);
-      if (charCount(clean) > MAX_APP_FIELD_CHARS) {
+      // The limit applies to the value as received, before any cleaning.
+      if (charCount(raw) > MAX_APP_FIELD_CHARS) {
         return fail(`app.${key} is longer than ${MAX_APP_FIELD_CHARS} characters.`);
       }
+      const clean = cleanLine(raw);
       if (clean.length > 0) app[key] = clean;
     }
   }

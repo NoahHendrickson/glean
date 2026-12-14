@@ -9,10 +9,18 @@
 //   backticks in the content, so the content cannot close it.
 // - Long lines are wrapped before they go in the block, so nothing scrolls
 //   far sideways; runs of blank lines are shortened.
-// - The title is plain text, but GitHub still links #123 and @name there, so
-//   a zero-width space is put after every @ and # and in GH-123.
+// - The title is plain text, but GitHub may still link or format parts of it,
+//   so anything that could be (@name, #123, GH-123, URLs, www., commit-like
+//   hex runs) is broken up with zero-width spaces and backticks become
+//   straight quotes. How GitHub renders titles has not been checked against
+//   the real site.
 
 const ZWSP = '\u200B';
+
+// The first line of every issue body the relay writes. The daily cap counts
+// the relay's issues by it (see github.js), whatever happened to their
+// labels. An HTML comment, so it does not show on the page.
+export const MARKER = '<!-- reverie-feedback-relay -->';
 const WRAP_WIDTH = 100;
 const TITLE_MAX_CHARS = 80;
 
@@ -38,12 +46,24 @@ export function cleanLine(s) {
   return cleanText(s).replace(/\s+/g, ' ').trim();
 }
 
-// Breaks GitHub's autolinking of mentions and issue references in plain text.
+// Makes plain text (the title) inert: nothing in it can mention, reference,
+// link or format. Zero-width spaces break the patterns GitHub looks for, so
+// the text reads the same:
+// - after every @ (mentions, team mentions, e-mail addresses) and # (issue
+//   references, including owner/repo#1), and inside GH-123;
+// - between a URL scheme's colon and its slashes, and after www;
+// - after every 6 hex digits in a longer run, so nothing reads as a commit
+//   hash (GitHub links 7 to 40).
+// Backticks become straight quotes, so nothing becomes inline code.
 export function defuse(s) {
   return s
+    .replace(/`/g, "'")
     .replace(/@/g, '@' + ZWSP)
     .replace(/#/g, '#' + ZWSP)
-    .replace(/\b(GH)-(?=\d)/gi, '$1-' + ZWSP);
+    .replace(/\b(GH)-(?=\d)/gi, '$1-' + ZWSP)
+    .replace(/:\/\//g, ':' + ZWSP + '//')
+    .replace(/\b(www)\./gi, '$1' + ZWSP + '.')
+    .replace(/[0-9a-f]{6}(?=[0-9a-f])/gi, '$&' + ZWSP);
 }
 
 // Cuts s to at most max code points, at a word boundary when one is not too
@@ -121,7 +141,7 @@ const APP_LABELS = {
 
 // report: { kind, text, app } as returned by validateReport.
 export function buildBody(report) {
-  const parts = [codeBlock(wrapLines(report.text)), '', '#### Sent from the app', ''];
+  const parts = [MARKER, codeBlock(wrapLines(report.text)), '', '#### Sent from the app', ''];
 
   const lines = Object.keys(APP_LABELS)
     .filter((key) => typeof report.app?.[key] === 'string' && report.app[key].length > 0)

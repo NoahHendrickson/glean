@@ -17,14 +17,13 @@ const HOUR = 60 * MIN;
 
 test('allows the limit per caller, then refuses with Retry-After', () => {
   const now = clock();
-  const rl = new RateLimiter({ perIpLimit: 3, dailyCap: 100, now });
+  const rl = new RateLimiter({ perIpLimit: 3, now });
   for (let i = 0; i < 3; i++) {
     assert.equal(rl.check('a').ok, true);
     now.advance(MIN);
   }
   const refused = rl.check('a');
   assert.equal(refused.ok, false);
-  assert.equal(refused.reason, 'caller');
   // The first attempt was 3 minutes ago, so it leaves the window in 57 minutes.
   assert.equal(refused.retryAfter, 57 * 60);
   // Another caller is not affected.
@@ -33,7 +32,7 @@ test('allows the limit per caller, then refuses with Retry-After', () => {
 
 test('the window slides: old attempts stop counting', () => {
   const now = clock();
-  const rl = new RateLimiter({ perIpLimit: 2, dailyCap: 100, now });
+  const rl = new RateLimiter({ perIpLimit: 2, now });
   assert.equal(rl.check('a').ok, true);
   now.advance(30 * MIN);
   assert.equal(rl.check('a').ok, true);
@@ -45,7 +44,7 @@ test('the window slides: old attempts stop counting', () => {
 
 test('refused attempts do not extend the window', () => {
   const now = clock();
-  const rl = new RateLimiter({ perIpLimit: 1, dailyCap: 100, now });
+  const rl = new RateLimiter({ perIpLimit: 1, now });
   assert.equal(rl.check('a').ok, true);
   for (let i = 0; i < 10; i++) {
     now.advance(5 * MIN);
@@ -55,34 +54,9 @@ test('refused attempts do not extend the window', () => {
   assert.equal(rl.check('a').ok, true);
 });
 
-test('daily cap applies across callers and resets at UTC midnight', () => {
-  const now = clock(Date.UTC(2026, 11, 14, 23, 0, 0));
-  const rl = new RateLimiter({ perIpLimit: 100, dailyCap: 3, now });
-  assert.equal(rl.check('a').ok, true);
-  assert.equal(rl.check('b').ok, true);
-  assert.equal(rl.check('c').ok, true);
-  const refused = rl.check('d');
-  assert.equal(refused.ok, false);
-  assert.equal(refused.reason, 'daily');
-  assert.equal(refused.retryAfter, 3600);
-  now.advance(HOUR);
-  assert.equal(rl.check('d').ok, true);
-});
-
-test('observeDailyCount raises the count but never lowers it', () => {
-  const now = clock();
-  const rl = new RateLimiter({ perIpLimit: 100, dailyCap: 5, now });
-  rl.check('a');
-  rl.observeDailyCount(5);
-  assert.equal(rl.dailyFull(), true);
-  rl.observeDailyCount(0);
-  assert.equal(rl.dailyFull(), true);
-  assert.equal(rl.check('b').reason, 'daily');
-});
-
 test('memory is bounded: the least recently seen callers are dropped', () => {
   const now = clock();
-  const rl = new RateLimiter({ perIpLimit: 1, dailyCap: 1e9, now, maxKeys: 100 });
+  const rl = new RateLimiter({ perIpLimit: 1, now, maxKeys: 100 });
   for (let i = 0; i < 1000; i++) rl.check(`k${i}`);
   assert.equal(rl.hits.size, 100);
   assert.ok(rl.hits.has('k999'));

@@ -5,7 +5,14 @@ globalThis.fetch = () => {
   throw new Error('Tests must not use the real network. Pass a mock fetch.');
 };
 
-// A fake GitHub. routes: { 'POST /issues': (body, call) => [status, data], ... }
+export const MARKER = '<!-- reverie-feedback-relay -->';
+
+export function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// A fake GitHub. routes: { 'POST /issues': (body, call, calls) => [status, data], ... }
+// A route may also return a Response, or throw to simulate a network error.
 // Paths are matched without the /repos/<owner>/<name> prefix and query string.
 export function mockGitHub(routes = {}) {
   const calls = [];
@@ -16,14 +23,50 @@ export function mockGitHub(routes = {}) {
     const path = match ? match[1] : u.pathname;
     const method = init.method ?? 'GET';
     const body = init.body ? JSON.parse(init.body) : undefined;
-    const call = { method, path, query: u.search, body, headers: init.headers };
+    const call = { method, path, query: u.searchParams, url, body, headers: init.headers };
     calls.push(call);
     const route = routes[`${method} ${path}`];
     if (!route) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
-    const [status, data] = await route(body, call, calls);
+    const out = await route(body, call, calls);
+    if (out instanceof Response) return out;
+    const [status, data] = out;
     return new Response(data === undefined ? null : JSON.stringify(data), { status });
   };
-  return { fetch, calls };
+  return { fetch, calls, count: (method, path) => calls.filter((c) => c.method === method && c.path === path).length };
+}
+
+// A small model of a repository's issue list, as GET /issues serves it:
+// filtered by `since` (updated time), sorted by creation time, newest first,
+// paged with per_page and page. POST /issues adds to it.
+export function fakeRepo(initial = []) {
+  const items = [...initial];
+  let next = 1000;
+  const list = (_body, call) => {
+    const since = call.query.get('since');
+    const perPage = Number(call.query.get('per_page') ?? 30);
+    const page = Number(call.query.get('page') ?? 1);
+    const visible = items
+      .filter((i) => !since || Date.parse(i.updated_at ?? i.created_at) >= Date.parse(since))
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    return [200, visible.slice((page - 1) * perPage, page * perPage)];
+  };
+  const create = (now) => (body) => {
+    const number = next++;
+    const created_at = new Date(now()).toISOString();
+    items.push({ number, created_at, updated_at: created_at, body: body.body, labels: (body.labels ?? []).map((name) => ({ name })) });
+    return [201, issueResponse(number, body.labels ?? [])];
+  };
+  return { items, list, create };
+}
+
+export function relayIssue(createdMs, extra = {}) {
+  const at = new Date(createdMs).toISOString();
+  return { created_at: at, updated_at: at, body: `${MARKER}\n\`\`\`text\nreport\n\`\`\``, ...extra };
+}
+
+export function otherIssue(createdMs, extra = {}) {
+  const at = new Date(createdMs).toISOString();
+  return { created_at: at, updated_at: at, body: 'Written by hand.', ...extra };
 }
 
 export function issueResponse(number, labels = []) {
