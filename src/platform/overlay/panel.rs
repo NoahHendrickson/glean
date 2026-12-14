@@ -1613,7 +1613,7 @@ mod tests {
     use super::super::test_release as release;
     use crate::max_bitrate::Running;
     use crate::update::CheckOutcome;
-    use super::super::view::{MENU_DIVIDER_H, Mark};
+    use super::super::view::{DROPDOWN_MAX_W, MENU_DIVIDER_H, Mark};
 
     fn panel(cfg: Config) -> Panel {
         let mut p = Panel::new(super::super::test_model(cfg), (920.0, 944.0));
@@ -2403,49 +2403,62 @@ mod tests {
         }
     }
 
+    /// The open list's rows' marks.
+    fn marks(p: &Panel) -> Vec<Mark> {
+        let mark = |i: &Item| if let Kind::MenuRow { mark, .. } = &i.kind { Some(*mark) } else { None };
+        p.items.iter().filter_map(mark).collect()
+    }
+
     #[test]
-    fn the_settings_menu_keeps_its_width_and_its_actions_start_at_the_edge() {
+    fn only_the_settings_menu_s_actions_have_no_check_column() {
         let text = Text::new().unwrap();
         let mut p = panel(Config::default());
         p.relayout(&text);
         p.activate(Id::Select(Select::Menu));
         p.relayout(&text);
-        let list = |p: &Panel| p.items.iter().find(|i| matches!(i.kind, Kind::Popover { .. })).unwrap().rect;
-        let tips = |p: &Panel| {
-            let tip = |i: &Item| match &i.kind {
-                Kind::MenuTip { row, lines } => Some((*row, lines.join(" "), i.rect)),
-                _ => None,
-            };
-            p.items.iter().filter_map(tip).collect::<Vec<_>>()
-        };
-        // Only the checkbox row has a column before its label.
-        let marks: Vec<Mark> = p.items.iter().filter_map(|i| if let Kind::MenuRow { mark, .. } = &i.kind { Some(*mark) } else { None }).collect();
-        assert_eq!(marks, [Mark::Checkbox(false), Mark::NoColumn, Mark::NoColumn]);
-        // Short details fit: nothing is cut, so nothing is repeated.
-        let short = list(&p);
-        assert!(short.w <= 380.0, "{short:?}");
-        assert_eq!(tips(&p), []);
-        // A long reason doesn't widen the menu past the widest button; it
-        // is whole in a box as wide as the list, under it.
-        let reason = "the update feed points somewhere other than Reverie's GitHub releases";
-        let mut m = p.model.clone();
-        m.update.finish_check(Err(reason.into()));
-        p.set_model(m);
-        p.relayout(&text);
-        let long = list(&p);
-        assert_eq!(long.w, 380.0);
-        assert_eq!(long.right(), short.right());
-        let tips = tips(&p);
-        assert_eq!(tips.len(), 1);
-        let (row, said, tip) = &tips[0];
-        assert_eq!((*row, said.as_str()), (2, format!("Couldn't check: {reason}").as_str()));
-        assert_eq!((tip.x, tip.w), (long.x, long.w));
-        assert!(tip.y >= long.bottom(), "{tip:?} under {long:?}");
+        assert_eq!(marks(&p), [Mark::Checkbox(false), Mark::NoColumn, Mark::NoColumn]);
         // A pick-one list keeps the column for every row.
         p.activate(Id::Select(Select::Codec));
         p.relayout(&text);
-        let marks: Vec<Mark> = p.items.iter().filter_map(|i| if let Kind::MenuRow { mark, .. } = &i.kind { Some(*mark) } else { None }).collect();
+        let marks = marks(&p);
         assert!(marks.contains(&Mark::Check) && marks.iter().all(|m| matches!(m, Mark::Check | Mark::None)), "{marks:?}");
+    }
+
+    #[test]
+    fn a_detail_too_long_for_the_list_is_shown_whole_past_it() {
+        let text = Text::new().unwrap();
+        let reason = "the update feed points somewhere other than Reverie's GitHub releases";
+        let list = |p: &Panel| p.items.iter().find(|i| matches!(i.kind, Kind::Popover { .. })).unwrap().rect;
+        let tip = |i: &Item| if let Kind::MenuTip { row, lines } = &i.kind { Some((*row, lines.join(" "), i.rect)) } else { None };
+        let tips = |p: &Panel| p.items.iter().filter_map(tip).collect::<Vec<_>>();
+        let menu = |size: (f32, f32), failed: bool| {
+            let mut p = Panel::new(super::super::test_model(Config::default()), size);
+            if failed {
+                p.model.update.finish_check(Err(reason.into()));
+            }
+            p.relayout(&text);
+            p.activate(Id::Select(Select::Menu));
+            p.relayout(&text);
+            p
+        };
+        // Short details fit: nothing is cut, so nothing is repeated.
+        let short = menu((920.0, 944.0), false);
+        assert!(list(&short).w < DROPDOWN_MAX_W, "{:?}", list(&short));
+        assert_eq!(tips(&short), []);
+        // A long reason stops the list at the widest button's width; it is
+        // whole in a box as wide as the list, under it.
+        let long = menu((920.0, 944.0), true);
+        let r = list(&long);
+        assert_eq!((r.w, r.right()), (DROPDOWN_MAX_W, list(&short).right()));
+        let tips_long = tips(&long);
+        let [(row, said, tip)] = tips_long.as_slice() else { panic!("{tips_long:?}") };
+        assert_eq!((*row, said), (2, &format!("Couldn't check: {reason}")));
+        assert_eq!((tip.x, tip.w), (r.x, r.w));
+        assert!(tip.y >= r.bottom(), "{tip:?} under {r:?}");
+        // With no room under the list there is no box: it would cover rows.
+        let low = menu((920.0, 190.0), true);
+        assert_eq!(marks(&low).len(), 3);
+        assert_eq!(tips(&low), []);
     }
 
     #[test]

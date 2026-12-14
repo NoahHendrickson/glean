@@ -88,8 +88,9 @@ pub enum Kind {
     Tooltip {
         lines: Vec<String>,
     },
-    /// The whole of a dropdown row's detail that was cut short, under the
-    /// list, drawn only while that row is highlighted.
+    /// The whole of a dropdown row's detail that was cut short, past the
+    /// list on the side away from its button, drawn only while that row is
+    /// highlighted.
     MenuTip {
         row: usize,
         lines: Vec<String>,
@@ -173,7 +174,8 @@ pub enum Kind {
     },
 }
 
-/// What a dropdown row shows in its 16 DIP column before the label.
+/// What a dropdown row shows before its label, in a 16 DIP column
+/// (`NoColumn`: none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     /// Nothing, with the column kept: the other values of a pick-one list.
@@ -269,11 +271,10 @@ const CARD_OVERLAY_INSET: f32 = 6.0;
 
 /// The header (logo, status, close) and its bottom hairline.
 const HEADER_H: f32 = 64.0;
-/// The logo in the header: the mark, 16 tall, and the wordmark after it.
-/// The word is smaller and further from the mark than in the design's
-/// lockup, which is drawn for large sizes: beside the panel's 14 DIP text
-/// a word as tall as the mark shouted. Its capitals are 12 tall, centred
-/// on the mark, 10 after it.
+/// The logo in the header: the mark, 16 tall, and the wordmark 10 after
+/// it, its capitals 12 tall and centred on the mark. The word is smaller
+/// and further away than in the design's lockup, which is drawn for large
+/// sizes, so it sits with the panel's 14 DIP text.
 const LOGO_H: f32 = 16.0;
 const WORD_CAP_H: f32 = 12.0;
 const LOGO_GAP: f32 = 10.0;
@@ -319,13 +320,14 @@ const READ_ONLY_W: f32 = 220.0;
 const TOOLTIP_GAP: f32 = 8.0;
 const TOOLTIP_INSET_X: f32 = 10.0;
 const TOOLTIP_INSET_Y: f32 = 6.0;
-const DROPDOWN_MAX_W: f32 = 380.0;
+pub(super) const DROPDOWN_MAX_W: f32 = 380.0;
 const CHEVRON_SPACE: f32 = 8.0 + ICON + 8.0;
 /// Dropdown lists (Clipster's `.menu`): 4 padding, 28-high rows with 8
-/// padding, a 16 DIP check column, and at least 168 wide. A list with
+/// padding, a 16 DIP check column (none before the settings menu's
+/// actions), and at least 168 wide. A list with
 /// details is widened to fit its widest row, 24 between label and detail,
 /// but no wider than the widest button (`DROPDOWN_MAX_W`): a longer detail
-/// is cut short there and shown whole under the list (`MenuTip`).
+/// is cut short there and shown whole beside the list (`MenuTip`).
 const MENU_PAD: f32 = 4.0;
 const MENU_ROW_H: f32 = 28.0;
 const MENU_ROW_INSET: f32 = 8.0;
@@ -519,39 +521,55 @@ impl Panel {
         b.dropdown_rows = Some(rows);
         let first = d.first.min(n.saturating_sub(rows));
 
-        // The settings menu's rows without a checkbox are actions, with no
-        // column before the label.
-        let mark = |i: usize, c: &super::panel::Choice| match c.checkbox {
-            Some(on) => Mark::Checkbox(on),
-            None if d.select == Select::Menu => Mark::NoColumn,
-            None if Some(i) == selected => Mark::Check,
-            None => Mark::None,
-        };
-        // As wide as the button, or as the widest row with a detail (rows
-        // without one ellipsise, as long device names do), up to the widest
-        // button and within the panel. Each row's width with its detail
-        // whole, for that and for `MenuTip`.
-        let measured: Vec<f32> = choices.iter().map(|c| text.measure(&c.label, Font::Body)).collect();
-        let whole: Vec<Option<f32>> = choices
+        let marks: Vec<Mark> = choices
             .iter()
-            .zip(&measured)
             .enumerate()
-            .map(|(i, (c, lw))| {
-                let dw = text.measure(c.detail.as_deref()?, Font::Caption);
-                // The label is drawn 1 wider than measured; see `MenuRow`.
-                Some(2.0 * MENU_PAD + mark(i, c).lead() + lw + 1.0 + MENU_DETAIL_GAP + dw + MENU_ROW_INSET)
+            .map(|(i, c)| match c.checkbox {
+                Some(on) => Mark::Checkbox(on),
+                None if d.select == Select::Menu => Mark::NoColumn,
+                None if Some(i) == selected => Mark::Check,
+                None => Mark::None,
             })
             .collect();
-        let widest = whole.iter().flatten().copied().fold(anchor.w.max(MENU_MIN_W), f32::max);
+        // As wide as the button, or as the widest row with a detail (rows
+        // without one ellipsise, as long device names do), up to the widest
+        // button and within the panel. `full_w` is each row's width with
+        // its detail whole.
+        let measured: Vec<f32> = choices.iter().map(|c| text.measure(&c.label, Font::Body)).collect();
+        let full_w: Vec<Option<f32>> = choices
+            .iter()
+            .zip(&measured)
+            .zip(&marks)
+            .map(|((c, lw), mark)| {
+                let dw = text.measure(c.detail.as_deref()?, Font::Caption);
+                // The label is drawn 1 wider than measured; see `MenuRow`.
+                Some(2.0 * MENU_PAD + mark.lead() + lw + 1.0 + MENU_DETAIL_GAP + dw + MENU_ROW_INSET)
+            })
+            .collect();
+        let widest = full_w.iter().flatten().copied().fold(anchor.w.max(MENU_MIN_W), f32::max);
         // Left-aligned with the button, or right-aligned when that would
         // run past the panel (the settings menu, under the gear).
-        let list_w = widest.min(DROPDOWN_MAX_W.max(anchor.w)).min(w - 2.0 * GRID);
+        let list_w = widest.min(DROPDOWN_MAX_W).min(w - 2.0 * GRID);
         let x = if anchor.x + list_w <= w - GRID { anchor.x } else { (anchor.right() - list_w).max(GRID) };
 
         let r = Rect::new(x, top.max(GRID), list_w, list_h(rows));
         b.push(r, None, true, Kind::Popover { scroll: (first, rows, n) });
-        let mut tips = Vec::new();
-        for (i, (c, label_w)) in choices.into_iter().zip(measured).enumerate().skip(first).take(rows) {
+        // A visible row's detail that doesn't fit: whole, wrapped, in a box
+        // as wide as the list, past it on the side away from the button.
+        // Left out when there is no room there, so it never covers a row.
+        for (i, c) in choices.iter().enumerate().skip(first).take(rows) {
+            let (Some(detail), Some(full)) = (&c.detail, full_w[i]) else { continue };
+            if full <= r.w {
+                continue;
+            }
+            let lines = super::textwrap::lines(text, detail, Font::Caption, r.w - 2.0 * TOOLTIP_INSET_X);
+            let th = LINE_H * lines.len() as f32 + 2.0 * TOOLTIP_INSET_Y;
+            let y = if r.y >= anchor.bottom() { r.bottom() + MENU_GAP } else { r.y - MENU_GAP - th };
+            if y >= GRID && y + th <= h - GRID {
+                b.push(Rect::new(r.x, y, r.w, th), None, true, Kind::MenuTip { row: i, lines });
+            }
+        }
+        for (i, ((c, label_w), mark)) in choices.into_iter().zip(measured).zip(marks).enumerate().skip(first).take(rows) {
             let past_divider = if divider.is_some_and(|at| i > at) { MENU_DIVIDER_H } else { 0.0 };
             let y = r.y + MENU_PAD + (i - first) as f32 * MENU_ROW_H + past_divider;
             let row = Rect::new(r.x + MENU_PAD, y, r.w - 2.0 * MENU_PAD, MENU_ROW_H);
@@ -560,22 +578,7 @@ impl Panel {
                 let line_y = row.bottom() + ((MENU_DIVIDER_H - 1.0) / 2.0).floor();
                 b.fill(Rect { y: line_y, h: 1.0, ..row }, 0.0, HAIRLINE);
             }
-            let mark = mark(i, &c);
-            // A detail that doesn't fit: whole, wrapped, in a box as wide as
-            // the list under it (above it when there is no room below).
-            let tip = c.detail.as_deref().filter(|_| whole[i].is_some_and(|ww| ww > r.w + 0.5)).map(|detail| {
-                let lines = super::textwrap::lines(text, detail, Font::Caption, r.w - 2.0 * TOOLTIP_INSET_X);
-                let th = LINE_H * lines.len() as f32 + 2.0 * TOOLTIP_INSET_Y;
-                let below = r.bottom() + MENU_GAP;
-                let y = if below + th <= h - GRID { below } else { r.y - MENU_GAP - th };
-                (Rect::new(r.x, y.max(GRID), r.w, th), Kind::MenuTip { row: i, lines })
-            });
             b.push(row, Some(Id::Choice(d.select, i)), c.enabled, Kind::MenuRow { label: c.label, label_w, detail: c.detail, mark });
-            tips.extend(tip);
-        }
-        // After the rows, so over them.
-        for (rect, kind) in tips {
-            b.push(rect, None, true, kind);
         }
     }
 

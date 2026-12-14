@@ -81,8 +81,8 @@ pub struct Text {
     /// Tabular figures, applied to every layout so clocks, sizes and
     /// counts keep their width as they change.
     typography: Option<IDWriteTypography>,
-    /// How far the middle of a capital sits below the middle of its line,
-    /// in ems; text is drawn this much higher (see `cap_drop`).
+    /// Text is drawn this many ems higher than its format would put it;
+    /// see `cap_drop`.
     cap_drop: f32,
 }
 
@@ -132,49 +132,8 @@ impl Text {
             let feature = DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 };
             unsafe { t.AddFontFeature(feature) }.is_ok()
         });
-        let mut text = Self { factory, formats, typography, cap_drop: 0.0 };
-        text.cap_drop = text.cap_drop(&family, collection).unwrap_or(0.0);
-        Ok(text)
-    }
-
-    /// How far the middle of a capital sits below the middle of its line,
-    /// in ems. A format centres the line, ascent to descent, in its
-    /// rectangle, and DirectWrite takes the embedded font's tall Windows
-    /// ascent, so a label would sit about 1 DIP low in its button.
-    /// `Target::text` lifts text by this, which centres its capitals. The
-    /// weights share their metrics, so one measurement serves every font.
-    fn cap_drop(&self, family: &HSTRING, collection: Option<IDWriteFontCollection>) -> Option<f32> {
-        let layout = self.layout("H", Font::Body, Align::Leading, 100.0, 100.0)?;
-        let (mut line, mut lines) = ([DWRITE_LINE_METRICS::default()], 0u32);
-        let mut m = DWRITE_FONT_METRICS::default();
-        unsafe {
-            layout.GetLineMetrics(Some(&mut line), &mut lines).ok()?;
-            let collection = match collection {
-                Some(c) => c,
-                None => {
-                    let mut system = None;
-                    self.factory.GetSystemFontCollection(&mut system, false).ok()?;
-                    system?
-                }
-            };
-            let (mut index, mut exists) = (0u32, BOOL(0));
-            collection.FindFamilyName(family, &mut index, &mut exists).ok()?;
-            if !exists.as_bool() {
-                return None;
-            }
-            let weight = dwrite_weight(Font::Body.weight());
-            let font = collection
-                .GetFontFamily(index)
-                .ok()?
-                .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)
-                .ok()?;
-            font.GetMetrics(&mut m);
-        }
-        if m.designUnitsPerEm == 0 {
-            return None;
-        }
-        let cap = f32::from(m.capHeight) / f32::from(m.designUnitsPerEm);
-        Some((line[0].baseline - line[0].height / 2.0) / Font::Body.size() - cap / 2.0)
+        let cap_drop = cap_drop(&factory, &formats[&(Font::Body, Align::Leading)], &family, collection).unwrap_or(0.0);
+        Ok(Self { factory, formats, typography, cap_drop })
     }
 
     /// A one-line layout of `s` in a `w` x `h` box.
@@ -284,6 +243,51 @@ fn has_family(factory: &IDWriteFactory, name: &str) -> bool {
         return false;
     }
     collection.is_some_and(|c| collection_has(&c, name))
+}
+
+/// How far the middle of a capital sits below the middle of its line, in
+/// ems. A format centres the line, ascent to descent, in its rectangle,
+/// and DirectWrite takes the embedded font's tall Windows ascent, so a
+/// label would sit about 1 DIP low in its button; `Target::draw_text`
+/// lifts text by this, which centres its capitals. The weights share
+/// their metrics, so any one `format` of the family speaks for all.
+fn cap_drop(
+    factory: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    family: &HSTRING,
+    collection: Option<IDWriteFontCollection>,
+) -> Option<f32> {
+    let (mut line, mut lines) = ([DWRITE_LINE_METRICS::default()], 0u32);
+    let mut m = DWRITE_FONT_METRICS::default();
+    let size = unsafe {
+        let layout = factory.CreateTextLayout(&[u16::from(b'H')], format, 100.0, 100.0).ok()?;
+        layout.GetLineMetrics(Some(&mut line), &mut lines).ok()?;
+        let collection = match collection {
+            Some(c) => c,
+            None => {
+                let mut system = None;
+                factory.GetSystemFontCollection(&mut system, false).ok()?;
+                system?
+            }
+        };
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        collection.FindFamilyName(family, &mut index, &mut exists).ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        let font = collection
+            .GetFontFamily(index)
+            .ok()?
+            .GetFirstMatchingFont(format.GetFontWeight(), DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)
+            .ok()?;
+        font.GetMetrics(&mut m);
+        format.GetFontSize()
+    };
+    if m.designUnitsPerEm == 0 || size <= 0.0 {
+        return None;
+    }
+    let cap = f32::from(m.capHeight) / f32::from(m.designUnitsPerEm);
+    Some((line[0].baseline - line[0].height / 2.0) / size - cap / 2.0)
 }
 
 /// Every format draws one line, its line box centred in its rectangle, and
