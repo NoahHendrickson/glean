@@ -176,6 +176,30 @@ async function assertQuiet(ctx, options) {
 // Frees the display and the encoder. Adds to `undo` what to put back
 // afterwards, which the caller does whether this succeeds or not.
 async function takeOver(ctx, options, log, undo) {
+    // Asked once, before anything is changed. With its overlay off the
+    // NVIDIA app answers with an error that says so: Instant Replay can't
+    // run then, so a run that is to record with it stops here. For another
+    // recorder, an app that can't be asked has no Instant Replay to pause.
+    let replayOn = false;
+    try {
+        replayOn = await nvidia.instantReplayEnabled();
+    } catch (error) {
+        if (options.recorder === 'nvidia') throw new Refusal(error.message);
+    }
+    // Only called with Instant Replay on. Putting it back is promised first:
+    // the app can switch it off and still fail to answer.
+    const pauseReplay = async () => {
+        if (!options.pauseNvidia && options.recorder !== 'nvidia') {
+            throw new Refusal('NVIDIA Instant Replay is on and would be measured along with the recorder. ' +
+                'Turn it off, or pass --pause-nvidia to switch it off for the run and back on afterwards (its unsaved replay is discarded).');
+        }
+        log('switching NVIDIA Instant Replay off for the run');
+        undo.push(async () => {
+            await nvidia.setInstantReplay(true);
+            log('switched NVIDIA Instant Replay back on');
+        });
+        await nvidia.setInstantReplay(false);
+    };
     const gleans = recorders.runningGleans();
     if (gleans.length && recorders.ownerRecording()) throw new Refusal('glean is recording right now. Stop the recording first.');
     for (const glean of gleans) {
@@ -195,23 +219,18 @@ async function takeOver(ctx, options, log, undo) {
         return false;
     };
     if (!(await idle())) {
-        let replay = false;
-        try { replay = await nvidia.instantReplayEnabled(); } catch { /* no agent to ask */ }
-        if (!replay) {
+        if (!replayOn) {
             const holders = await nvidia.encoderProcesses(ctx.gpuIndex);
             throw new Refusal(`Another program is using the video encoder${holders.length ? `: ${nvidia.describeProcesses(holders)}` : ''}. Close it and run again.`);
         }
-        if (!options.pauseNvidia && options.recorder !== 'nvidia') {
-            throw new Refusal('NVIDIA Instant Replay is on and would be measured along with the recorder. ' +
-                'Turn it off, or pass --pause-nvidia to switch it off for the run and back on afterwards (its unsaved replay is discarded).');
-        }
-        log('switching NVIDIA Instant Replay off for the run');
-        await nvidia.setInstantReplay(false);
-        undo.push(async () => {
-            await nvidia.setInstantReplay(true);
-            log('switched NVIDIA Instant Replay back on');
-        });
+        await pauseReplay();
         if (!(await idle())) throw new Refusal('A video encoder session stayed open after Instant Replay was switched off.');
+    } else if (replayOn && options.recorder !== 'off') {
+        // On, but not encoding: nothing it records is on screen yet. It can
+        // start once the scene is up, and be measured along with the
+        // recorder. As the recorder itself, it starts only from off:
+        // switching on what is already on starts nothing.
+        await pauseReplay();
     }
 }
 
@@ -361,7 +380,7 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
         running = null;
     }
     fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
-        mode: recorder.kind, scenario, profile: ctx.profile, clips, inFront, recorder: recorder.name ? { name: recorder.name, version: recorder.version || null } : null,
+        mode: recorder.kind, scenario, profile: ctx.profile, clips, inFront, recorder: recorder.name ? { name: recorder.name, version: recorder.version || null, records: Boolean(recorder.commands['record-start']) } : null,
     }, null, 2));
     return runDir;
 }
