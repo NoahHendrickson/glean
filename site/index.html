@@ -105,22 +105,29 @@
       <div class="scene">
       <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
       <noscript><img class="portrait" src="img/portrait.svg" width="730" height="1200" alt=""></noscript>
-      <!-- What Reverie does, each point with its reason. On wide windows this card scrolls
-           on its own if it has to; stacked, it is part of the page. Every comparison is
-           from one test PC and was checked against the project's measurement notes. -->
-      <div class="shot" role="region" aria-label="What you get with Reverie">
+      <!-- What recording costs, Reverie beside Instant Replay, from the project's own
+           benchmark (bench/, the pace240 scene): the cmp-glean and cmp-nvidia runs of
+           13 December 2026. On wide windows this card scrolls on its own if it has to;
+           stacked, it is part of the page. -->
+      <div class="shot" role="region" aria-label="Reverie measured against NVIDIA Instant Replay">
       <article class="writeup">
-        <h2>What you get</h2>
-        <ul class="points">
-          <li><strong>Detail that holds through a long fight</strong> Reverie asks the encoder for steady quality instead of an average bitrate. In our test fights Instant Replay softened after the opening seconds; Reverie held.</li>
-          <li><strong>The whole clip, even in heavy action</strong> The replay buffer is sized for the busiest scene, not the average one, so a hectic minute does not come out short.</li>
-          <li><strong>Fewer repeated frames at 120 fps</strong> It takes every frame Windows offers and waits a moment for a late one instead of repeating the last: 76 held frames against 129 in our test fights.</li>
-          <li><strong>Game, PC sound and mic on separate tracks</strong> Recordings carry four audio tracks with a normal mix on the first, so they play anywhere and edit cleanly. No virtual cables.</li>
-          <li><strong>Nothing inside your game</strong> No injected code, no in-game overlay, no admin rights, no drivers. It records the screen through Windows itself.</li>
-          <li><strong>About 5 MB of RAM for the replay buffer</strong> The last minute lives in one file on your SSD, written past the Windows cache. Prefer RAM? One switch in Settings.</li>
-        </ul>
+        <h2>Measured against NVIDIA Instant Replay</h2>
+        <table class="versus">
+          <thead>
+            <tr><th scope="col">What recording costs</th><th scope="col">Reverie</th><th scope="col">Instant Replay</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Encoder load <small>Both drive the same NVIDIA encoder.</small></th><td>8.1%</td><td>8.1%</td></tr>
+            <tr><th scope="row">GPU use added <small>Reverie takes every frame Windows draws, which costs a little more.</small></th><td>+8.3 pts</td><td class="best">+5.8 pts</td></tr>
+            <tr><th scope="row">GPU power added <small>About the same.</small></th><td>+19 W</td><td>+18 W</td></tr>
+            <tr><th scope="row">CPU use added <small>Barely measurable for either.</small></th><td>+0.6 pts</td><td>+0.5 pts</td></tr>
+            <tr><th scope="row">Game frame rate lost <small>Neither slows the game on average.</small></th><td>0%</td><td>0.1%</td></tr>
+            <tr><th scope="row">1% low frame rate lost <small>The game&rsquo;s slowest moments dip less with Reverie.</small></th><td class="best">3.4%</td><td>9.4%</td></tr>
+            <tr><th scope="row">Late game frames <small>Frames that took over 1.5 times as long as usual, per test run.</small></th><td class="best">0</td><td>3 to 4</td></tr>
+          </tbody>
+        </table>
+        <p class="notes">One PC, 13 December 2026: RTX 5090, 2560x1440, a 240 fps test scene, both recording AV1 at 120 fps and 150 Mbps. Averages of three Reverie runs (version 0.4.5) and two Instant Replay runs. Points are percentage points over the same scene with recording off.</p>
         <p class="notes">Good to know: SDR only, no HDR. Works with borderless and modern fullscreen games, not legacy exclusive fullscreen. NVIDIA driver 570 or newer.</p>
-        <p class="notes">Comparisons are our own tests on one PC (RTX 5090, 1440p at 120 fps, AV1) against NVIDIA Instant Replay at its 150 Mbps setting.</p>
         <p class="legal">Reverie is an independent project and is not affiliated with, endorsed by, or sponsored by NVIDIA Corporation. NVIDIA and GeForce are trademarks or registered trademarks of NVIDIA Corporation.</p>
       </article>
       </div>

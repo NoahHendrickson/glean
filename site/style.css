@@ -238,7 +238,7 @@ body {
 
 .scene { display: contents; }
 
-/* The write-up: what Reverie does and why, in a few points. It sits in a translucent
+/* The write-up: what recording costs, beside Instant Replay. It sits in a translucent
    window held --pad from the top, bottom and right of the browser window at any size:
    the script sets --g and --v, the spare stage pixels beside and above / below the
    2560 x 1440 stage. The window scrolls on its own and the rest of the page stays put.
@@ -298,48 +298,73 @@ body {
 
 .writeup p { margin: 0; text-wrap: pretty; }
 
-/* Each point: what you get, in cream, then why in a sentence or two. The bullet is a
-   plus drawn on a 7 x 7 grid like the portrait's dither: a cream cross with orange on
-   every other square beside it. */
-.points {
-  display: grid;
-  gap: 1.5em;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+/* The comparison: one row for each cost, what it is in cream and why in a line under
+   it, then the two numbers. The better number is brighter, whoever's it is. The bullet
+   is a plus drawn on a 7 x 7 grid like the portrait's dither: a cream cross with orange
+   on every other square beside it. */
+.versus {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
 }
 
-.points li {
+.versus th,
+.versus td {
+  padding: .85em 0;
+  border-top: max(1px, calc(1px / var(--s))) solid #ffffff24;
+  vertical-align: top;
+  text-align: right;
+  font-weight: 400;
+}
+
+.versus thead th {
+  padding: 0 0 .7em;
+  border-top: 0;
+  color: #eeddbe99;
+  font-size: .87em;
+  white-space: nowrap;
+}
+
+.versus th:first-child { text-align: left; }
+.versus th + th,
+.versus td { width: 5.6em; padding-left: .6em; }
+
+.versus tbody th {
   position: relative;
   padding-left: 2.3em;
-  text-wrap: pretty;
+  color: var(--cream);
+  font: 500 1.1em/1.3 var(--sans);
 }
 
-.points li::before {
+.versus tbody th::before {
   content: "";
   position: absolute;
   left: 0;
-  top: .02em;
-  width: 1.5em;
-  height: 1.5em;
+  top: .78em;
+  width: 1.36em;
+  height: 1.36em;
   background: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 7 7' shape-rendering='crispEdges'><rect x='2' y='0' width='1' height='1' fill='%23f08c2c'/><rect x='3' y='0' width='1' height='1' fill='%23f6e7cc'/><rect x='4' y='0' width='1' height='1' fill='%23f08c2c'/><rect x='3' y='1' width='1' height='1' fill='%23f6e7cc'/><rect x='0' y='2' width='1' height='1' fill='%23f08c2c'/><rect x='2' y='2' width='1' height='1' fill='%23f08c2c'/><rect x='3' y='2' width='1' height='1' fill='%23f6e7cc'/><rect x='4' y='2' width='1' height='1' fill='%23f08c2c'/><rect x='6' y='2' width='1' height='1' fill='%23f08c2c'/><rect x='0' y='3' width='1' height='1' fill='%23f6e7cc'/><rect x='1' y='3' width='1' height='1' fill='%23f6e7cc'/><rect x='2' y='3' width='1' height='1' fill='%23f6e7cc'/><rect x='3' y='3' width='1' height='1' fill='%23f6e7cc'/><rect x='4' y='3' width='1' height='1' fill='%23f6e7cc'/><rect x='5' y='3' width='1' height='1' fill='%23f6e7cc'/><rect x='6' y='3' width='1' height='1' fill='%23f6e7cc'/><rect x='0' y='4' width='1' height='1' fill='%23f08c2c'/><rect x='2' y='4' width='1' height='1' fill='%23f08c2c'/><rect x='3' y='4' width='1' height='1' fill='%23f6e7cc'/><rect x='4' y='4' width='1' height='1' fill='%23f08c2c'/><rect x='6' y='4' width='1' height='1' fill='%23f08c2c'/><rect x='3' y='5' width='1' height='1' fill='%23f6e7cc'/><rect x='2' y='6' width='1' height='1' fill='%23f08c2c'/><rect x='3' y='6' width='1' height='1' fill='%23f6e7cc'/><rect x='4' y='6' width='1' height='1' fill='%23f08c2c'/></svg>") center / contain no-repeat;
   image-rendering: pixelated;
 }
 
-.points strong {
+.versus small {
   display: block;
-  margin-bottom: .3em;
-  color: var(--cream);
-  font: 500 1.15em/1.3 var(--sans);
-  text-wrap: balance;
+  margin-top: .25em;
+  color: #eeddbe99;
+  font: 400 .79em/1.4 var(--sans);
+  text-wrap: pretty;
 }
 
-.writeup .notes { margin-top: 1.2em; color: #eeddbe99; font-size: .87em; line-height: 1.45; }
-.points + .notes {
-  margin-top: 2.2em;
-  padding-top: 1.8em;
-  border-top: max(1px, calc(1px / var(--s))) solid #ffffff24;
+.versus td {
+  color: #eeddbe99;
+  font: 500 1.05em/1.36 var(--mono);
+  white-space: nowrap;
 }
+
+.versus .best { color: var(--cream); font-weight: 600; }
+
+.writeup .notes { margin-top: 1.2em; color: #eeddbe99; font-size: .87em; line-height: 1.45; }
+.versus + .notes { margin-top: 0; padding-top: 1.6em; border-top: max(1px, calc(1px / var(--s))) solid #ffffff24; }
 
 .writeup .legal { margin-top: 1.2em; color: #eeddbe80; font-size: .8em; line-height: 1.45; }
 
@@ -436,6 +461,8 @@ body {
   .shot::after { display: none; }
 
   .writeup { padding: 28px 22px 32px; animation: none; }
-  .points + .notes { border-top-width: 1px; }
+  .versus th, .versus td, .versus + .notes { border-top-width: 1px; }
+  .versus thead th { border-top-width: 0; }
+  .versus th + th, .versus td { width: 5.2em; }
 
 }
