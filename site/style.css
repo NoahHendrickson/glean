@@ -11,9 +11,8 @@
   --mono: "Cinnabar Mono", ui-monospace, Consolas, monospace;
   --out: cubic-bezier(.23, 1, .32, 1);
 
-  /* The overlay window's fill and edge, from theme.rs */
+  /* The overlay window's fill, from theme.rs */
   --panel: #343434;
-  --panel-border: #444;
 
   /* The page is drawn on a 2560 x 1440 stage, like the Figma frame, and scaled to fit.
      The inline script in index.html sets the same values as plain numbers. */

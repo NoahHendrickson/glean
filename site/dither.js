@@ -20,7 +20,7 @@
   var SRC_COLS = 121, SRC_ROWS = 199, PAD_R = 36, PAD_T = 30;
   var canvas = document.querySelector('canvas.portrait');
   if (!canvas) return;
-  var COLS = SRC_COLS + PAD_R, ROWS = SRC_ROWS + PAD_T, N = COLS * ROWS;
+  var COLS = SRC_COLS + PAD_R, ROWS = SRC_ROWS + PAD_T;
   canvas.width = COLS;
   canvas.height = ROWS;
   // style.css sizes the canvas from these, so the art itself stays where it was
@@ -256,7 +256,7 @@
     if (step >= 0) { gust(step); release(step); }
     for (var y = 0; y < SRC_ROWS; y++) {
       for (var x = 0; x < SRC_COLS; x++) {
-        var i = y * SRC_COLS + x, v = tone[i], g = grain[i], hit = roll[i] === step;
+        var i = y * SRC_COLS + x, v = tone[i], g = grain[i], hit = step >= 0 && roll[i] === step;
         if (!bare[i] || away[i] > step) continue;
         if (hit) { v += .12; g = hash(i + step * 7919); }
         var c = colourOf(i, x, y, v, g);
@@ -274,8 +274,10 @@
     prepare(src);
     draw(-1);
     if (reduce) return;
-    var start = performance.now(), last = -1;
+    // Count from the first frame's own timestamp, so the first step is never negative
+    var start = null, last = -1;
     function tick(now) {
+      if (start === null) start = now;
       var step = Math.floor((now - start) / 80);
       if (step !== last) { last = step; draw(step); }
       requestAnimationFrame(tick);
