@@ -1,0 +1,166 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, sans-serif;
+  background: #0b0d0c;
+  color: #f7f9f8;
+}
+
+body {
+  max-width: 1200px;
+  min-height: 100svh;
+  margin: auto;
+  padding-inline: 6%;
+  display: grid;
+  grid-template-rows: auto 1fr;
+}
+
+header, .brand, a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+header {
+  justify-content: space-between;
+  padding-block: 32px;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.brand {
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+
+a {
+  width: fit-content;
+  color: #c1c7c3;
+  text-decoration: none;
+}
+
+a:hover {
+  color: white;
+}
+
+a:focus-visible {
+  outline: 3px solid #7fdca5;
+  outline-offset: 5px;
+}
+
+svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+main {
+  display: grid;
+  grid-template-columns: 40% 54%;
+  gap: 6%;
+  align-items: center;
+  padding-block: 48px max(80px, 10vh);
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(3rem, 5.9vw, 5rem);
+  line-height: 1.02;
+  letter-spacing: -0.028em;
+}
+
+h1 span {
+  color: #32c473;
+}
+
+p {
+  max-width: 38ch;
+  margin: 24px 0 36px;
+  color: #b5bcb8;
+  font-size: clamp(1rem, 1.4vw, 1.1875rem);
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+kbd {
+  padding: 1px 5px;
+  border: 1px solid #424744;
+  border-radius: 5px;
+  background: #212522;
+  font: 500 0.8em system-ui, sans-serif;
+  color: #e7ebe8;
+}
+
+.download {
+  padding: 17px 24px;
+  gap: 12px;
+  border-radius: 10px;
+  background: #32c473;
+  color: #051c10;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.download:hover {
+  background: #50d98e;
+  color: #051c10;
+}
+
+small {
+  display: block;
+  margin-top: 14px;
+  color: #989f9b;
+}
+
+.preview {
+  position: relative;
+  border-radius: 12px;
+  cursor: zoom-in;
+}
+
+.preview::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -15% -6%;
+  background: radial-gradient(#448d63 0.8px, transparent 1px) center / 16px 16px, #153823;
+  mask-image: radial-gradient(ellipse, black 30%, transparent 72%);
+}
+
+.preview img {
+  width: 100%;
+  height: auto;
+  border-radius: inherit;
+  box-shadow: 0 24px 64px #0008;
+}
+
+@media (max-width: 860px) {
+  header {
+    padding-block: 20px;
+  }
+
+  main {
+    grid-template-columns: 1fr;
+    gap: 48px;
+    justify-items: center;
+    text-align: center;
+    padding-block: 44px;
+  }
+
+  h1 {
+    font-size: clamp(2.75rem, 12vw, 4rem);
+  }
+
+  .download {
+    margin: auto;
+    padding-inline: 16px;
+    font-size: 16px;
+  }
+
+  .preview {
+    max-width: 640px;
+  }
+}
