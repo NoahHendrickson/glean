@@ -1613,7 +1613,7 @@ mod tests {
     use super::super::test_release as release;
     use crate::max_bitrate::Running;
     use crate::update::CheckOutcome;
-    use super::super::view::MENU_DIVIDER_H;
+    use super::super::view::{MENU_DIVIDER_H, Mark};
 
     fn panel(cfg: Config) -> Panel {
         let mut p = Panel::new(super::super::test_model(cfg), (920.0, 944.0));
@@ -2401,6 +2401,51 @@ mod tests {
                 assert_eq!(labels(&p).len(), 6);
             }
         }
+    }
+
+    #[test]
+    fn the_settings_menu_keeps_its_width_and_its_actions_start_at_the_edge() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        p.activate(Id::Select(Select::Menu));
+        p.relayout(&text);
+        let list = |p: &Panel| p.items.iter().find(|i| matches!(i.kind, Kind::Popover { .. })).unwrap().rect;
+        let tips = |p: &Panel| {
+            let tip = |i: &Item| match &i.kind {
+                Kind::MenuTip { row, lines } => Some((*row, lines.join(" "), i.rect)),
+                _ => None,
+            };
+            p.items.iter().filter_map(tip).collect::<Vec<_>>()
+        };
+        // Only the checkbox row has a column before its label.
+        let marks: Vec<Mark> = p.items.iter().filter_map(|i| if let Kind::MenuRow { mark, .. } = &i.kind { Some(*mark) } else { None }).collect();
+        assert_eq!(marks, [Mark::Checkbox(false), Mark::NoColumn, Mark::NoColumn]);
+        // Short details fit: nothing is cut, so nothing is repeated.
+        let short = list(&p);
+        assert!(short.w <= 380.0, "{short:?}");
+        assert_eq!(tips(&p), []);
+        // A long reason doesn't widen the menu past the widest button; it
+        // is whole in a box as wide as the list, under it.
+        let reason = "the update feed points somewhere other than Reverie's GitHub releases";
+        let mut m = p.model.clone();
+        m.update.finish_check(Err(reason.into()));
+        p.set_model(m);
+        p.relayout(&text);
+        let long = list(&p);
+        assert_eq!(long.w, 380.0);
+        assert_eq!(long.right(), short.right());
+        let tips = tips(&p);
+        assert_eq!(tips.len(), 1);
+        let (row, said, tip) = &tips[0];
+        assert_eq!((*row, said.as_str()), (2, format!("Couldn't check: {reason}").as_str()));
+        assert_eq!((tip.x, tip.w), (long.x, long.w));
+        assert!(tip.y >= long.bottom(), "{tip:?} under {long:?}");
+        // A pick-one list keeps the column for every row.
+        p.activate(Id::Select(Select::Codec));
+        p.relayout(&text);
+        let marks: Vec<Mark> = p.items.iter().filter_map(|i| if let Kind::MenuRow { mark, .. } = &i.kind { Some(*mark) } else { None }).collect();
+        assert!(marks.contains(&Mark::Check) && marks.iter().all(|m| matches!(m, Mark::Check | Mark::None)), "{marks:?}");
     }
 
     #[test]

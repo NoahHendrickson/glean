@@ -28,9 +28,10 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_METRICS,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteFontCollection1, IDWriteTextFormat,
@@ -80,6 +81,9 @@ pub struct Text {
     /// Tabular figures, applied to every layout so clocks, sizes and
     /// counts keep their width as they change.
     typography: Option<IDWriteTypography>,
+    /// How far the middle of a capital sits below the middle of its line,
+    /// in ems; text is drawn this much higher (see `cap_drop`).
+    cap_drop: f32,
 }
 
 impl Text {
@@ -128,7 +132,49 @@ impl Text {
             let feature = DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 };
             unsafe { t.AddFontFeature(feature) }.is_ok()
         });
-        Ok(Self { factory, formats, typography })
+        let mut text = Self { factory, formats, typography, cap_drop: 0.0 };
+        text.cap_drop = text.cap_drop(&family, collection).unwrap_or(0.0);
+        Ok(text)
+    }
+
+    /// How far the middle of a capital sits below the middle of its line,
+    /// in ems. A format centres the line, ascent to descent, in its
+    /// rectangle, and DirectWrite takes the embedded font's tall Windows
+    /// ascent, so a label would sit about 1 DIP low in its button.
+    /// `Target::text` lifts text by this, which centres its capitals. The
+    /// weights share their metrics, so one measurement serves every font.
+    fn cap_drop(&self, family: &HSTRING, collection: Option<IDWriteFontCollection>) -> Option<f32> {
+        let layout = self.layout("H", Font::Body, Align::Leading, 100.0, 100.0)?;
+        let (mut line, mut lines) = ([DWRITE_LINE_METRICS::default()], 0u32);
+        let mut m = DWRITE_FONT_METRICS::default();
+        unsafe {
+            layout.GetLineMetrics(Some(&mut line), &mut lines).ok()?;
+            let collection = match collection {
+                Some(c) => c,
+                None => {
+                    let mut system = None;
+                    self.factory.GetSystemFontCollection(&mut system, false).ok()?;
+                    system?
+                }
+            };
+            let (mut index, mut exists) = (0u32, BOOL(0));
+            collection.FindFamilyName(family, &mut index, &mut exists).ok()?;
+            if !exists.as_bool() {
+                return None;
+            }
+            let weight = dwrite_weight(Font::Body.weight());
+            let font = collection
+                .GetFontFamily(index)
+                .ok()?
+                .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)
+                .ok()?;
+            font.GetMetrics(&mut m);
+        }
+        if m.designUnitsPerEm == 0 {
+            return None;
+        }
+        let cap = f32::from(m.capHeight) / f32::from(m.designUnitsPerEm);
+        Some((line[0].baseline - line[0].height / 2.0) / Font::Body.size() - cap / 2.0)
     }
 
     /// A one-line layout of `s` in a `w` x `h` box.
@@ -240,7 +286,7 @@ fn has_family(factory: &IDWriteFactory, name: &str) -> bool {
     collection.is_some_and(|c| collection_has(&c, name))
 }
 
-/// Every format draws one line, vertically centred in its rectangle, and
+/// Every format draws one line, its line box centred in its rectangle, and
 /// ends in an ellipsis when it doesn't fit. Failures here only cost
 /// cosmetics, so they are ignored.
 fn configure_format(factory: &IDWriteFactory, format: &IDWriteTextFormat, align: Align) {
@@ -661,7 +707,8 @@ impl Target {
                 let _ = layout.SetUnderline(true, all);
             }
         }
-        unsafe { self.rt.DrawTextLayout(pt!(r.x, r.y), &layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+        let y = r.y - text.cap_drop * font.size();
+        unsafe { self.rt.DrawTextLayout(pt!(r.x, y), &layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP) };
     }
 
     /// Draws `bitmap` to cover `r` (cropping to keep its aspect ratio),

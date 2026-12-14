@@ -88,6 +88,12 @@ pub enum Kind {
     Tooltip {
         lines: Vec<String>,
     },
+    /// The whole of a dropdown row's detail that was cut short, under the
+    /// list, drawn only while that row is highlighted.
+    MenuTip {
+        row: usize,
+        lines: Vec<String>,
+    },
     Button {
         label: String,
         label_w: f32,
@@ -170,11 +176,22 @@ pub enum Kind {
 /// What a dropdown row shows in its 16 DIP column before the label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
+    /// Nothing, with the column kept: the other values of a pick-one list.
     None,
+    /// No column: an action in the settings menu, its label at the row's
+    /// edge.
+    NoColumn,
     /// The chosen value of a pick-one list.
     Check,
     /// An on/off setting in the settings menu, on or off.
     Checkbox(bool),
+}
+
+impl Mark {
+    /// Where the row's label starts, from the row's left edge.
+    fn lead(self) -> f32 {
+        MENU_ROW_INSET + if self == Mark::NoColumn { 0.0 } else { ICON + MENU_CHECK_GAP }
+    }
 }
 
 /// Collects items, applying the current scroll offset and viewport.
@@ -252,10 +269,14 @@ const CARD_OVERLAY_INSET: f32 = 6.0;
 
 /// The header (logo, status, close) and its bottom hairline.
 const HEADER_H: f32 = 64.0;
-/// The logo in the header: the mark beside the wordmark, both scaled by
-/// the same factor from the design, so the mark is 16 tall (as the old
-/// logo was) and the word and the gap keep the design's proportions.
+/// The logo in the header: the mark, 16 tall, and the wordmark after it.
+/// The word is smaller and further from the mark than in the design's
+/// lockup, which is drawn for large sizes: beside the panel's 14 DIP text
+/// a word as tall as the mark shouted. Its capitals are 12 tall, centred
+/// on the mark, 10 after it.
 const LOGO_H: f32 = 16.0;
+const WORD_CAP_H: f32 = 12.0;
+const LOGO_GAP: f32 = 10.0;
 /// The top of the header's buttons, and where the feedback form starts:
 /// 4 DIPs under the bug button.
 const HEADER_BUTTON_Y: f32 = HEADER_H / 2.0 - 16.0;
@@ -302,7 +323,9 @@ const DROPDOWN_MAX_W: f32 = 380.0;
 const CHEVRON_SPACE: f32 = 8.0 + ICON + 8.0;
 /// Dropdown lists (Clipster's `.menu`): 4 padding, 28-high rows with 8
 /// padding, a 16 DIP check column, and at least 168 wide. A list with
-/// details is widened to fit its widest row, 24 between label and detail.
+/// details is widened to fit its widest row, 24 between label and detail,
+/// but no wider than the widest button (`DROPDOWN_MAX_W`): a longer detail
+/// is cut short there and shown whole under the list (`MenuTip`).
 const MENU_PAD: f32 = 4.0;
 const MENU_ROW_H: f32 = 28.0;
 const MENU_ROW_INSET: f32 = 8.0;
@@ -496,26 +519,38 @@ impl Panel {
         b.dropdown_rows = Some(rows);
         let first = d.first.min(n.saturating_sub(rows));
 
+        // The settings menu's rows without a checkbox are actions, with no
+        // column before the label.
+        let mark = |i: usize, c: &super::panel::Choice| match c.checkbox {
+            Some(on) => Mark::Checkbox(on),
+            None if d.select == Select::Menu => Mark::NoColumn,
+            None if Some(i) == selected => Mark::Check,
+            None => Mark::None,
+        };
         // As wide as the button, or as the widest row with a detail (rows
-        // without one ellipsise, as long device names do), within the panel.
+        // without one ellipsise, as long device names do), up to the widest
+        // button and within the panel. Each row's width with its detail
+        // whole, for that and for `MenuTip`.
         let measured: Vec<f32> = choices.iter().map(|c| text.measure(&c.label, Font::Body)).collect();
-        let lead = MENU_ROW_INSET + ICON + MENU_CHECK_GAP;
-        let widest = choices
+        let whole: Vec<Option<f32>> = choices
             .iter()
             .zip(&measured)
-            .filter_map(|(c, lw)| {
+            .enumerate()
+            .map(|(i, (c, lw))| {
                 let dw = text.measure(c.detail.as_deref()?, Font::Caption);
                 // The label is drawn 1 wider than measured; see `MenuRow`.
-                Some(2.0 * MENU_PAD + lead + lw + 1.0 + MENU_DETAIL_GAP + dw + MENU_ROW_INSET)
+                Some(2.0 * MENU_PAD + mark(i, c).lead() + lw + 1.0 + MENU_DETAIL_GAP + dw + MENU_ROW_INSET)
             })
-            .fold(anchor.w.max(MENU_MIN_W), f32::max);
+            .collect();
+        let widest = whole.iter().flatten().copied().fold(anchor.w.max(MENU_MIN_W), f32::max);
         // Left-aligned with the button, or right-aligned when that would
         // run past the panel (the settings menu, under the gear).
-        let list_w = widest.min(w - 2.0 * GRID);
+        let list_w = widest.min(DROPDOWN_MAX_W.max(anchor.w)).min(w - 2.0 * GRID);
         let x = if anchor.x + list_w <= w - GRID { anchor.x } else { (anchor.right() - list_w).max(GRID) };
 
         let r = Rect::new(x, top.max(GRID), list_w, list_h(rows));
         b.push(r, None, true, Kind::Popover { scroll: (first, rows, n) });
+        let mut tips = Vec::new();
         for (i, (c, label_w)) in choices.into_iter().zip(measured).enumerate().skip(first).take(rows) {
             let past_divider = if divider.is_some_and(|at| i > at) { MENU_DIVIDER_H } else { 0.0 };
             let y = r.y + MENU_PAD + (i - first) as f32 * MENU_ROW_H + past_divider;
@@ -525,12 +560,22 @@ impl Panel {
                 let line_y = row.bottom() + ((MENU_DIVIDER_H - 1.0) / 2.0).floor();
                 b.fill(Rect { y: line_y, h: 1.0, ..row }, 0.0, HAIRLINE);
             }
-            let mark = match c.checkbox {
-                Some(on) => Mark::Checkbox(on),
-                None if Some(i) == selected => Mark::Check,
-                None => Mark::None,
-            };
+            let mark = mark(i, &c);
+            // A detail that doesn't fit: whole, wrapped, in a box as wide as
+            // the list under it (above it when there is no room below).
+            let tip = c.detail.as_deref().filter(|_| whole[i].is_some_and(|ww| ww > r.w + 0.5)).map(|detail| {
+                let lines = super::textwrap::lines(text, detail, Font::Caption, r.w - 2.0 * TOOLTIP_INSET_X);
+                let th = LINE_H * lines.len() as f32 + 2.0 * TOOLTIP_INSET_Y;
+                let below = r.bottom() + MENU_GAP;
+                let y = if below + th <= h - GRID { below } else { r.y - MENU_GAP - th };
+                (Rect::new(r.x, y.max(GRID), r.w, th), Kind::MenuTip { row: i, lines })
+            });
             b.push(row, Some(Id::Choice(d.select, i)), c.enabled, Kind::MenuRow { label: c.label, label_w, detail: c.detail, mark });
+            tips.extend(tip);
+        }
+        // After the rows, so over them.
+        for (rect, kind) in tips {
+            b.push(rect, None, true, kind);
         }
     }
 
@@ -539,16 +584,14 @@ impl Panel {
     fn build_header(&self, b: &mut Builder, text: &Text) -> f32 {
         let (w, _) = self.size;
         let mid = HEADER_H / 2.0;
-        // The mark's bottom edge and the word's baseline share a whole DIP,
-        // so the flat bottoms stay crisp at 125% and 150% too.
+        // The mark's bottom edge and the word's baseline and cap line are
+        // each on a whole DIP, so the flat edges stay crisp at 150% too.
         let [mark_w, mark_h] = Icon::Logo.view_box();
         let [word_w, word_h] = Icon::Wordmark.view_box();
-        let k = LOGO_H / mark_h;
-        let base = mid + LOGO_H / 2.0;
-        let mark = Rect::new(PAD, base - LOGO_H, mark_w * k, LOGO_H);
+        let mark = Rect::new(PAD, mid - LOGO_H / 2.0, mark_w * LOGO_H / mark_h, LOGO_H);
         b.push(mark, None, true, Kind::Glyph { icon: Icon::Logo, color: TEXT });
-        let word_x = mark.right() + crate::icons::LOCKUP_GAP * k;
-        let name = Rect::new(word_x, base - crate::icons::WORDMARK_BASELINE * k, word_w * k, word_h * k);
+        let k = WORD_CAP_H / crate::icons::WORDMARK_BASELINE;
+        let name = Rect::new(mark.right() + LOGO_GAP, mid - WORD_CAP_H / 2.0, word_w * k, word_h * k);
 
         // The close button's icon lines up with content at PAD.
         let close = Rect::new(w - PAD + GRID - CONTROL_H, HEADER_BUTTON_Y, CONTROL_H, CONTROL_H);
@@ -1199,14 +1242,11 @@ impl Panel {
                 let inner = Rect { x: r.x + BUTTON_INSET, w: (r.w - 2.0 * BUTTON_INSET).max(0.0), ..r };
                 t.text(text, value, inner, Font::Control, Align::Leading, TEXT.fade(k));
             }
-            Kind::Tooltip { lines } => {
-                t.drop_shadow(r, RADIUS, &TOOLTIP_SHADOW);
-                t.halo(r, RADIUS);
-                t.fill_round(r, RADIUS, FLOAT);
-                t.border(r, RADIUS, HAIRLINE);
-                for (i, line) in lines.iter().enumerate() {
-                    let lr = Rect::new(r.x + TOOLTIP_INSET_X, r.y + TOOLTIP_INSET_Y + LINE_H * i as f32, r.w - 2.0 * TOOLTIP_INSET_X, LINE_H);
-                    t.text(text, line, lr, Font::Caption, Align::Leading, if i == 0 { TEXT } else { TEXT_SECONDARY });
+            Kind::Tooltip { lines } => paint_tooltip(t, text, r, lines, TEXT_SECONDARY),
+            // Read now, like the row's highlight: see `MenuRow`.
+            Kind::MenuTip { row, lines } => {
+                if self.dropdown.is_some_and(|d| d.highlight == *row) {
+                    paint_tooltip(t, text, r, lines, TEXT);
                 }
             }
             Kind::Button { label, label_w, hint, style, dot, icon } => {
@@ -1359,11 +1399,11 @@ impl Panel {
                 }
                 let check = Rect::new(r.x + MENU_ROW_INSET, r.center_y() - ICON / 2.0, ICON, ICON);
                 match mark {
-                    Mark::None => {}
+                    Mark::None | Mark::NoColumn => {}
                     Mark::Check => paint_icon(t, Icon::Check, check, ACCENT_TEXT),
                     Mark::Checkbox(on) => checkbox(t, check, *on, highlighted, s),
                 }
-                let lx = check.right() + MENU_CHECK_GAP;
+                let lx = r.x + mark.lead();
                 let end = r.right() - MENU_ROW_INSET;
                 let Some(detail) = detail else {
                     t.text(text, label, Rect { x: lx, w: (end - lx).max(0.0), ..r }, Font::Body, Align::Leading, fg);
@@ -1433,6 +1473,19 @@ fn raised(t: &Target, r: Rect, radius: f32, fill: Color, border: Color, k: f32) 
     }
     t.fill_round(r, radius, fill);
     t.border(r, radius, border);
+}
+
+/// A tooltip's box and lines: the first in primary text, the others in
+/// `rest`.
+fn paint_tooltip(t: &Target, text: &Text, r: Rect, lines: &[String], rest: Color) {
+    t.drop_shadow(r, RADIUS, &TOOLTIP_SHADOW);
+    t.halo(r, RADIUS);
+    t.fill_round(r, RADIUS, FLOAT);
+    t.border(r, RADIUS, HAIRLINE);
+    for (i, line) in lines.iter().enumerate() {
+        let lr = Rect::new(r.x + TOOLTIP_INSET_X, r.y + TOOLTIP_INSET_Y + LINE_H * i as f32, r.w - 2.0 * TOOLTIP_INSET_X, LINE_H);
+        t.text(text, line, lr, Font::Caption, Align::Leading, if i == 0 { TEXT } else { rest });
+    }
 }
 
 /// A 16 DIP checkbox: an empty box with a well and a border when off,

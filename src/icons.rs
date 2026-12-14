@@ -49,10 +49,9 @@ pub enum Icon {
     Wordmark,
 }
 
-/// The wordmark's baseline (the bottom of its "R"), in its box.
+/// The wordmark's baseline (the bottom of its "R"), in its box. Its
+/// capitals reach the top of the box.
 pub const WORDMARK_BASELINE: f32 = 50.4718;
-/// The design's gap between the mark and the word, in the same units.
-pub const LOCKUP_GAP: f32 = 24.0;
 
 impl Icon {
     pub const ALL: [Icon; 14] = [
