@@ -69,11 +69,16 @@ body {
 
 /* Copy column */
 
+/* On big screens the copy is drawn smaller than the portrait and panel: --c is 1
+   up to a 1440-wide window (s = .5625) and eases to .8 by about 1800 wide (s = .7).
+   The copy's own offsets are divided by --c because zoom scales them too. */
 .copy {
+  --c: clamp(.8, calc(1.818 - 1.4545 * var(--s)), 1);
+  zoom: var(--c);
   position: absolute;
-  left: 1000px;
-  top: 332px;
-  bottom: 134px;
+  left: calc(1040px / var(--c));
+  top: calc(332px / var(--c));
+  bottom: calc(134px / var(--c));
   width: 760px;
   display: flex;
   flex-direction: column;
@@ -162,7 +167,7 @@ body {
   display: grid;
   gap: 6px;
   white-space: nowrap;
-  font: 400 clamp(20px, calc(13px / var(--s)), 28px)/1.35 var(--sans);
+  font: 400 clamp(20px, calc(13px / var(--s) / var(--c)), 28px)/1.35 var(--sans);
   color: #eeddbecc;
 }
 
@@ -180,7 +185,7 @@ body {
   margin: auto 0 0;
   max-width: 689px;
   padding-top: 32px;
-  font: 400 clamp(24px, calc(14px / var(--s)), 30px)/1.32 var(--sans);
+  font: 400 clamp(24px, calc(14px / var(--s) / var(--c)), 30px)/1.32 var(--sans);
 }
 
 .epigraph blockquote { margin: 0; }
@@ -259,7 +264,7 @@ body {
     flex-direction: column;
   }
 
-  .copy { display: contents; }
+  .copy { display: contents; zoom: 1; --c: 1; }
 
   .copy > *, .portrait, .shot { position: static; }
 
