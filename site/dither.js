@@ -34,14 +34,16 @@
   //   half:   the blue half-light (and the blue specks)
   //   blues:  how many of the specks are that blue (the rest: one green, one purple, one cream)
   //   cream:  where the cream checker starts in the light band (0 to 1) and how fast it fills
-  //   faceCream: how far the face holds the cream back (1: none on the face itself)
+  //   faceCream: the same pair on the face
+  //   rim:    on the face, cream only left of this range across the art (full left of the
+  //           first value, none right of the second): the lit left edge keeps its highlight
   //   calm:   how much of the face (0 to 1) is kept clear of the white, green and purple specks
   //   SHADOW, MID, LIGHT: the tone bands
   var LOOKS = {
-    0: { half: '#0f4596', blues: 3, cream: [.45, 1.1], faceCream: 0, calm: 0, SHADOW: .3, MID: .45, LIGHT: .6 },
-    1: { half: '#3d80de', blues: 6, cream: [.8, .75], faceCream: 1, calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 },
-    2: { half: '#4f8ee6', blues: 6, cream: [.8, .75], faceCream: 1, calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 },
-    3: { half: '#1a50a8', blues: 6, cream: [.8, .75], faceCream: 1, calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 }
+    0: { half: '#0f4596', blues: 3, cream: [.45, 1.1], faceCream: [.45, 1.1], rim: [1, 2], calm: 0, SHADOW: .3, MID: .45, LIGHT: .6 },
+    1: { half: '#3d80de', blues: 6, cream: [.8, .75], faceCream: [.45, 1.1], rim: [.5, .55], calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 },
+    2: { half: '#4f8ee6', blues: 6, cream: [.8, .75], faceCream: [.45, 1.1], rim: [.5, .55], calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 },
+    3: { half: '#1a50a8', blues: 6, cream: [.8, .75], faceCream: [.45, 1.1], rim: [.5, .55], calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 }
   };
   var look = LOOKS[(/[?&]dither=(\d)/.exec(location.search) || [])[1]] || LOOKS[1];
 
@@ -191,8 +193,11 @@
     if (v < LIGHT) return g < .08 ? specks[pick[i]] : ramp[1];
     var u = Math.min(1, (v - LIGHT) / (1 - LIGHT));
     if (g > .96 && hush[i] < .5) return specks[pick[i]];
-    var c0 = look.cream[0] + (1 - look.cream[0]) * hush[i] * look.faceCream;
-    return u > c0 && BAYER[(y & 1) * 2 + (x & 1)] * .8 + g * .2 < (u - c0) * look.cream[1] ? ramp[3] : ramp[2];
+    var h = hush[i], c0 = look.cream[0] + (look.faceCream[0] - look.cream[0]) * h;
+    var gain = look.cream[1] + (look.faceCream[1] - look.cream[1]) * h;
+    // On the face the cream keeps to its lit left edge; the rest of the face stays orange
+    if (h > 0) u *= 1 - h + h * Math.min(1, Math.max(0, (look.rim[1] - x / SRC_COLS) / (look.rim[1] - look.rim[0])));
+    return u > c0 && BAYER[(y & 1) * 2 + (x & 1)] * .8 + g * .2 < (u - c0) * gain ? ramp[3] : ramp[2];
   }
 
   // Wind: exactly diagonal, one cell right for one cell up, so everything stays on the grid
