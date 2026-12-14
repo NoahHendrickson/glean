@@ -423,44 +423,24 @@ pub fn write_clip<W: Write>(
     snapshotted: impl FnOnce(),
     mut create: impl FnMut() -> Result<W>,
 ) -> Result<(W, Option<TickSpan>)> {
-    let mut snapshotted = Some(snapshotted);
-    // Where the first snapshot ended, and where its file would stop
-    // showing video; set once it is taken.
-    let mut end: Option<ClipEnd> = None;
-    let mut presented_end: Option<i64> = None;
-    for _ in 0..3 {
-        let first = snapshotted.is_some();
-        let (source, params) = {
-            let buffer = buffer.lock().unwrap();
-            let source = if first {
-                Some(buffer.clip(duration))
-            } else {
-                end.as_ref().and_then(|end| buffer.clip_until(duration, end))
-            };
-            (source, video())
-        };
-        let params = params.context("nothing recorded yet")?;
-        let lost = "the replay buffer overwrote or cleared the clip while it was being read";
-        // An empty first snapshot (the buffer was just cleared, by a pause
-        // say) has nothing to save; a retry with none of the first
-        // snapshot's video left has lost it.
-        let Some((source, span)) = source.and_then(|s| s.video_span().map(|span| (s, span))) else {
-            if first {
-                bail!("nothing recorded yet");
-            }
-            bail!(lost);
-        };
-        // A retry whose first keyframe left starts where the first
-        // snapshot's file would already have stopped showing video: it
-        // would hold only silent picture that file never showed.
-        if presented_end.is_some_and(|end| span.start >= end) {
-            bail!(lost);
-        }
-        if let Some(snapshotted) = snapshotted.take() {
-            end = source.end();
-            presented_end = source.presented_end(audio);
-            snapshotted();
-        }
+    let lost = "the replay buffer overwrote or cleared the clip while it was being read";
+    let (mut source, params) = {
+        let buffer = buffer.lock().unwrap();
+        (buffer.clip(duration), video())
+    };
+    let mut params = params.context("nothing recorded yet")?;
+    // Where the first snapshot's file would stop showing video; none for
+    // an empty snapshot (the buffer was just cleared, by a pause say),
+    // which has nothing to save.
+    let Some(presented_end) = source.presented_end(audio) else {
+        bail!("nothing recorded yet");
+    };
+    // Where the first snapshot ended, to take it again.
+    let end = source.end();
+    snapshotted();
+    let mut tries = 0;
+    loop {
+        tries += 1;
         let mut out = create()?;
         let Err(e) = source.write_mp4(&mut out, &params, audio, times) else {
             return Ok((out, source.video_span()));
@@ -468,13 +448,28 @@ pub fn write_clip<W: Write>(
         match e.downcast_ref::<ReadError>() {
             Some(ReadError::Overwritten) => {
                 log::warn!("replay buffer: the clip's oldest packets were overwritten while reading; reading again");
+                if tries == 3 {
+                    bail!("the replay buffer kept overwriting the clip while it was being read");
+                }
             }
             // The ring is marked failed; the next packet moves to RAM.
             Some(ReadError::Io(e)) => bail!("reading the replay buffer file failed: {e}"),
             None => return Err(e),
         }
+        let (left, now) = {
+            let buffer = buffer.lock().unwrap();
+            (end.as_ref().and_then(|end| buffer.clip_until(duration, end)), video())
+        };
+        params = now.context("nothing recorded yet")?;
+        // Lost if none of the first snapshot's video is left, or if what
+        // is left starts where that snapshot's file would already have
+        // stopped showing video: it would hold only silent picture that
+        // file never showed.
+        source = match left {
+            Some(left) if left.video_span().is_some_and(|v| v.start < presented_end) => left,
+            _ => bail!(lost),
+        };
     }
-    bail!("the replay buffer kept overwriting the clip while it was being read")
 }
 
 #[cfg(test)]
