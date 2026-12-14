@@ -114,6 +114,12 @@ impl Panel {
         }
     }
 
+    /// The pointer is over this part of the form, as last built.
+    pub(super) fn over_form(&self, part: Part) -> bool {
+        let rect = self.items.iter().find(|i| i.id == Some(Id::Form(part))).map(|i| i.rect);
+        rect.zip(self.pointer).is_some_and(|(r, (x, y))| r.contains(x, y))
+    }
+
     /// The text's top left on screen.
     fn text_origin(&self) -> Option<(f32, f32)> {
         let r = self.items.iter().find(|i| i.id == Some(Id::Form(Part::Text)))?.rect;

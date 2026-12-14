@@ -547,6 +547,37 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_scrolls_the_text_box_only_over_it() {
+        let (mut p, text) = panel();
+        p.tab = super::super::panel::Tab::Settings;
+        p.relayout(&text);
+        let behind = p.scroll;
+        open(&mut p, &text);
+        p.form_paste(&"a line\n".repeat(30));
+        p.relayout(&text);
+        let first = p.feedback.text.first();
+        assert!(first > 0, "the end of the text is in view");
+        // Over the form's title, and outside the form: nothing moves.
+        let form = p.items.iter().find(|i| matches!(i.kind, Kind::Popover { .. })).unwrap().rect;
+        let (w, h) = p.size;
+        for (x, y) in [(form.x + 20.0, form.y + 10.0), (8.0, h - 8.0), (w - 8.0, h - 8.0)] {
+            p.mouse_move(x, y);
+            // Up would scroll the text box, down the Settings behind.
+            p.wheel(1.0);
+            p.wheel(-1.0);
+            p.relayout(&text);
+            assert_eq!(p.feedback.text.first(), first, "at {x}, {y}");
+            assert_eq!(p.scroll, behind, "at {x}, {y}");
+        }
+        // Over the text box: it scrolls.
+        let r = rect_of(&p, Id::Form(Part::Text));
+        p.mouse_move(r.x + r.w / 2.0, r.center_y());
+        p.wheel(1.0);
+        assert!(p.feedback.text.first() < first);
+        assert_eq!(p.scroll, behind);
+    }
+
+    #[test]
     fn focus_scrolls_the_forms_body_and_not_what_is_behind_it() {
         let (mut p, text) = short_panel();
         p.tab = super::super::panel::Tab::Settings;

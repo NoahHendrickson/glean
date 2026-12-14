@@ -1114,8 +1114,10 @@ impl Panel {
 
     /// `notches` is positive when the wheel turns away from the user.
     pub fn wheel(&mut self, notches: f32) {
+        // With the form open the wheel scrolls what it is over: the body,
+        // or the text box. Nothing behind the form moves.
         if self.feedback.open {
-            if !self.form_wheel(notches, WHEEL_STEP) {
+            if !self.form_wheel(notches, WHEEL_STEP) && self.over_form(Part::Text) {
                 self.feedback.text.wheel(notches);
             }
             return;
