@@ -128,6 +128,9 @@ pub enum Error {
     WinHttp(Step, windows::core::Error),
     /// The redirects ended at an address that isn't HTTPS.
     InsecureRedirect,
+    /// The request's own body is too large for WinHTTP to send: nothing
+    /// went out.
+    RequestTooLarge,
     /// The body is over `max_bytes`: by its Content-Length, or as read.
     TooLarge(Option<u32>),
     /// `deadline` passed while the body was read.
@@ -168,9 +171,14 @@ impl Error {
     /// no connection was made or the TLS handshake failed, the request was
     /// not sent either. Any other failure while sending (a timeout, a
     /// dropped connection) or after it may come after the server had it.
+    ///
+    /// A timeout while sending may also be a slow name lookup or connection,
+    /// before anything went out: WinHTTP reports both the same way, so it
+    /// counts as maybe sent. A wrong "not sent" would invite a duplicate
+    /// report; a wrong "couldn't confirm" only costs a look at the issue list.
     pub fn may_have_reached_server(&self) -> bool {
         match self {
-            Error::NotHttps => false,
+            Error::NotHttps | Error::RequestTooLarge => false,
             Error::WinHttp(Step::Start | Step::Timeouts | Step::Redirects | Step::Connect | Step::Open, _) => false,
             Error::WinHttp(Step::Send, e) => !matches!(
                 win32_code(e),
@@ -187,6 +195,7 @@ impl std::fmt::Display for Error {
             Error::NotHttps => write!(f, "not an HTTPS URL"),
             Error::WinHttp(step, e) => write!(f, "network error while {} ({e})", step.words()),
             Error::InsecureRedirect => write!(f, "the server redirected to a non-HTTPS address"),
+            Error::RequestTooLarge => write!(f, "the request is too large to send"),
             // Fixed words: the size an answer declares is the server's.
             Error::TooLarge(_) => write!(f, "the answer is too large"),
             Error::TooSlow => write!(f, "the answer took too long"),
@@ -251,7 +260,7 @@ pub fn request(method: &str, url: &str, body: Option<(&str, &[u8])>, opts: &Opti
         match body {
             Some((content_type, data)) => {
                 let headers: Vec<u16> = format!("Content-Type: {content_type}\r\n").encode_utf16().collect();
-                let len = u32::try_from(data.len()).map_err(|_| Error::TooLarge(None))?;
+                let len = u32::try_from(data.len()).map_err(|_| Error::RequestTooLarge)?;
                 WinHttpSendRequest(request.0, Some(&headers), Some(data.as_ptr().cast()), len, len, 0)
             }
             None => WinHttpSendRequest(request.0, None, None, 0, 0, 0),
@@ -329,6 +338,8 @@ pub fn get(url: &str, max_bytes: usize, deadline: Duration) -> Result<Vec<u8>> {
         Error::NotHttps => anyhow!("not an HTTPS URL: {url}"),
         Error::WinHttp(step, e) => friendly(e, github_words(step)),
         Error::InsecureRedirect => anyhow!("the server redirected to a non-HTTPS address"),
+        // `get` sends no body.
+        Error::RequestTooLarge => anyhow!("the request is too large to send"),
         Error::TooLarge(Some(len)) => anyhow!("the file is larger than expected ({len} bytes)"),
         Error::TooLarge(None) => anyhow!("the file is larger than expected (over {max_bytes} bytes)"),
         Error::TooSlow => anyhow!("the download took too long"),
@@ -437,6 +448,7 @@ mod tests {
             assert!(!win(step, ERROR_WINHTTP_TIMEOUT).may_have_reached_server(), "{step:?}");
         }
         assert!(!Error::NotHttps.may_have_reached_server());
+        assert!(!Error::RequestTooLarge.may_have_reached_server(), "a body too large to send never left the PC");
         // A timeout or a dropped connection while sending, and anything
         // after, may come after the server had the request.
         assert!(win(Step::Send, ERROR_WINHTTP_TIMEOUT).may_have_reached_server());
