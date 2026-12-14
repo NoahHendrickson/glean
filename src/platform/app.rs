@@ -486,18 +486,20 @@ impl App {
     /// by hand: not while a recording or a clip save runs, and not while
     /// settings that wait for one are pending (they restart capture
     /// anyway). Until then the encoder keeps the maximum the buffer was
-    /// sized for. A new resolution has cleared the buffer already. A
-    /// paused replay stays paused: this restart is glean's doing, not the
-    /// person's.
+    /// sized for. A new resolution has cleared the buffer already.
+    ///
+    /// It also waits while the replay is paused, and follows once it is
+    /// resumed: a new engine starts with the replay on, and one paused
+    /// before its first frame has no video parameters for a recording to
+    /// start with.
     fn follow_capture_size(&mut self) {
         let Some(engine) = &self.engine else { return };
         let Some(size) = engine.encoder_size() else { return };
         self.seen = Some((self.cfg.video.monitor, size));
-        if !self.cfg.max_changed(engine.max_mbps, size) || self.pending.is_some() || self.capture_in_use() {
+        if !self.cfg.max_changed(engine.max_mbps, size) || engine.shared.paused() || self.pending.is_some() || self.capture_in_use() {
             return;
         }
         let (old, new) = (engine.max_mbps, self.cfg.max_mbps(Some(size)));
-        let paused = engine.shared.paused();
         log::info!("capture is {}x{} now, where Auto's maximum bitrate is {new} Mbps (was {old}); restarting capture", size.0, size.1);
         if let Some(e) = self.engine.take() {
             e.stop();
@@ -508,9 +510,6 @@ impl App {
                 // notice stays.
                 if self.notice == replay_fit_notice(&self.cfg, old) {
                     self.notice = replay_fit_notice(&self.cfg, engine.max_mbps);
-                }
-                if paused {
-                    engine.shared.set_paused(true);
                 }
                 self.engine = Some(engine);
             }

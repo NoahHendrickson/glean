@@ -469,8 +469,11 @@ impl Config {
     /// `running_mbps` is the maximum capture runs with, when it runs. It
     /// can differ from what these settings resolve to for `capture`: after
     /// the size changes, an automatic maximum follows only once capture is
-    /// free to restart (`max_changed`). The new settings are compared with
-    /// what runs, not with what would.
+    /// free to restart (`max_changed`, `App::follow_capture_size`). That
+    /// catching up is not this function's business: settings that leave the
+    /// maximum and the rate control as they were never restart capture for
+    /// it (an edit to a hotkey must not). Settings that do change them
+    /// restart capture unless it already runs with what they ask for.
     pub fn needs_capture_restart(&self, new: &Config, running_mbps: Option<u32>, capture: Option<(u32, u32)>) -> bool {
         // The capture threads never read these: hotkeys are registered by
         // the tray, and the clips folder is only used when a file is saved.
@@ -493,8 +496,12 @@ impl Config {
             output: self.output.clone(),
             ..new.clone()
         };
-        let (max, new_max) = (running_mbps.unwrap_or_else(|| self.max_mbps(capture)), new.max_mbps(capture));
-        same_otherwise != *self || max != new_max || self.rate_control_at(max).ok() != new.rate_control_at(new_max).ok()
+        let (old_max, new_max) = (self.max_mbps(capture), new.max_mbps(capture));
+        let wanted = new.rate_control_at(new_max).ok();
+        let changed = old_max != new_max || self.rate_control_at(old_max).ok() != wanted;
+        let running = running_mbps.unwrap_or(old_max);
+        let runs_already = running == new_max && self.rate_control_at(running).ok() == wanted;
+        same_otherwise != *self || (changed && !runs_already)
     }
 
     /// The maximum bitrate in Mbps for a capture of `capture` (width,
@@ -956,15 +963,36 @@ mod tests {
         fixed_120.video.max_mbps = Some(120);
         assert!(fixed.needs_capture_restart(&fixed_120, None, Some((2560, 1440))));
         // Capture still runs at the maximum it started with (400, for a
-        // larger size) while a recording keeps it from following the new
-        // size. Settings are compared with that, not with what Auto would
-        // pick now: a fixed 300 is a change, a fixed 400 is not.
+        // larger size) while a recording or a pause keeps it from following
+        // the new size, where Auto picks 300.
         let mut fixed_400 = Config::default();
         fixed_400.video.max_mbps = Some(400);
-        assert!(auto.needs_capture_restart(&fixed, Some(400), Some((2560, 1440))));
-        assert!(!auto.needs_capture_restart(&fixed_400, Some(400), Some((2560, 1440))));
-        assert!(auto.needs_capture_restart(&auto, Some(400), Some((2560, 1440))));
-        assert!(!auto.needs_capture_restart(&auto, Some(300), Some((2560, 1440))));
+        let mut fixed_200 = Config::default();
+        fixed_200.video.max_mbps = Some(200);
+        let size = Some((2560, 1440));
+        // Settings that leave the maximum alone don't restart capture to
+        // catch up (a hotkey edit must not): following the size does that.
+        assert!(!auto.needs_capture_restart(&auto, Some(400), size));
+        let mut other_hotkey = auto.clone();
+        other_hotkey.hotkeys.save_clip = "F9".into();
+        assert!(!auto.needs_capture_restart(&other_hotkey, Some(400), size));
+        // Nor does a fixed maximum of the number Auto picks now.
+        assert!(!auto.needs_capture_restart(&fixed, Some(400), size));
+        // A fixed maximum of what already runs is in effect as it is.
+        assert!(!auto.needs_capture_restart(&fixed_400, Some(400), size));
+        // Any other maximum is a change.
+        assert!(auto.needs_capture_restart(&fixed_200, Some(400), size));
+        assert!(!auto.needs_capture_restart(&auto, Some(300), size));
+        // The same for the rate control: peak's default average is half the
+        // maximum, so it moves with it.
+        let peak = |max: Option<u32>| {
+            let mut cfg = Config::default();
+            (cfg.video.rate_control, cfg.video.max_mbps) = ("peak".into(), max);
+            cfg
+        };
+        assert!(!peak(None).needs_capture_restart(&peak(None), Some(400), size));
+        assert!(!peak(None).needs_capture_restart(&peak(Some(400)), Some(400), size));
+        assert!(peak(None).needs_capture_restart(&peak(Some(200)), Some(400), size));
         // A new frame rate restarts capture anyway; Auto's maximum moves
         // with it.
         let mut faster = auto.clone();
