@@ -120,14 +120,14 @@ body {
 .download {
   display: inline-flex;
   align-items: center;
-  gap: 16px;
-  height: 80px;
-  padding: 0 32px 0 25px;
-  border: 2.5px solid #ffffff80;
-  border-radius: 15px;
+  gap: 12px;
+  height: 62px;
+  padding: 0 26px 0 20px;
+  border: 2px solid #ffffff80;
+  border-radius: 12px;
   background: var(--cream);
   color: var(--ink);
-  font: 400 35px/1 var(--sans);
+  font: 400 27px/1 var(--sans);
   text-decoration: none;
   white-space: nowrap;
   box-shadow: 0 0 2.5px 2.5px #00000033, 0 16px 32px -20px #06384a00;
@@ -135,7 +135,7 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
-.download svg { width: 28px; height: 28px; flex: none; }
+.download svg { width: 22px; height: 22px; flex: none; }
 
 @media (hover: hover) {
   .download:hover {
@@ -281,29 +281,25 @@ body {
     order: 3;
     margin-top: 32px;
     flex-direction: column;
-    align-items: stretch;
+    align-items: flex-start;
     gap: 18px;
   }
 
   .download {
-    justify-content: center;
-    height: 60px;
-    padding: 0 16px;
-    gap: 12px;
-    border-width: 2px;
-    border-radius: 12px;
-    font-size: clamp(17px, 5.6vw, 21px);
+    height: 48px;
+    padding: 0 20px 0 16px;
+    gap: 10px;
+    border-radius: 10px;
+    font-size: 17px;
   }
 
-  .download svg { width: 22px; height: 22px; }
+  .download svg { width: 18px; height: 18px; }
 
   .meta { font-size: 15px; gap: 4px; white-space: normal; }
 
   @media (min-width: 600px) {
     .lockup { font-size: 52px; line-height: 48px; padding: 12px; gap: 17px; }
     .lockup img { width: 69px; height: 36px; }
-    .get { align-items: flex-start; }
-    .download { padding: 0 30px 0 24px; }
   }
 
   .scene {
