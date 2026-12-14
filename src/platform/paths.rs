@@ -158,7 +158,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("reverie.toml");
-        let utf16: Vec<u8> = "[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // As Notepad saves UTF-16: a byte-order mark, which isn't UTF-8.
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
         std::fs::write(&path, &utf16).unwrap();
         let (cfg, problem) = load_or_create_config(&path).unwrap();
         assert_eq!(cfg, Config::default());

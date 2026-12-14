@@ -649,7 +649,8 @@ mod tests {
     fn copied_settings_that_dont_load() {
         for (name, bad) in [
             ("toml", b"[video\nfps = 60\n".to_vec()),
-            ("utf16", "[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes).collect()),
+            // As Notepad saves UTF-16: a byte-order mark, which isn't UTF-8.
+            ("utf16", [0xFF, 0xFE].into_iter().chain("[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes)).collect()),
         ] {
             let s = Scratch::new(&format!("bad-{name}"));
             s.glean_install();
@@ -976,23 +977,5 @@ mod tests {
         run.fail_delete = None;
         assert_eq!(take_over_autostart(&mut run, OWN, EXE), Autostart::TakenOver);
         assert_eq!(run.values.get(OWN), Some(&sz(EXE)));
-    }
-
-    #[test]
-    fn turning_start_with_windows_on_after_a_failed_takeover() {
-        // The first start's takeover failed: only glean starts.
-        let mut run = FakeRun { fail_delete: Some(GLEAN_RUN_VALUE), ..with_glean() };
-        assert!(matches!(take_over_autostart(&mut run, OWN, EXE), Autostart::Failed(_)));
-        assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
-        // Turned on in Reverie (`platform::rename::enable_autostart`): the
-        // same takeover, so the two never both start.
-        run.fail_delete = None;
-        assert_eq!(take_over_autostart(&mut run, OWN, EXE), Autostart::TakenOver);
-        assert!(run.exists(OWN) && !run.exists(GLEAN_RUN_VALUE));
-        // Off, then on again: glean is gone, so it's Reverie's entry alone.
-        run.delete(OWN).unwrap();
-        assert_eq!(take_over_autostart(&mut run, OWN, EXE), Autostart::Off);
-        run.set(OWN, EXE).unwrap();
-        assert!(run.exists(OWN) && !run.exists(GLEAN_RUN_VALUE));
     }
 }

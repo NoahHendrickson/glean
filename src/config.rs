@@ -633,9 +633,8 @@ mod tests {
 
     #[test]
     fn a_file_that_isnt_utf8_doesnt_load() {
-        let utf16: Vec<u8> = "[video]\nfps = 60\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert!(Config::from_file(&utf16).is_err());
-        assert!(Config::from_file(b"[video]\nfps = 60\xff\n").is_err());
+        // Read as text with the bad byte replaced, this would load.
+        assert!(Config::from_file(b"# caf\xe9\n[video]\nfps = 60\n").is_err());
         assert_eq!(Config::from_file(b"[video]\nfps = 60\n").unwrap().video.fps, 60);
     }
 
