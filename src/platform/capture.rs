@@ -204,13 +204,26 @@ pub fn device_name(monitor: HMONITOR) -> Option<String> {
 /// The monitor's current refresh rate in Hz, or 0 if Windows doesn't say.
 /// Only for the log.
 fn refresh_hz(monitor: HMONITOR) -> u32 {
-    let Some(info) = monitor_info(monitor) else { return 0 };
-    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-    if !unsafe { EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
-        return 0;
-    }
+    let Some(mode) = display_mode(monitor) else { return 0 };
     // 0 and 1 mean "the hardware default".
     if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 }
+}
+
+/// The size capture of the monitor at `index` (see `monitor`) will have,
+/// in pixels, rounded down to even like the encoder's: its current display
+/// mode, which is what Windows captures, whatever the DPI scaling. None if
+/// Windows doesn't say. Read before capture starts, to size the replay
+/// buffer for an automatic maximum bitrate (`Config::max_mbps`).
+pub fn monitor_size(index: u32) -> Option<(u32, u32)> {
+    let mode = display_mode(monitor(index))?;
+    let (w, h) = (mode.dmPelsWidth & !1, mode.dmPelsHeight & !1);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn display_mode(monitor: HMONITOR) -> Option<DEVMODEW> {
+    let info = monitor_info(monitor)?;
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe { EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool().then_some(mode)
 }
 
 fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::max_bitrate::Running;
 use crate::update::UpdateState;
 
 mod dialogs;
@@ -85,6 +86,9 @@ pub struct Model {
     pub capture_label: String,
     /// The resolution being captured, when capture is running.
     pub capture_size: Option<(u32, u32)>,
+    /// What capture runs with, when it runs (`App::running`): what the
+    /// panel judges whether a settings change restarts capture against.
+    pub running: Option<Running>,
     /// The game glean detected, if any.
     pub game: Option<String>,
     /// Up to 20 most recent clips and recordings.
@@ -131,6 +135,7 @@ fn test_model(settings: Config) -> Model {
         recording: None,
         capture_label: String::new(),
         capture_size: None,
+        running: None,
         game: None,
         clips: Vec::new(),
         clips_bytes: 0,

@@ -62,7 +62,10 @@ const HEADER: &str = "\
 #
 # video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
-# video.bitrate_mbps   maximum bitrate (\"up to\" in Settings); the buffer holds about bitrate x replay.seconds / 8
+# video.max_mbps       maximum bitrate, 1-1000; unset (the default) is Auto, picked from the resolution and
+#                      frame rate (300 at 1440p120). The buffer holds about maximum x replay.seconds / 8.
+#                      Until 0.4.6 this was video.bitrate_mbps: still read, 120 meaning Auto.
+#                      glean 0.4.6 and earlier refuse a file with max_mbps, like the keys below.
 # video.rate_control   how the bitrate moves under the maximum: \"quality\" (default; holds video.quality),
 #                      or by hand \"flat\" (busy scenes run at the maximum) or \"peak\" (averages
 #                      video.average_mbps, half the maximum unless set, the maximum if set above it,

@@ -41,13 +41,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::app::{self, App};
+use super::app::{self, App, Notice};
 use super::clip_save::SaveEvent;
 use super::overlay::{Action, Model, NoticeKind, Overlay, show_notice};
 use super::save_card::{SaveCards, Step};
 use super::updater;
 use crate::chime::Chime;
-use crate::config::{Hotkey, Key, NoticeCorner};
+use crate::config::NoticeCorner;
+use crate::hotkey::{Hotkey, Key};
 use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -641,7 +642,7 @@ fn save_step(hwnd: HWND, step: Step) {
 /// replaces one still waiting.
 fn set_note(note: String) {
     let mut note = Some(note);
-    if with_state(|st| st.app.notice = note.take()).is_none() {
+    if with_state(|st| st.app.notice = note.take().map(Notice::Other)).is_none() {
         UNSET_NOTE.with(|n| *n.borrow_mut() = note);
     } else {
         UNSET_NOTE.with(|n| n.borrow_mut().take());
@@ -775,7 +776,7 @@ fn overlay_action(hwnd: HWND, action: Action) {
                 }
                 Some(Err(e)) => {
                     log::error!("apply settings: {e:#}");
-                    with_state(|st| st.app.notice = Some(format!("Settings not applied: {e:#}")));
+                    with_state(|st| st.app.notice = Some(Notice::Other(format!("Settings not applied: {e:#}"))));
                     notify(hwnd, "Settings not applied", &format!("{e:#}"), true);
                 }
                 None => {}
@@ -904,7 +905,7 @@ fn install_downloaded(hwnd: HWND, result: Downloaded) {
             log::error!("update: install failed: {e:#}");
             if let Some(Err(e)) = with_state(|st| st.app.resume_capture()) {
                 log::error!("update: restarting capture failed: {e:#}");
-                with_state(|st| st.app.notice = Some(format!("Capture didn't restart after the failed update: {e:#}")));
+                with_state(|st| st.app.notice = Some(Notice::Other(format!("Capture didn't restart after the failed update: {e:#}"))));
             }
             update_failed(hwnd, format!("{e:#}"));
         }
