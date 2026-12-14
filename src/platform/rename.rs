@@ -63,7 +63,7 @@ pub fn enable_autostart() -> Option<Result<()>> {
     match take_over_autostart() {
         Autostart::Off => None,
         Autostart::TakenOver => Some(Ok(())),
-        Autostart::Failed(e) => Some(Err(anyhow!("glean's entry couldn't be moved to Reverie: {e}"))),
+        Autostart::Failed(e) => Some(Err(anyhow!(e))),
     }
 }
 
