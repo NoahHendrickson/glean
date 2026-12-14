@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail};
 
-use crate::config::VideoConfig;
+use crate::config::{Config, VideoConfig};
 use crate::media::VideoCodec;
 
 /// The default mode (quality) is never written, whatever its case: a file
@@ -77,6 +77,21 @@ impl RateControl {
     }
 }
 
+impl Config {
+    /// `video.rate_control` with its numbers, checked against the codec,
+    /// under the ceiling `max_mbps` (as resolved by `Config::max_mbps`: a
+    /// running capture's is fixed when it starts). See `RateControl::resolve`.
+    pub fn rate_control(&self, max_mbps: u32) -> Result<RateControl> {
+        RateControl::resolve(&self.video, self.codec()?, max_mbps)
+    }
+
+    /// The Quality option these settings hold, or None for another mode or
+    /// level (Custom in Settings). The maximum doesn't come into it.
+    pub fn quality_option(&self) -> Option<QualityOption> {
+        QualityOption::of(self.rate_control(self.max_mbps(None)).ok()?, self.codec().ok()?)
+    }
+}
+
 /// The quality options Settings offers. Each is an AV1 level; other codecs
 /// get the same option through `VideoCodec::rescale_quality`.
 ///
@@ -95,9 +110,6 @@ pub enum QualityOption {
 /// one resolution, so only a guide (`QualityOption::busy_mbps`).
 pub const HIGH_BUSY_MBPS: f64 = 185.0;
 pub const ULTRA_BUSY_MBPS: f64 = 285.0;
-/// In those Destiny fights, this maximum left room for High's 180-192 Mbps
-/// and let Ultra reach 285 Mbps (AV1, RTX 5090): Auto's figure there.
-const TESTED_MAX_MBPS: f64 = 300.0;
 /// The pixel rate (width x height x fps) they were measured at.
 pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
 
@@ -110,28 +122,9 @@ pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
 /// size estimates alike, so the two agree.
 const PIXEL_RATE_EXPONENT: f64 = 0.75;
 
-/// Auto's maximum stays within this range, in Mbps, and is a multiple of
-/// `AUTO_STEP_MBPS`.
-pub const AUTO_RANGE_MBPS: (u32, u32) = (20, 400);
-const AUTO_STEP_MBPS: u32 = 10;
-
-pub fn pixel_rate((width, height): (u32, u32), fps: u32) -> u64 {
-    u64::from(width) * u64::from(height) * u64::from(fps)
-}
-
 /// `measured_mbps`, a rate at `BUSY_PIXEL_RATE`, moved to `pixel_rate`.
-fn scale(pixel_rate: u64, measured_mbps: f64) -> f64 {
+pub(crate) fn scale(pixel_rate: u64, measured_mbps: f64) -> f64 {
     measured_mbps * (pixel_rate as f64 / BUSY_PIXEL_RATE as f64).powf(PIXEL_RATE_EXPONENT)
-}
-
-/// The automatic maximum bitrate for a capture of `pixel_rate` (width x
-/// height x fps), the same for AV1 and HEVC: the tested 300 Mbps moved
-/// along the curve, rounded to the nearest 10 within `AUTO_RANGE_MBPS`.
-/// Read through `Config::max_mbps`, never directly.
-pub fn auto_max_mbps(pixel_rate: u64) -> u32 {
-    let (min, max) = AUTO_RANGE_MBPS;
-    let step = f64::from(AUTO_STEP_MBPS);
-    (((scale(pixel_rate, TESTED_MAX_MBPS) / step).round() * step) as u32).clamp(min, max)
 }
 
 /// Bytes `seconds` of video take at `mbps`.
@@ -189,33 +182,7 @@ impl std::fmt::Display for RateControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-
-    #[test]
-    fn auto_maximum_follows_the_curve() {
-        for (w, h, fps, expected) in [
-            (1280, 720, 60, 60),
-            (1920, 1080, 60, 120),
-            (1920, 1080, 120, 190),
-            (1920, 1080, 144, 220),
-            (1920, 1080, 240, 330),
-            (2560, 1440, 60, 180),
-            (2560, 1440, 120, 300),
-            (2560, 1440, 144, 340),
-            (2560, 1440, 165, 380),
-            (2560, 1440, 240, 400),
-            (3840, 2160, 60, 330),
-            (3840, 2160, 120, 400),
-        ] {
-            assert_eq!(auto_max_mbps(pixel_rate((w, h), fps)), expected, "{w}x{h} at {fps}");
-        }
-        // Within 20-400 at the extremes, and on the 10 Mbps grid.
-        assert_eq!(auto_max_mbps(pixel_rate((640, 480), 1)), 20);
-        assert_eq!(auto_max_mbps(pixel_rate((7680, 4320), 360)), 400);
-        for fps in 1..=360 {
-            assert_eq!(auto_max_mbps(pixel_rate((1920, 1080), fps)) % 10, 0, "{fps}");
-        }
-    }
+    use crate::max_bitrate::{auto_max_mbps, pixel_rate};
 
     #[test]
     fn flat_and_peak_run_against_the_resolved_maximum() {
@@ -223,20 +190,21 @@ mod tests {
         let (p1440, p1080) = (Some((2560, 1440)), Some((1920, 1080)));
         // Auto: peak averages half of what Auto picked for the capture.
         let peak = load("rate_control = \"peak\"\n");
-        assert_eq!(peak.rate_control(p1440).unwrap(), RateControl::Peak { average_mbps: 150 });
-        assert_eq!(peak.rate_control(p1080).unwrap(), RateControl::Peak { average_mbps: 95 });
+        assert_eq!(peak.rate_control(peak.max_mbps(p1440)).unwrap(), RateControl::Peak { average_mbps: 150 });
+        assert_eq!(peak.rate_control(peak.max_mbps(p1080)).unwrap(), RateControl::Peak { average_mbps: 95 });
         // A set average runs at the resolved maximum when above it, and is
         // kept as written.
         let set = load("rate_control = \"peak\"\naverage_mbps = 250\n");
-        assert_eq!(set.rate_control(p1440).unwrap(), RateControl::Peak { average_mbps: 250 });
-        assert_eq!(set.rate_control(p1080).unwrap(), RateControl::Peak { average_mbps: 190 });
+        assert_eq!(set.rate_control(set.max_mbps(p1440)).unwrap(), RateControl::Peak { average_mbps: 250 });
+        assert_eq!(set.rate_control(set.max_mbps(p1080)).unwrap(), RateControl::Peak { average_mbps: 190 });
         assert_eq!(set.video.average_mbps, Some(250));
         // A fixed maximum is the ceiling whatever the capture.
         let fixed = load("max_mbps = 200\nrate_control = \"peak\"\n");
-        assert_eq!(fixed.rate_control(p1080).unwrap(), RateControl::Peak { average_mbps: 100 });
-        assert_eq!(load("max_mbps = 200\nrate_control = \"flat\"\n").rate_control(p1440).unwrap(), RateControl::Flat);
+        assert_eq!(fixed.rate_control(fixed.max_mbps(p1080)).unwrap(), RateControl::Peak { average_mbps: 100 });
+        let flat = load("max_mbps = 200\nrate_control = \"flat\"\n");
+        assert_eq!(flat.rate_control(flat.max_mbps(p1440)).unwrap(), RateControl::Flat);
         // The engine's ceiling is fixed when capture starts.
-        assert_eq!(peak.rate_control_at(300).unwrap(), RateControl::Peak { average_mbps: 150 });
+        assert_eq!(peak.rate_control(300).unwrap(), RateControl::Peak { average_mbps: 150 });
     }
 
     #[test]
@@ -245,11 +213,13 @@ mod tests {
         // Quality (High) by default, also for a file without the keys, and
         // a default file never gets them written.
         let cfg = Config::default();
-        assert_eq!(cfg.rate_control(None).unwrap(), RateControl::Quality { level: 20 });
+        assert_eq!(cfg.rate_control(cfg.max_mbps(None)).unwrap(), RateControl::Quality { level: 20 });
         let text = cfg.to_toml();
         assert!(!text.contains("rate_control") && !text.contains("quality") && !text.contains("average_mbps"), "{text}");
-        assert_eq!(load("fps = 60\n").unwrap().rate_control(None).unwrap(), RateControl::Quality { level: 20 });
-        assert_eq!(load("rate_control = \"Flat\"\nquality = 99\n").unwrap().rate_control(None).unwrap(), RateControl::Flat);
+        let fps60 = load("fps = 60\n").unwrap();
+        assert_eq!(fps60.rate_control(fps60.max_mbps(None)).unwrap(), RateControl::Quality { level: 20 });
+        let flat99 = load("rate_control = \"Flat\"\nquality = 99\n").unwrap();
+        assert_eq!(flat99.rate_control(flat99.max_mbps(None)).unwrap(), RateControl::Flat);
 
         // A file that asks for the default, in any case, saves without the
         // new keys, so an older glean (which refuses them) still reads it.
@@ -266,26 +236,26 @@ mod tests {
         assert_eq!(flat.video.rate_control, "flat");
         assert!(flat.to_toml().contains("rate_control = \"flat\""));
         assert_eq!(Config::from_toml(&flat.to_toml()).unwrap(), flat);
-        assert_eq!(flat.rate_control(None).unwrap(), RateControl::Flat);
+        assert_eq!(flat.rate_control(flat.max_mbps(None)).unwrap(), RateControl::Flat);
 
         // Peak: half the ceiling unless set; never above it.
         let peak = load("bitrate_mbps = 300\nrate_control = \"peak\"\n").unwrap();
-        assert_eq!(peak.rate_control(None).unwrap(), RateControl::Peak { average_mbps: 150 });
+        assert_eq!(peak.rate_control(peak.max_mbps(None)).unwrap(), RateControl::Peak { average_mbps: 150 });
         assert_eq!(Config::from_toml(&peak.to_toml()).unwrap(), peak);
         let set = load("bitrate_mbps = 300\nrate_control = \"peak\"\naverage_mbps = 200\n").unwrap();
-        assert_eq!(set.rate_control(None).unwrap(), RateControl::Peak { average_mbps: 200 });
+        assert_eq!(set.rate_control(set.max_mbps(None)).unwrap(), RateControl::Peak { average_mbps: 200 });
         assert_eq!(Config::from_toml(&set.to_toml()).unwrap(), set);
         let low = load("bitrate_mbps = 1\nrate_control = \"peak\"\n").unwrap();
-        assert_eq!(low.rate_control(None).unwrap(), RateControl::Peak { average_mbps: 1 });
+        assert_eq!(low.rate_control(low.max_mbps(None)).unwrap(), RateControl::Peak { average_mbps: 1 });
         let top = load("bitrate_mbps = 300\nrate_control = \"peak\"\naverage_mbps = 300\n").unwrap();
-        assert_eq!(top.rate_control(None).unwrap(), RateControl::Peak { average_mbps: 300 });
+        assert_eq!(top.rate_control(top.max_mbps(None)).unwrap(), RateControl::Peak { average_mbps: 300 });
         // An average above the ceiling runs at the ceiling, and is saved as
         // written: raising the ceiling brings it back.
         let mut over = load("bitrate_mbps = 300\nrate_control = \"peak\"\naverage_mbps = 301\n").unwrap();
-        assert_eq!(over.rate_control(None).unwrap(), RateControl::Peak { average_mbps: 300 });
+        assert_eq!(over.rate_control(over.max_mbps(None)).unwrap(), RateControl::Peak { average_mbps: 300 });
         assert_eq!(Config::from_toml(&over.to_toml()).unwrap(), over);
         over.video.max_mbps = Some(400);
-        assert_eq!(over.rate_control(None).unwrap(), RateControl::Peak { average_mbps: 301 });
+        assert_eq!(over.rate_control(over.max_mbps(None)).unwrap(), RateControl::Peak { average_mbps: 301 });
         assert!(load("rate_control = \"peak\"\naverage_mbps = 0\n").is_err());
         // The average only matters in peak mode.
         assert!(load("bitrate_mbps = 100\naverage_mbps = 200\n").is_ok());
@@ -293,7 +263,7 @@ mod tests {
         // Quality: High unless set (AV1 20, and HEVC its rescale, 16); the
         // range follows the codec.
         let hevc = load("codec = \"hevc\"\n").unwrap();
-        assert_eq!(hevc.rate_control(None).unwrap(), RateControl::Quality { level: 16 });
+        assert_eq!(hevc.rate_control(hevc.max_mbps(None)).unwrap(), RateControl::Quality { level: 16 });
         // An AV1 level moved to HEVC's scale for a GPU without AV1.
         for (av1, hevc) in [(1, 1), (25, 20), (30, 24), (63, 51)] {
             assert_eq!(RateControl::Quality { level: av1 }.for_hevc_fallback(), RateControl::Quality { level: hevc });
@@ -315,7 +285,7 @@ mod tests {
             let cfg = load(&format!("codec = \"{codec}\"\nrate_control = \"quality\"\nquality = {level}\n"));
             assert_eq!(cfg.is_ok(), ok, "{codec} {level}");
             if let Ok(cfg) = cfg {
-                assert_eq!(cfg.rate_control(None).unwrap(), RateControl::Quality { level });
+                assert_eq!(cfg.rate_control(cfg.max_mbps(None)).unwrap(), RateControl::Quality { level });
                 assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
             }
         }
@@ -325,7 +295,7 @@ mod tests {
         assert!(load("rate_control = 1\n").is_err(), "not a string");
         assert!(load("rate_contrl = \"peak\"\n").is_err(), "typo");
         // A different mode restarts capture.
-        assert!(Config::default().needs_capture_restart(&flat, None, None));
+        assert!(Config::default().needs_capture_restart(&flat, None));
     }
 
     #[test]
@@ -350,7 +320,8 @@ mod tests {
         }
         // An unset level is High for either codec; a GPU without AV1 moves
         // AV1's levels onto HEVC's options.
-        let hevc = Config::from_toml("[video]\ncodec = \"hevc\"\n").unwrap().rate_control(None).unwrap();
+        let hevc = Config::from_toml("[video]\ncodec = \"hevc\"\n").unwrap();
+        let hevc = hevc.rate_control(hevc.max_mbps(None)).unwrap();
         assert_eq!(QualityOption::of(hevc, VideoCodec::Hevc), Some(QualityOption::High));
         for option in QualityOption::ALL {
             let av1 = RateControl::Quality { level: option.level(VideoCodec::Av1) };
@@ -385,7 +356,7 @@ mod tests {
     #[test]
     fn capture_restarts_only_when_the_resolved_mode_changes() {
         let load = |video: &str| Config::from_toml(&format!("[video]\nbitrate_mbps = 300\n{video}")).unwrap();
-        let restarts = |from: &str, to: &str| load(from).needs_capture_restart(&load(to), None, None);
+        let restarts = |from: &str, to: &str| load(from).needs_capture_restart(&load(to), None);
         // Numbers a mode doesn't use, or that resolve the same, don't.
         assert!(!restarts("rate_control = \"flat\"\n", "rate_control = \"flat\"\nquality = 30\naverage_mbps = 100\n"));
         assert!(!restarts("", "quality = 20\n"));

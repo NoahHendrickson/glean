@@ -26,7 +26,8 @@ use super::shadow::{LIST_SHADOW, TOOLTIP_SHADOW};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
 use crate::config::ReplayStorage;
-use crate::rate_control::{AUTO_RANGE_MBPS, RateControl};
+use crate::max_bitrate::AUTO_RANGE_MBPS;
+use crate::rate_control::RateControl;
 
 pub struct Item {
     pub rect: Rect,
@@ -1023,7 +1024,8 @@ impl Panel {
         if ram == 0 || cfg.storage().is_ok_and(|s| s == ReplayStorage::Disk) {
             return Vec::new();
         }
-        let fits = cfg.effective_replay_seconds(ram, cfg.max_mbps(self.model.capture_size));
+        let max_mbps = cfg.max_mbps(self.model.capture_size);
+        let fits = cfg.effective_replay_seconds(ram, max_mbps);
         if fits >= cfg.replay.seconds {
             return Vec::new();
         }
@@ -1041,7 +1043,7 @@ impl Panel {
                 format!(
                     "It will hold about {}{}; lower the maximum bitrate or the length.",
                     format::short_length(fits as u64),
-                    if cfg.rate_control(self.model.capture_size).is_ok_and(|r| r != RateControl::Flat) {
+                    if cfg.rate_control(max_mbps).is_ok_and(|r| r != RateControl::Flat) {
                         " at the maximum bitrate, usually more"
                     } else {
                         ""

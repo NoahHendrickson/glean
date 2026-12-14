@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::app::{self, App, SaveResult};
+use super::app::{self, App, Notice, SaveResult};
 use super::overlay::{Action, Model, Overlay, clip_detail, show_notice};
 use super::updater;
 use crate::chime::Chime;
@@ -700,7 +700,7 @@ fn overlay_action(hwnd: HWND, action: Action) {
                 }
                 Some(Err(e)) => {
                     log::error!("apply settings: {e:#}");
-                    with_state(|st| st.app.notice = Some(format!("Settings not applied: {e:#}")));
+                    with_state(|st| st.app.notice = Some(Notice::Other(format!("Settings not applied: {e:#}"))));
                     notify(hwnd, "Settings not applied", &format!("{e:#}"), true);
                 }
                 None => {}
@@ -829,7 +829,7 @@ fn install_downloaded(hwnd: HWND, result: Downloaded) {
             log::error!("update: install failed: {e:#}");
             if let Some(Err(e)) = with_state(|st| st.app.resume_capture()) {
                 log::error!("update: restarting capture failed: {e:#}");
-                with_state(|st| st.app.notice = Some(format!("Capture didn't restart after the failed update: {e:#}")));
+                with_state(|st| st.app.notice = Some(Notice::Other(format!("Capture didn't restart after the failed update: {e:#}"))));
             }
             update_failed(hwnd, format!("{e:#}"));
         }

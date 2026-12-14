@@ -15,6 +15,7 @@ pub mod frame_wait;
 pub mod health;
 pub mod holds;
 pub mod icons;
+pub mod max_bitrate;
 pub mod media;
 pub mod mux;
 pub mod rate_control;

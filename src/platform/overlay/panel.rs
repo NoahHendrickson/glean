@@ -525,29 +525,22 @@ impl Panel {
         std::iter::once(None).chain(fixed.into_iter().map(Some)).collect()
     }
 
-    /// A maximum bitrate choice as the list shows it: "Auto (300 Mbps)",
-    /// or "Auto" while the capture size isn't known, or "200 Mbps". Auto's
-    /// number follows the draft's frame rate.
-    fn max_choice_label(&self, choice: Option<u32>) -> String {
+    /// A maximum bitrate choice in two runs: the main text, then Auto's
+    /// number when there is one: "Auto" "(300 Mbps)", "Auto" alone while
+    /// the capture size isn't known, or "200 Mbps". Auto's number follows
+    /// the draft's frame rate. The list shows the two runs as one.
+    fn max_reading(&self, choice: Option<u32>) -> (String, Option<String>) {
         match choice {
-            Some(mbps) => format!("{mbps} Mbps"),
-            None => match self.settings().auto_mbps(self.model.capture_size) {
-                Some(mbps) => format!("Auto ({mbps} Mbps)"),
-                None => "Auto".into(),
-            },
+            Some(mbps) => (format!("{mbps} Mbps"), None),
+            None => ("Auto".into(), self.settings().auto_mbps(self.model.capture_size).map(|mbps| format!("({mbps} Mbps)"))),
         }
     }
 
-    /// What the maximum bitrate's button reads, in two runs: the main
-    /// text, then Auto's number in secondary text when there is one.
-    /// "Max: Auto" "(300 Mbps)", "Max: Auto" alone while the capture size
-    /// isn't known, or "Max: 200 Mbps".
+    /// What the maximum bitrate's button reads: the current choice after
+    /// "Max: ", its number in secondary text (`max_reading`).
     pub fn max_button(&self) -> (String, Option<String>) {
-        let cfg = self.settings();
-        match cfg.video.max_mbps {
-            Some(mbps) => (format!("Max: {mbps} Mbps"), None),
-            None => ("Max: Auto".into(), cfg.auto_mbps(self.model.capture_size).map(|mbps| format!("({mbps} Mbps)"))),
-        }
+        let (label, number) = self.max_reading(self.settings().video.max_mbps);
+        (format!("Max: {label}"), number)
     }
 
     /// Whether "Start with Windows" is shown on: the value last sent to the
@@ -641,7 +634,7 @@ impl Panel {
         match select {
             Select::Menu => MenuItem::ALL.into_iter().map(|i| self.menu_choice(i)).collect(),
             Select::Quality => QUALITY_CHOICES.iter().map(Choice::detailed).collect(),
-            Select::MaxBitrate => self.max_choices().into_iter().map(|m| Choice::new(self.max_choice_label(m))).collect(),
+            Select::MaxBitrate => self.max_choices().into_iter().map(|m| Choice::new(one_line(self.max_reading(m)))).collect(),
             Select::Fps => self.fps_choices().into_iter().map(|f| Choice::new(format!("{f} fps"))).collect(),
             Select::Codec => CODEC_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
@@ -663,7 +656,7 @@ impl Panel {
             // Nothing is chosen: "Start with Windows" is a checkbox.
             Select::Menu => None,
             Select::Quality => {
-                let option = QualityOption::of(cfg.rate_control(self.model.capture_size).ok()?, cfg.codec().ok()?)?;
+                let option = cfg.quality_option()?;
                 QUALITY_CHOICES.iter().position(|c| c.0 == option)
             }
             Select::MaxBitrate => self.max_choices().iter().position(|&m| m == cfg.video.max_mbps),
@@ -694,10 +687,6 @@ impl Panel {
     pub fn select_label(&self, select: Select) -> String {
         if select == Select::Quality && self.chosen(select).is_none() {
             return CUSTOM_QUALITY.into();
-        }
-        if select == Select::MaxBitrate {
-            let (label, number) = self.max_button();
-            return number.map_or(label.clone(), |n| format!("{label} {n}"));
         }
         let i = self.chosen(select).unwrap_or(0);
         self.choices(select).into_iter().nth(i).map(|c| c.label).unwrap_or_default()
@@ -798,9 +787,7 @@ impl Panel {
                     // (unset, the default, stays unset).
                     let saved = &self.model.settings;
                     let draft = self.settings();
-                    let option =
-                        draft.rate_control(self.model.capture_size).ok().zip(draft.codec().ok()).and_then(|(r, c)| QualityOption::of(r, c));
-                    let quality = match (option, saved.codec(), saved.video.quality) {
+                    let quality = match (draft.quality_option(), saved.codec(), saved.video.quality) {
                         (Some(option), ..) => draft.video.quality.map(|_| option.level(codec)),
                         (None, Ok(from), Some(level)) => Some(from.rescale_quality(level, codec)),
                         (None, _, quality) => quality,
@@ -1452,7 +1439,7 @@ impl Panel {
                 // "Saving…" until the app reports them back (`set_model`).
                 self.status = None;
                 self.hotkey_error = None;
-                let restart = self.model.settings.needs_capture_restart(&cfg, self.model.max_mbps, self.model.capture_size);
+                let restart = self.model.settings.needs_capture_restart(&cfg, self.model.running);
                 self.sent = Some(Sent { at: Instant::now(), settings: cfg.clone(), restart });
                 out.push(Effect::Send(Action::ApplySettings(Box::new(cfg))));
             }
@@ -1512,6 +1499,14 @@ pub fn step_length(secs: u32, up: bool) -> u32 {
     next.clamp(min, max)
 }
 
+/// A reading in two runs (`Panel::max_reading`) as one text, for the list.
+fn one_line((label, number): (String, Option<String>)) -> String {
+    match number {
+        Some(number) => format!("{label} {number}"),
+        None => label,
+    }
+}
+
 /// Validation errors start lower-case ("video.fps must be..."); the panel
 /// shows them as sentences.
 fn sentence(s: &str) -> String {
@@ -1526,6 +1521,7 @@ fn sentence(s: &str) -> String {
 mod tests {
     use super::*;
     use super::super::test_release as release;
+    use crate::max_bitrate::Running;
     use crate::update::CheckOutcome;
     use super::super::view::MENU_DIVIDER_H;
 
@@ -2122,10 +2118,10 @@ mod tests {
         // default doesn't, but is saved.
         let mut p = load("rate_control = \"flat\"\n");
         p.activate(Id::Choice(Select::Quality, 1));
-        assert!(p.model.settings.needs_capture_restart(p.settings(), None, None));
+        assert!(p.model.settings.needs_capture_restart(p.settings(), None));
         let mut p = load("");
         p.activate(Id::Choice(Select::Quality, 0));
-        assert!(!p.model.settings.needs_capture_restart(p.settings(), None, None));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), None));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(sends_settings(&p.tick()));
 
@@ -2167,16 +2163,16 @@ mod tests {
         let mut p = panel(Config::default());
         // Auto by default. Its number needs the capture size.
         assert_eq!(p.max_button(), ("Max: Auto".to_string(), None));
-        assert_eq!(p.select_label(Select::MaxBitrate), "Max: Auto");
+        assert_eq!(one_line(p.max_button()), "Max: Auto");
         assert_eq!(labels(&p), ["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps"]);
         assert_eq!(p.chosen(Select::MaxBitrate), Some(0));
         p.model.capture_size = Some((2560, 1440));
         assert_eq!(p.max_button(), ("Max: Auto".to_string(), Some("(300 Mbps)".to_string())));
-        assert_eq!(p.select_label(Select::MaxBitrate), "Max: Auto (300 Mbps)");
+        assert_eq!(one_line(p.max_button()), "Max: Auto (300 Mbps)");
         assert_eq!(labels(&p)[0], "Auto (300 Mbps)");
         // Auto's number follows the frame rate being chosen.
         p.activate(Id::Choice(Select::Fps, 0));
-        assert_eq!(p.select_label(Select::MaxBitrate), "Max: Auto (180 Mbps)");
+        assert_eq!(one_line(p.max_button()), "Max: Auto (180 Mbps)");
 
         // A number: fixed, whatever the capture or frame rate.
         p.activate(Id::Choice(Select::MaxBitrate, 3));
@@ -2184,7 +2180,7 @@ mod tests {
         assert_eq!(p.max_button(), ("Max: 200 Mbps".to_string(), None));
         assert_eq!(p.chosen(Select::MaxBitrate), Some(3));
         p.activate(Id::Choice(Select::Fps, 3));
-        assert_eq!(p.select_label(Select::MaxBitrate), "Max: 200 Mbps");
+        assert_eq!(one_line(p.max_button()), "Max: 200 Mbps");
         // The Auto row still shows what Auto would pick.
         assert_eq!(labels(&p)[0], "Auto (400 Mbps)");
         // And back to Auto.
@@ -2195,13 +2191,14 @@ mod tests {
         // keeps running: the encoder and buffer stay the same.
         let mut p = panel(Config::default());
         p.model.capture_size = Some((2560, 1440));
+        p.model.running = Some(Running { max_mbps: p.model.settings.max_mbps(p.model.capture_size), size: p.model.capture_size });
         p.activate(Id::Choice(Select::MaxBitrate, 4));
         assert_eq!(p.settings().video.max_mbps, Some(300));
-        assert!(!p.model.settings.needs_capture_restart(p.settings(), None, p.model.capture_size));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), p.model.running));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert_eq!(sent_settings(p.tick()).map(|c| c.video.max_mbps), Some(Some(300)));
         // A different number restarts capture.
-        assert!(p.model.settings.needs_capture_restart(&Config::from_toml("[video]\nmax_mbps = 200\n").unwrap(), None, p.model.capture_size));
+        assert!(p.model.settings.needs_capture_restart(&Config::from_toml("[video]\nmax_mbps = 200\n").unwrap(), p.model.running));
     }
 
     #[test]
@@ -2218,7 +2215,7 @@ mod tests {
             let mut p = panel(Config::from_toml(&format!("[video]\n{video}")).unwrap());
             assert_eq!(labels(&p), list, "{video:?}");
             assert_eq!(p.chosen(Select::MaxBitrate), Some(chosen), "{video:?}");
-            assert_eq!(p.select_label(Select::MaxBitrate), format!("Max: {}", list[chosen]));
+            assert_eq!(one_line(p.max_button()), format!("Max: {}", list[chosen]));
             assert!(p.draft.is_none(), "listing it changes nothing");
             // Once another is chosen it is gone from the list.
             if list.len() == 7 {
@@ -2307,11 +2304,12 @@ mod tests {
         p.activate(Id::Choice(Select::MaxBitrate, 2));
         let draft = p.settings();
         assert_eq!((draft.video.max_mbps, draft.video.average_mbps), (Some(150), Some(155)));
-        assert_eq!(draft.rate_control(p.model.capture_size).unwrap(), RateControl::Peak { average_mbps: 150 });
+        assert_eq!(draft.rate_control(draft.max_mbps(p.model.capture_size)).unwrap(), RateControl::Peak { average_mbps: 150 });
         assert!(draft.validate().is_ok());
         p.activate(Id::Choice(Select::MaxBitrate, 0));
         assert_eq!(p.settings().video.average_mbps, Some(155));
-        assert_eq!(p.settings().rate_control(p.model.capture_size).unwrap(), RateControl::Peak { average_mbps: 155 });
+        let back = p.settings();
+        assert_eq!(back.rate_control(back.max_mbps(p.model.capture_size)).unwrap(), RateControl::Peak { average_mbps: 155 });
     }
 
     #[test]

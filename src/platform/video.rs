@@ -379,7 +379,7 @@ fn read_pool(
 /// when capture started (`Config::max_mbps`): the replay buffer was sized
 /// for it, so every encoder this capture starts keeps to it, whatever size
 /// the monitor turns out to be. If Auto would want another number for the
-/// frames that arrive, the app restarts capture (`Config::max_changed`).
+/// frames that arrive, the app restarts capture (`Running::drifted`).
 pub fn run(cfg: Config, shared: Arc<Shared>, max_mbps: u32) {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -489,7 +489,7 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
                     height: f.height & !1,
                     fps,
                     bitrate_bps: max_mbps * 1_000_000,
-                    rate_control: cfg.rate_control_at(max_mbps)?,
+                    rate_control: cfg.rate_control(max_mbps)?,
                     gop: fps, // a keyframe every second
                 };
                 let enc = Encoder::new(&device, settings.clone())?;

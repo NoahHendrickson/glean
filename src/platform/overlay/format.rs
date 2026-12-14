@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use crate::config::Config;
-use crate::rate_control::{QualityOption, clip_bytes, pixel_rate};
+use crate::max_bitrate::pixel_rate;
+use crate::rate_control::{BUSY_PIXEL_RATE, QualityOption, clip_bytes};
 
 /// "1:47", or "1:02:03" past an hour.
 pub fn clock(d: Duration) -> String {
@@ -140,17 +141,12 @@ pub fn bytes(n: u64) -> String {
 /// figures (Auto's maximum too) are 1440p120's, and the text says so.
 /// Custom settings get no size estimate.
 pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String> {
-    let custom = cfg.rate_control(capture).ok().zip(cfg.codec().ok()).and_then(|(r, c)| QualityOption::of(r, c)).is_none();
-    let mut reference = cfg.clone();
-    let (cfg, size, at) = match capture {
-        Some(size) => (cfg, size, ""),
-        None => {
-            reference.video.fps = 120;
-            (&reference, (2560, 1440), " at 1440p 120 fps")
-        }
+    let custom = cfg.quality_option().is_none();
+    let (pixels, at) = match capture {
+        Some(size) => (pixel_rate(size, cfg.video.fps), ""),
+        None => (BUSY_PIXEL_RATE, " at 1440p 120 fps"),
     };
-    let max_mbps = cfg.max_mbps(Some(size));
-    let pixels = pixel_rate(size, cfg.video.fps);
+    let max_mbps = cfg.max_mbps_at(Some(pixels));
     let replay_secs = cfg.replay.seconds;
     let length = short_length(u64::from(replay_secs));
     let options = [
@@ -178,7 +174,7 @@ pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String>
     } else {
         lines.push(format!("Quieter scenes are much smaller; at {bound}"));
     }
-    let auto = cfg.max_is_auto();
+    let auto = cfg.video.max_mbps.is_none();
     if auto {
         let here = if at.is_empty() { " here" } else { at };
         lines.push(format!("Max: Auto picks the maximum from the resolution and frame rate, {max_mbps} Mbps{here}."));
