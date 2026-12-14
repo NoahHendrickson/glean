@@ -2876,10 +2876,13 @@ mod tests {
         let (at, y) = (|v| slider_x(r, v), r.center_y());
         p.mouse_down(at(67), y);
         p.mouse_move(at(50), y);
-        // Shift+Tab to the saved notice ends the drag, heard as if let go.
+        // Shift+Tab to the mute button ends the drag, heard as if let go.
         let back = Mods { shift: true, ..Mods::default() };
         assert_eq!(previews(&p.key_down(VK_TAB, back).unwrap()), [50]);
         assert!(p.volume_grab.is_none());
+        assert_eq!(p.focus, Some(Id::Mute));
+        // Once more to the saved notice, silently.
+        assert!(previews(&p.key_down(VK_TAB, back).unwrap()).is_empty());
         assert_eq!(p.focus, Some(Id::Select(Select::Notice)));
         // Down opens its list; the pointer still held changes nothing
         // behind it, and letting go is not heard.
