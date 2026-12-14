@@ -1,12 +1,23 @@
-//! The short chimes glean plays once a clip or a recording is saved, so a
-//! save is noticed even when the "Clip saved" card is hidden behind other
+//! The short chimes glean plays for a clip save and once a recording is
+//! saved, so a save is noticed even when the card is hidden behind other
 //! windows. They are synthesised here as WAV files (two soft sine notes,
 //! about a third of a second), so nothing extra ships with the app.
 //!
-//! They play only after the file is written, so the file just saved never
-//! contains them. The PC sound capture hears them like any other sound, so
-//! one can be heard in a later clip, or in a recording that is still
-//! running when a clip is saved.
+//! A chime never plays before the content of the file it announces is
+//! settled, so that file never contains it:
+//! - a clip's chime plays as soon as the replay buffer has been
+//!   snapshotted, if the clip is saved from RAM: the snapshot holds the
+//!   very packets the file is written from, so nothing captured after it
+//!   can be in the clip. From the SSD a save can start over from a fresh
+//!   snapshot, with newer sound (`replay::write_clip`), so there the chime
+//!   waits until the file is written (`app::SaveEvent`). A save that fails
+//!   has no chime;
+//! - a recording's chime plays after the recording is stopped and its file
+//!   written.
+//!
+//! The PC sound capture hears them like any other sound, so one can be
+//! heard in a later clip (even a clip saved while this one is still being
+//! written), or in a recording that is still running when a clip is saved.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chime {

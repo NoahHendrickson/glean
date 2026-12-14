@@ -40,15 +40,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::app::{self, App, SaveResult};
-use super::overlay::{Action, Model, Overlay, clip_detail, show_notice};
+use super::app::{self, App, SaveEvent};
+use super::overlay::{Action, Model, NoticeKind, Overlay, clip_detail, saving_detail, show_notice};
 use super::updater;
 use crate::chime::Chime;
 use crate::config::{Hotkey, Key, NoticeCorner};
 use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;
-const WM_SAVED: u32 = WM_APP + 2;
+/// A clip save's `SaveEvent`.
+const WM_SAVE_EVENT: u32 = WM_APP + 2;
 const WM_OVERLAY_ACTION: u32 = WM_APP + 3;
 /// An update check finished on its worker thread.
 const WM_UPDATE_CHECKED: u32 = WM_APP + 4;
@@ -509,7 +510,7 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-/// A chime after a save, unless `notice.sound` is off. Asynchronous: Windows
+/// A chime for a save, unless `notice.sound` is off. Asynchronous: Windows
 /// plays it from glean's own copy of the WAV (`crate::chime`), which must
 /// stay alive while it plays, hence the statics.
 fn chime(chime: Chime) {
@@ -533,14 +534,24 @@ fn chime(chime: Chime) {
 /// only when nothing is fullscreen, so it never draws over a game; over a
 /// game it is only logged (the overlay still shows the result).
 fn notify(hwnd: HWND, title: &str, text: &str, error: bool) {
+    notify_as(hwnd, title, text, if error { NoticeKind::Error } else { NoticeKind::Done });
+}
+
+/// `notify` for any kind of notice. One of work in progress is shown only
+/// as the card: its result follows, and a tray notification for each
+/// would be two per clip.
+fn notify_as(hwnd: HWND, title: &str, text: &str, kind: NoticeKind) {
     let (index, corner) = with_state(|st| (st.app.cfg.video.monitor, st.app.cfg.notice_corner()))
         .unwrap_or((0, Ok(NoticeCorner::DEFAULT)));
     let recorded = super::capture::monitor(index);
     let busy = super::game::fullscreen_monitor();
-    if show_notice(recorded, busy, corner.unwrap_or(NoticeCorner::DEFAULT), title, text, error) {
+    if show_notice(recorded, busy, corner.unwrap_or(NoticeCorner::DEFAULT), title, text, kind) {
         return;
     }
-    if busy.is_none() {
+    let error = kind == NoticeKind::Error;
+    if kind == NoticeKind::Working {
+        log::debug!("no card for: {title} {text}");
+    } else if busy.is_none() {
         balloon(hwnd, title, text, error);
     } else {
         log::info!("notice not shown over a fullscreen window: {title} {text}");
@@ -559,18 +570,40 @@ fn balloon(hwnd: HWND, title: &str, text: &str, error: bool) {
     }
 }
 
+/// Saves a clip. Its events come back as `WM_SAVE_EVENT`, posted from the
+/// save's thread in order, so the card and the chime follow the save
+/// (`save_event`).
 fn save_clip(hwnd: HWND) {
     let target = hwnd.0 as isize;
     with_state(|st| {
-        st.app.save_clip(move |result| {
-            let boxed = Box::into_raw(Box::new(result));
+        st.app.save_clip(move |event| {
+            let boxed = Box::into_raw(Box::new(event));
             unsafe {
-                if PostMessageW(Some(HWND(target as _)), WM_SAVED, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+                if PostMessageW(Some(HWND(target as _)), WM_SAVE_EVENT, WPARAM(0), LPARAM(boxed as isize)).is_err() {
                     drop(Box::from_raw(boxed));
                 }
             }
         })
     });
+}
+
+/// The card for a save's event: "Saving clip" once the clip's content is
+/// settled, then the result in its place.
+fn save_card(event: &SaveEvent) -> (&'static str, String, NoticeKind) {
+    match event {
+        SaveEvent::Started { path, .. } => ("Saving clip", saving_detail(path), NoticeKind::Working),
+        SaveEvent::Finished { result: Ok(path), .. } => ("Clip saved", clip_detail(path), NoticeKind::Done),
+        SaveEvent::Finished { result: Err(e), .. } => ("Clip not saved", e.clone(), NoticeKind::Error),
+    }
+}
+
+fn save_event(hwnd: HWND, event: SaveEvent) {
+    let (SaveEvent::Started { chime: ring, .. } | SaveEvent::Finished { chime: ring, .. }) = event;
+    if ring {
+        chime(Chime::ClipSaved);
+    }
+    let (title, text, kind) = save_card(&event);
+    notify_as(hwnd, title, &text, kind);
 }
 
 fn toggle_recording(hwnd: HWND) {
@@ -938,17 +971,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             command(hwnd, wparam.0 & 0xFFFF);
             LRESULT(0)
         }
-        WM_SAVED => {
-            let result = unsafe { Box::from_raw(lparam.0 as *mut SaveResult) };
-            match *result {
-                Ok(path) => {
-                    chime(Chime::ClipSaved);
-                    notify(hwnd, "Clip saved", &clip_detail(&path), false);
-                }
-                Err(e) => {
-                    notify(hwnd, "Clip not saved", &e, true);
-                }
-            }
+        WM_SAVE_EVENT => {
+            let event = unsafe { Box::from_raw(lparam.0 as *mut SaveEvent) };
+            save_event(hwnd, *event);
             LRESULT(0)
         }
         WM_OVERLAY_ACTION => {
@@ -1075,4 +1100,23 @@ fn set_autostart(on: bool) -> Result<()> {
         let _ = RegCloseKey(key);
     }
     Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// "Saving clip" at the start, then the result in the same card.
+    #[test]
+    fn save_cards() {
+        let path = PathBuf::from("Destiny2 2026-12-14 20-00-00.mp4");
+        let started = SaveEvent::Started { path: path.clone(), chime: true };
+        assert_eq!(save_card(&started), ("Saving clip", "Destiny2 · writing the file".to_string(), NoticeKind::Working));
+        // No such file to read the length from: the game alone.
+        let saved = SaveEvent::Finished { result: Ok(path), chime: false };
+        assert_eq!(save_card(&saved), ("Clip saved", "Destiny2".to_string(), NoticeKind::Done));
+        let failed = SaveEvent::Finished { result: Err("disk full".into()), chime: false };
+        assert_eq!(save_card(&failed), ("Clip not saved", "disk full".to_string(), NoticeKind::Error));
+    }
 }

@@ -327,6 +327,15 @@ impl ClipSource {
         }
     }
 
+    /// Whether a save from this snapshot always writes exactly these
+    /// packets. From RAM it does: the snapshot holds the packets
+    /// themselves, whose payloads never change. From the SSD it may not:
+    /// a read that races an overwrite makes `write_clip` take a fresh
+    /// snapshot, which holds newer history.
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, ClipSource::Ready(_))
+    }
+
     /// Writes the clip as an MP4: from RAM straight out of the packets'
     /// shared buffers, from the SSD through a few blocks of cache.
     pub fn write_mp4<W: Write>(
@@ -356,6 +365,11 @@ impl ClipSource {
 ///
 /// `times` go into the MP4's `mvhd`, `tkhd` and `mdhd`: when it was saved.
 ///
+/// `snapshotted` runs once, after the first snapshot is taken (with the
+/// buffer unlocked) and before anything is written; not at all if there is
+/// nothing to save. Its argument is `ClipSource::is_fixed` for that
+/// snapshot: true means nothing captured from then on can be in the file.
+///
 /// Returns the writer and where the saved video lies in tick time (see
 /// `ClipSource::video_span`).
 pub fn write_clip<W: Write>(
@@ -364,14 +378,19 @@ pub fn write_clip<W: Write>(
     video: impl Fn() -> Option<VideoParams>,
     audio: &[(u8, AudioParams)],
     times: MovieTimes,
+    snapshotted: impl FnOnce(bool),
     mut create: impl FnMut() -> Result<W>,
 ) -> Result<(W, Option<TickSpan>)> {
+    let mut snapshotted = Some(snapshotted);
     for _ in 0..3 {
         let (source, params) = {
             let buffer = buffer.lock().unwrap();
             (buffer.clip(duration), video())
         };
         let params = params.context("nothing recorded yet")?;
+        if let Some(snapshotted) = snapshotted.take() {
+            snapshotted(source.is_fixed());
+        }
         let mut out = create()?;
         let Err(e) = source.write_mp4(&mut out, &params, audio, times) else {
             return Ok((out, source.video_span()));
@@ -511,18 +530,31 @@ mod tests {
         }
         wait_written(&buf);
         let (video, audio) = (video_params(), audio_tracks());
-        let save = |creates: &mut usize| {
-            write_clip(&buf, dur, || Some(video.clone()), &audio, SAVED, || {
-                *creates += 1;
-                Ok(Vec::new())
-            })
+        // What the save did, in order: "fixed" or "not fixed" from the
+        // snapshot hook, "create" for each new file.
+        let save = |steps: &mut Vec<&str>| {
+            let steps = std::cell::RefCell::new(steps);
+            write_clip(
+                &buf,
+                dur,
+                || Some(video.clone()),
+                &audio,
+                SAVED,
+                |fixed| steps.borrow_mut().push(if fixed { "fixed" } else { "not fixed" }),
+                || {
+                    steps.borrow_mut().push("create");
+                    Ok(Vec::new())
+                },
+            )
             .map(|(out, _)| out)
         };
-        // Nothing interferes: one file, the same as from RAM.
-        let mut creates = 0;
+        // Nothing interferes: one file, the same as from RAM. From the SSD
+        // the snapshot isn't fixed, and the hook runs before the file is
+        // made.
+        let mut steps = Vec::new();
         let want = ram_mp4(&buf.lock().unwrap().clip(dur).read().unwrap());
-        assert!(save(&mut creates).unwrap() == want);
-        assert_eq!(creates, 1);
+        assert!(save(&mut steps).unwrap() == want);
+        assert_eq!(steps, ["not fixed", "create"]);
         // The SSD's index places the video where its packets do.
         let source = buf.lock().unwrap().clip(dur);
         let packets = buf.lock().unwrap().clip(dur).read().unwrap();
@@ -539,9 +571,11 @@ mod tests {
             }
             wait_written(&buf);
         }));
-        let mut creates = 0;
-        let got = save(&mut creates).unwrap();
-        assert_eq!(creates, 2, "the save should have started over once");
+        let mut steps = Vec::new();
+        let got = save(&mut steps).unwrap();
+        // Started over once; the hook still ran only once, for the first
+        // snapshot.
+        assert_eq!(steps, ["not fixed", "create", "create"], "the save should have started over once");
         assert!(store.on_read.lock().unwrap().is_none(), "the hook didn't run");
         // The second try is the newest history, whole.
         assert!(got == ram_mp4(&buf.lock().unwrap().clip(dur).read().unwrap()));
@@ -562,10 +596,16 @@ mod tests {
         for p in stream(240, 30, 300) {
             buf.lock().unwrap().push(p);
         }
-        let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), SAVED, || Ok(Vec::new())).unwrap_err();
+        let snapshots = std::cell::Cell::new(Vec::new());
+        let hook = |fixed| snapshots.set([snapshots.take(), vec![fixed]].concat());
+        let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), SAVED, hook, || Ok(Vec::new())).unwrap_err();
         assert!(e.to_string().contains("nothing recorded yet"), "{e:#}");
+        assert!(snapshots.take().is_empty(), "nothing to save: no snapshot reported");
         let (out, span) =
-            write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, || Ok(Vec::new())).unwrap();
+            write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, hook, || Ok(Vec::new()))
+                .unwrap();
+        // From RAM the snapshot is fixed.
+        assert_eq!(snapshots.take(), [true]);
         let clip = buf.lock().unwrap().clip(HNS_PER_SECOND).read().unwrap();
         assert!(out == ram_mp4(&clip));
         // The span runs from the first video frame to the end of the last.

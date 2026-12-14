@@ -1,5 +1,8 @@
 //! The "Clip saved" card: a small notice shown on a monitor glean isn't
-//! recording, so it never covers the game or lands in a clip.
+//! recording, so it never covers the game or lands in a clip. A clip save
+//! shows it twice: "Saving clip" at the key press, then the result, which
+//! takes the place of the first in the same window (no flicker; the card
+//! has no animation to restart).
 //!
 //! Per ANTICHEAT.md it is an ordinary window, like the overlay, and never
 //! takes focus:
@@ -8,8 +11,9 @@
 //!   it); not topmost, not layered, not click-through, fully opaque;
 //! - it is placed only on a monitor that is neither the recorded one nor
 //!   one a fullscreen window covers, so it is never over the game;
-//! - it is created for each notice and destroyed a few seconds later (or
-//!   on a click). No sound.
+//! - it is created for a notice and destroyed a few seconds later (or on
+//!   a click); a notice for the same place while it is up only changes
+//!   its text and restarts its time. No sound.
 //!
 //! It runs on the tray's UI thread. State lives in a thread-local that is
 //! never borrowed across a call that can send messages to the window.
@@ -43,6 +47,9 @@ const TIMER_HIDE: usize = 1;
 /// error, which has a reason to read.
 const SHOW_MS: u32 = 3_000;
 const SHOW_ERROR_MS: u32 = 8_000;
+/// A notice of work in progress is replaced by its result; this only
+/// clears it if the result never comes.
+const SHOW_WORKING_MS: u32 = 60_000;
 
 /// The card's size and inset from the work area's corner, in DIPs.
 const WIDTH: f32 = 360.0;
@@ -55,12 +62,38 @@ thread_local! {
     static NOTICE: RefCell<Option<Notice>> = const { RefCell::new(None) };
 }
 
+/// What a notice reports, which sets its icon and how long it stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Something finished: a check.
+    Done,
+    /// Something is under way and its result will follow (a clip being
+    /// written): three dots.
+    Working,
+    /// Something failed: an exclamation mark, on red.
+    Error,
+}
+
+impl NoticeKind {
+    fn show_ms(self) -> u32 {
+        match self {
+            NoticeKind::Done => SHOW_MS,
+            NoticeKind::Working => SHOW_WORKING_MS,
+            NoticeKind::Error => SHOW_ERROR_MS,
+        }
+    }
+}
+
 struct Notice {
     hwnd: HWND,
     renderer: Renderer,
-    error: bool,
+    kind: NoticeKind,
     title: String,
     detail: String,
+    /// Where it is: a notice for the same place reuses the window.
+    monitor: HMONITOR,
+    corner: NoticeCorner,
+    work: RECT,
 }
 
 /// "Destiny2 · 2:00" for a saved clip: the game and the clip's length.
@@ -73,24 +106,41 @@ pub fn clip_detail(path: &Path) -> String {
     }
 }
 
+/// "Destiny2 · writing the file" while a clip is being saved: the game,
+/// as `clip_detail` will show it.
+pub fn saving_detail(path: &Path) -> String {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{} · writing the file", format::clip_title(&stem))
+}
+
 /// Shows a notice in `corner` of a monitor other than `recorded` and the
 /// one a fullscreen window covers (`busy`), replacing any notice already
-/// up. Returns false, showing nothing, when the corner is `Off`, there is
-/// no such monitor, or the window can't be made.
+/// up: in the same window if that one is in the same place, so the change
+/// doesn't flicker. Returns false, showing nothing, when the corner is
+/// `Off`, there is no such monitor, or the window can't be made.
 pub fn show_notice(
     recorded: HMONITOR,
     busy: Option<HMONITOR>,
     corner: NoticeCorner,
     title: &str,
     detail: &str,
-    error: bool,
+    kind: NoticeKind,
 ) -> bool {
-    hide_notice();
-    if corner == NoticeCorner::Off {
+    let place = if corner == NoticeCorner::Off { None } else { free_monitor(recorded, busy) };
+    let Some(monitor) = place else {
+        hide_notice();
         return false;
+    };
+    let Some(work) = work_area(monitor) else {
+        log::warn!("notice: GetMonitorInfoW failed");
+        hide_notice();
+        return false;
+    };
+    if replace(monitor, corner, work, title, detail, kind) {
+        return true;
     }
-    let Some(monitor) = free_monitor(recorded, busy) else { return false };
-    match create(monitor, corner, title, detail, error) {
+    hide_notice();
+    match create(monitor, corner, work, title, detail, kind) {
         Ok(()) => true,
         Err(e) => {
             log::warn!("notice: {e:#}");
@@ -111,6 +161,34 @@ pub fn hide_notice() {
     }
 }
 
+/// Gives the notice that is up the new text, if it is in the same place,
+/// and restarts its time. Returns false if there is no such notice.
+fn replace(monitor: HMONITOR, corner: NoticeCorner, work: RECT, title: &str, detail: &str, kind: NoticeKind) -> bool {
+    let hwnd = NOTICE.with(|n| {
+        let mut guard = n.try_borrow_mut().ok()?;
+        let n = guard.as_mut().filter(|n| n.monitor == monitor && n.corner == corner && n.work == work)?;
+        n.kind = kind;
+        n.title = title.to_string();
+        n.detail = detail.to_string();
+        Some(n.hwnd)
+    });
+    let Some(hwnd) = hwnd else { return false };
+    unsafe {
+        // The same timer id replaces the running timer.
+        SetTimer(Some(hwnd), TIMER_HIDE, kind.show_ms(), None);
+        // Repainted whole, into the window's back buffer: no erase, no
+        // blank frame.
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    true
+}
+
+/// The monitor's work area (without its taskbar), in pixels.
+fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool().then_some(mi.rcWork)
+}
+
 /// The first monitor, in enumeration order, that is neither the recorded
 /// one nor `busy`.
 fn free_monitor(recorded: HMONITOR, busy: Option<HMONITOR>) -> Option<HMONITOR> {
@@ -126,16 +204,19 @@ fn free_monitor(recorded: HMONITOR, busy: Option<HMONITOR>) -> Option<HMONITOR> 
     list.into_iter().find(|&m| m != recorded && Some(m) != busy)
 }
 
-fn create(monitor: HMONITOR, corner: NoticeCorner, title: &str, detail: &str, error: bool) -> anyhow::Result<()> {
+fn create(
+    monitor: HMONITOR,
+    corner: NoticeCorner,
+    work: RECT,
+    title: &str,
+    detail: &str,
+    kind: NoticeKind,
+) -> anyhow::Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         register_class(instance)?;
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            anyhow::bail!("GetMonitorInfoW failed");
-        }
         let dpi = monitor_dpi(monitor);
-        let r = card_rect(mi.rcWork, dpi, corner);
+        let r = card_rect(work, dpi, corner);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS_NAME,
@@ -162,13 +243,21 @@ fn create(monitor: HMONITOR, corner: NoticeCorner, title: &str, detail: &str, er
                 return Err(e);
             }
         };
-        let r = card_rect(mi.rcWork, dpi, corner);
+        let r = card_rect(work, dpi, corner);
         NOTICE.with(|n| {
-            *n.borrow_mut() =
-                Some(Notice { hwnd, renderer, error, title: title.to_string(), detail: detail.to_string() })
+            *n.borrow_mut() = Some(Notice {
+                hwnd,
+                renderer,
+                kind,
+                title: title.to_string(),
+                detail: detail.to_string(),
+                monitor,
+                corner,
+                work,
+            })
         });
         apply_dwm_style(hwnd);
-        SetTimer(Some(hwnd), TIMER_HIDE, if error { SHOW_ERROR_MS } else { SHOW_MS }, None);
+        SetTimer(Some(hwnd), TIMER_HIDE, kind.show_ms(), None);
         // Above other ordinary windows on that monitor, without activating.
         let _ = SetWindowPos(
             hwnd,
@@ -240,20 +329,28 @@ fn paint(hwnd: HWND) {
     }
 }
 
-/// A coloured disc with a check (saved) or an exclamation mark (failed),
-/// then the title and, below it, the detail.
+/// A coloured disc with a check (done), three dots (working) or an
+/// exclamation mark (failed), then the title and, below it, the detail.
 fn draw(t: &super::render::Target, text: &super::render::Text, n: &Notice) {
     let pad = 2.0 * theme::GRID;
     let (cx, cy) = (pad + ICON / 2.0, HEIGHT / 2.0);
-    let disc = if n.error { theme::RED } else { theme::ACCENT };
+    let disc = if n.kind == NoticeKind::Error { theme::RED } else { theme::ACCENT };
     t.circle(cx, cy, ICON / 2.0, disc);
     let white = Color::rgb(255, 255, 255);
-    if n.error {
-        t.icon_line(cx, cy - 5.0, cx, cy + 1.5, 2.0, white);
-        t.circle(cx, cy + 5.0, 1.2, white);
-    } else {
-        t.icon_line(cx - 5.0, cy + 0.5, cx - 1.5, cy + 4.0, 2.0, white);
-        t.icon_line(cx - 1.5, cy + 4.0, cx + 5.0, cy - 3.5, 2.0, white);
+    match n.kind {
+        NoticeKind::Error => {
+            t.icon_line(cx, cy - 5.0, cx, cy + 1.5, 2.0, white);
+            t.circle(cx, cy + 5.0, 1.2, white);
+        }
+        NoticeKind::Working => {
+            for dx in [-5.0, 0.0, 5.0] {
+                t.circle(cx + dx, cy, 1.5, white);
+            }
+        }
+        NoticeKind::Done => {
+            t.icon_line(cx - 5.0, cy + 0.5, cx - 1.5, cy + 4.0, 2.0, white);
+            t.icon_line(cx - 1.5, cy + 4.0, cx + 5.0, cy - 3.5, 2.0, white);
+        }
     }
     let x = pad + ICON + 1.5 * theme::GRID;
     let w = WIDTH - x - pad;
