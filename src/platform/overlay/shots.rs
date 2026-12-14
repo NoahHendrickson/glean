@@ -253,6 +253,22 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.relayout(t);
             hover(p, t, Id::QualityInfo);
         }),
+        // The fixture captures 1440p at 120 fps, so 300 Mbps is suggested.
+        ("settings-suggested-hover", |p, t| {
+            p.tab = Tab::Settings;
+            p.relayout(t);
+            hover(p, t, Id::UseBitrate(300));
+        }),
+        ("settings-suggested-applied", |p, t| {
+            p.tab = Tab::Settings;
+            p.relayout(t);
+            click(p, t, Id::UseBitrate(300));
+        }),
+        ("settings-suggested-size-unknown", |p, t| {
+            p.tab = Tab::Settings;
+            p.model.capture_size = None;
+            p.relayout(t);
+        }),
     ]
 }
 
