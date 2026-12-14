@@ -1,26 +1,13 @@
-import { mockGitHub, fakeRepo, relayIssue, otherIssue, issueResponse, post, sleep, MARKER } from './helpers.js';
+import { mockGitHub, fakeRepo, relayIssue, otherIssue, issueResponse, post, sleep, makeClock, NOON as NOW, MARKER } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleRequest } from '../lib/relay.js';
+import { handleRequest, readConfig } from '../lib/relay.js';
 import { RateLimiter } from '../lib/ratelimit.js';
 import { DailyGate } from '../lib/daily.js';
 
-const NOW = Date.UTC(2026, 11, 14, 12, 0, 0);
 const DAY = 24 * 60 * 60 * 1000;
 const TOKEN = 'test-token-not-real';
 const LIMIT = { timeout: 5000 };
-
-function makeClock(start = NOW) {
-  let t = start;
-  const now = () => t;
-  now.set = (v) => {
-    t = v;
-  };
-  now.advance = (ms) => {
-    t += ms;
-  };
-  return now;
-}
 
 function setup({ env, routes, repo, perIp = 5, cap = 50, clock = makeClock(), deadlineMs = 2000 } = {}) {
   const fake = repo ?? fakeRepo();
@@ -32,7 +19,7 @@ function setup({ env, routes, repo, perIp = 5, cap = 50, clock = makeClock(), de
   );
   const logs = [];
   const deps = {
-    env: env ?? { GITHUB_TOKEN: TOKEN, DAILY_CAP: String(cap) },
+    config: readConfig(env ?? { GITHUB_TOKEN: TOKEN }),
     fetch: github.fetch,
     limiter: new RateLimiter({ perIpLimit: perIp, now: clock }),
     daily: new DailyGate({ cap, now: clock }),
@@ -161,7 +148,7 @@ test('429 with Retry-After once a caller has sent too many', async () => {
   assert.equal((await run(from(9))).status, 201);
 });
 
-// ---------------------------------------------------------------- daily cap (findings 1, 2, 3, 4, 8)
+// ---------------------------------------------------------------- daily cap
 
 test('daily cap: counts the relay issues created today by their marker, labelled or not', async () => {
   const repo = fakeRepo([
@@ -327,7 +314,7 @@ test('daily cap: two requests at once at 49 of 50 give exactly one issue', async
   assert.equal(s.github.count('POST', '/issues'), 1);
 });
 
-// ---------------------------------------------------------------- creating the issue (findings 5, 6, 12)
+// ---------------------------------------------------------------- creating the issue
 
 const LABEL_422 = { message: 'Validation Failed', errors: [{ resource: 'Label', code: 'invalid', field: 'name' }] };
 
@@ -460,7 +447,7 @@ test('502 when GitHub refuses, without leaking its error or the token', async ()
   assert.equal(JSON.parse(logs[0]).githubStatus, 401);
 });
 
-// ---------------------------------------------------------------- one deadline (finding 7)
+// ---------------------------------------------------------------- one deadline
 
 function slowly(ms, out) {
   return async () => {

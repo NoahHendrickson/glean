@@ -1,13 +1,12 @@
 // Checks a parsed request body against the contract and returns a clean report.
 
-import { cleanText, cleanLine } from './format.js';
+import { cleanText, cleanLine, KINDS, APP_FIELDS } from './format.js';
 
 export const MAX_BODY_BYTES = 16 * 1024;
-export const MAX_TEXT_CHARS = 4000;
-export const MAX_APP_FIELD_CHARS = 200;
-export const KINDS = ['bug', 'feedback'];
-export const APP_FIELDS = ['version', 'os', 'gpu', 'display', 'settings'];
+const MAX_TEXT_CHARS = 4000;
+const MAX_APP_FIELD_CHARS = 200;
 const TOP_FIELDS = ['kind', 'text', 'app'];
+const KIND_NAMES = Object.keys(KINDS);
 
 // Length in Unicode code points, so an emoji counts as one character.
 export function charCount(s) {
@@ -39,7 +38,9 @@ export function validateReport(value) {
     if (!TOP_FIELDS.includes(key)) return fail(`The body has ${fieldName(key)} the relay does not accept.`);
   }
 
-  if (!KINDS.includes(value.kind)) return fail('kind must be "bug" or "feedback".');
+  if (typeof value.kind !== 'string' || !Object.hasOwn(KINDS, value.kind)) {
+    return fail(`kind must be ${KIND_NAMES.map((k) => `"${k}"`).join(' or ')}.`);
+  }
 
   if (typeof value.text !== 'string') return fail('text must be a string.');
   // The limit applies to the text as received (trimmed); emptiness to what is
@@ -52,7 +53,7 @@ export function validateReport(value) {
   if (value.app !== undefined && value.app !== null) {
     if (!isPlainObject(value.app)) return fail('app must be an object.');
     for (const key of Object.keys(value.app)) {
-      if (!APP_FIELDS.includes(key)) return fail(`app has ${fieldName(key)} the relay does not accept.`);
+      if (!Object.hasOwn(APP_FIELDS, key)) return fail(`app has ${fieldName(key)} the relay does not accept.`);
       const raw = value.app[key];
       if (raw === undefined || raw === null) continue;
       if (typeof raw !== 'string') return fail(`app.${key} must be a string.`);

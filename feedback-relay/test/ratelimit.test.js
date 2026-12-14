@@ -1,16 +1,7 @@
-import './helpers.js';
+import { makeClock as clock } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RateLimiter, limitKey, logIp, clientIp, secondsUntilNextUtcDay } from '../lib/ratelimit.js';
-
-function clock(start = Date.UTC(2026, 11, 14, 12, 0, 0)) {
-  let t = start;
-  const now = () => t;
-  now.advance = (ms) => {
-    t += ms;
-  };
-  return now;
-}
+import { RateLimiter, limitKey, logIp, clientIp } from '../lib/ratelimit.js';
 
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
@@ -57,15 +48,11 @@ test('refused attempts do not extend the window', () => {
 test('memory is bounded: the least recently seen callers are dropped', () => {
   const now = clock();
   const rl = new RateLimiter({ perIpLimit: 1, now, maxKeys: 100 });
-  for (let i = 0; i < 1000; i++) rl.check(`k${i}`);
-  assert.equal(rl.hits.size, 100);
-  assert.ok(rl.hits.has('k999'));
-  assert.ok(!rl.hits.has('k0'));
-});
-
-test('secondsUntilNextUtcDay', () => {
-  assert.equal(secondsUntilNextUtcDay(Date.UTC(2026, 0, 1, 23, 59, 30)), 30);
-  assert.equal(secondsUntilNextUtcDay(Date.UTC(2026, 0, 1, 0, 0, 0)), 86400);
+  for (let i = 0; i < 1000; i++) assert.equal(rl.check(`k${i}`).ok, true);
+  // The most recent callers are still remembered and refused...
+  for (let i = 900; i < 1000; i++) assert.equal(rl.check(`k${i}`).ok, false);
+  // ...while the oldest were forgotten to make room.
+  assert.equal(rl.check('k0').ok, true);
 });
 
 test('limit keys: full IPv4, /64 for IPv6, mapped IPv4 unwrapped', () => {

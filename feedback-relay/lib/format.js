@@ -17,6 +17,28 @@
 
 const ZWSP = '\u200B';
 
+// The kinds of report: what each puts before the title and which label it gets.
+export const KINDS = {
+  bug: { title: 'Bug', label: 'bug' },
+  feedback: { title: 'Feedback', label: 'feedback' },
+};
+
+// Every label the relay applies, and how it is created when it is missing.
+export const LABELS = {
+  'from-app': { color: '5319e7', description: 'Sent from the in-app bug button' },
+  bug: { color: 'd73a4a', description: "Something isn't working" },
+  feedback: { color: '0e8a16', description: 'Feedback sent from the app' },
+};
+
+// The app fields the relay accepts, and how each is labelled in the issue.
+export const APP_FIELDS = {
+  version: 'Version',
+  os: 'OS',
+  gpu: 'GPU',
+  display: 'Display',
+  settings: 'Settings',
+};
+
 // The first line of every issue body the relay writes. The daily cap counts
 // the relay's issues by it (see github.js), whatever happened to their
 // labels. An HTML comment, so it does not show on the page.
@@ -55,7 +77,7 @@ export function cleanLine(s) {
 // - after every 6 hex digits in a longer run, so nothing reads as a commit
 //   hash (GitHub links 7 to 40).
 // Backticks become straight quotes, so nothing becomes inline code.
-export function defuse(s) {
+function defuse(s) {
   return s
     .replace(/`/g, "'")
     .replace(/@/g, '@' + ZWSP)
@@ -68,7 +90,7 @@ export function defuse(s) {
 
 // Cuts s to at most max code points, at a word boundary when one is not too
 // far back, and marks the cut with "...".
-export function truncateAtWord(s, max) {
+function truncateAtWord(s, max) {
   const chars = Array.from(s);
   if (chars.length <= max) return s;
   let cut = chars.slice(0, max).join('');
@@ -78,7 +100,7 @@ export function truncateAtWord(s, max) {
 }
 
 export function buildTitle(kind, text) {
-  const prefix = kind === 'bug' ? 'Bug: ' : 'Feedback: ';
+  const prefix = `${KINDS[kind].title}: `;
   const firstLine = cleanText(text).split('\n').map(cleanLine).find((l) => l.length > 0) ?? '';
   const summary = firstLine.length > 0 ? truncateAtWord(firstLine, TITLE_MAX_CHARS) : '(no summary)';
   return prefix + defuse(summary);
@@ -126,26 +148,18 @@ export function fenceFor(content) {
   return '`'.repeat(Math.max(3, longest + 1));
 }
 
-export function codeBlock(content) {
+function codeBlock(content) {
   const fence = fenceFor(content);
   return `${fence}text\n${content}\n${fence}`;
 }
-
-const APP_LABELS = {
-  version: 'Version',
-  os: 'OS',
-  gpu: 'GPU',
-  display: 'Display',
-  settings: 'Settings',
-};
 
 // report: { kind, text, app } as returned by validateReport.
 export function buildBody(report) {
   const parts = [MARKER, codeBlock(wrapLines(report.text)), '', '#### Sent from the app', ''];
 
-  const lines = Object.keys(APP_LABELS)
-    .filter((key) => typeof report.app?.[key] === 'string' && report.app[key].length > 0)
-    .map((key) => `${APP_LABELS[key].padEnd(10)}${cleanLine(report.app[key])}`);
+  const lines = Object.entries(APP_FIELDS)
+    .filter(([key]) => typeof report.app?.[key] === 'string' && report.app[key].length > 0)
+    .map(([key, label]) => `${label.padEnd(10)}${cleanLine(report.app[key])}`);
   if (lines.length > 0) {
     parts.push(codeBlock(lines.join('\n')));
   } else {
@@ -161,5 +175,5 @@ export function buildBody(report) {
 }
 
 export function buildLabels(kind) {
-  return ['from-app', kind === 'bug' ? 'bug' : 'feedback'];
+  return ['from-app', KINDS[kind].label];
 }

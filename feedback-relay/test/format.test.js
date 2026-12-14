@@ -1,7 +1,7 @@
 import './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTitle, buildBody, buildLabels, wrapLines, fenceFor, cleanText, truncateAtWord, MARKER } from '../lib/format.js';
+import { buildTitle, buildBody, buildLabels, wrapLines, fenceFor, cleanText, MARKER, LABELS, KINDS } from '../lib/format.js';
 
 const ZWSP = '\u200B';
 
@@ -23,8 +23,7 @@ test('title is cut near 80 characters at a word boundary', () => {
 });
 
 test('title hard-cuts a single very long word', () => {
-  const summary = truncateAtWord('x'.repeat(300), 80);
-  assert.equal(summary, 'x'.repeat(80) + '...');
+  assert.equal(buildTitle('bug', 'x'.repeat(300)), 'Bug: ' + 'x'.repeat(80) + '...');
 });
 
 test('title collapses whitespace and drops control and bidi characters', () => {
@@ -145,9 +144,14 @@ test('labels are from-app plus the kind', () => {
   assert.deepEqual(buildLabels('feedback'), ['from-app', 'feedback']);
 });
 
-// Finding 9: the title is plain text, but GitHub may still link parts of it.
-// Whatever could be linked or formatted is broken up with zero-width spaces
-// or replaced, and the title still reads the same.
+test('every label the relay can apply has an entry in the label table', () => {
+  for (const kind of Object.keys(KINDS)) {
+    for (const label of buildLabels(kind)) assert.ok(Object.hasOwn(LABELS, label), label);
+  }
+});
+
+// The title is plain text, but GitHub may still link parts of it. What the
+// relay breaks up or replaces is checked here; the title still reads the same.
 test('title: URLs, www. addresses and e-mail addresses cannot be autolinked', () => {
   const title = buildTitle('bug', 'Crash at https://example.com/x, see www.example.org or ftp://h and mail a@b.co');
   assert.ok(!/[a-z][a-z0-9+.-]*:\/\//i.test(title), title);

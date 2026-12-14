@@ -8,15 +8,6 @@
 import { isIP } from 'node:net';
 
 const HOUR_MS = 60 * 60 * 1000;
-const DAY_MS = 24 * HOUR_MS;
-
-export function startOfUtcDay(ms) {
-  return Math.floor(ms / DAY_MS) * DAY_MS;
-}
-
-export function secondsUntilNextUtcDay(ms) {
-  return Math.max(1, Math.ceil((startOfUtcDay(ms) + DAY_MS - ms) / 1000));
-}
 
 export class RateLimiter {
   constructor({ perIpLimit = 5, windowMs = HOUR_MS, now = Date.now, maxKeys = 10000 } = {}) {

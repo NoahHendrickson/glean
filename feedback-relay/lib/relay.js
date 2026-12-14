@@ -1,19 +1,18 @@
 // The request handler, as a plain function from a web Request to a Response.
-// Everything it needs from outside (environment, fetch, clock, limits, log,
+// Everything it needs from outside (configuration, fetch, clock, limits, log,
 // deadline) is passed in, so tests can run it without the network.
 
 import { validateReport, MAX_BODY_BYTES, charCount } from './validate.js';
 import { buildTitle, buildBody, buildLabels } from './format.js';
-import { clientIp, limitKey, logIp, RateLimiter } from './ratelimit.js';
-import { DailyGate } from './daily.js';
+import { clientIp, limitKey, logIp } from './ratelimit.js';
 import { untilDeadline, DeadlineExceeded } from './deadline.js';
 import { createGitHubClient, isValidRepo } from './github.js';
 
-export const DEFAULT_REPO = 'NoahHendrickson/glean';
+const DEFAULT_REPO = 'NoahHendrickson/glean';
 const MAX_DAILY_CAP = 100;
 // The whole request must finish within this, comfortably under the function's
-// maxDuration in vercel.json (20 s).
-export const REQUEST_DEADLINE_MS = 10_000;
+// maxDuration in vercel.json.
+const REQUEST_DEADLINE_MS = 10_000;
 
 function intFromEnv(value, fallback, min, max) {
   const n = Number.parseInt(value ?? '', 10);
@@ -27,15 +26,6 @@ export function readConfig(env) {
     repo: (env.GITHUB_REPO ?? '').trim() || DEFAULT_REPO,
     perHour: intFromEnv(env.RATE_LIMIT_PER_HOUR, 5, 1, 1000),
     dailyCap: intFromEnv(env.DAILY_CAP, 50, 1, MAX_DAILY_CAP),
-  };
-}
-
-// The per-instance state: the per-caller limiter and the daily gate.
-export function stateFromEnv(env, now = Date.now) {
-  const config = readConfig(env);
-  return {
-    limiter: new RateLimiter({ perIpLimit: config.perHour, now }),
-    daily: new DailyGate({ cap: config.dailyCap, now }),
   };
 }
 
@@ -80,13 +70,10 @@ async function readLimited(request, limit, signal) {
   return out;
 }
 
-const TOO_LARGE = 'The body is larger than 16 KB.';
-const DAILY_FULL = 'The relay has taken as many reports as it can today. Please try again tomorrow.';
-const UNREACHABLE = 'GitHub could not be reached. Please try again later.';
-const REFUSED = 'GitHub did not accept the report. Please try again later.';
+const TOO_LARGE = `The body is larger than ${MAX_BODY_BYTES / 1024} KB.`;
 const TIMED_OUT = 'The report could not be sent in time. Please try again later.';
 
-// deps: { env, fetch, limiter, daily, now, log, deadlineMs? }
+// deps: { config (from readConfig), fetch, limiter, daily, now, log, deadlineMs? }
 export async function handleRequest(request, deps) {
   const started = deps.now();
   const signal = AbortSignal.timeout(deps.deadlineMs ?? REQUEST_DEADLINE_MS);
@@ -105,6 +92,12 @@ export async function handleRequest(request, deps) {
     );
     return response;
   };
+
+  // A GitHub step that got no usable answer: out of time, or unreachable.
+  const lost = (err, step, outcome) =>
+    err instanceof DeadlineExceeded
+      ? finish(error(502, TIMED_OUT), { outcome: 'timeout', step })
+      : finish(error(502, 'GitHub could not be reached. Please try again later.'), { outcome });
 
   try {
     if (request.method === 'OPTIONS') {
@@ -147,7 +140,7 @@ export async function handleRequest(request, deps) {
       appFields: Object.keys(report.app).length,
     });
 
-    const config = readConfig(deps.env);
+    const { config } = deps;
     if (!config.token || !isValidRepo(config.repo)) {
       return finish(error(503, 'The relay is not configured yet.'), { outcome: 'not_configured' });
     }
@@ -169,13 +162,17 @@ export async function handleRequest(request, deps) {
     // at a time. If the count cannot be taken, nothing is created.
     let place;
     try {
-      place = await deps.daily.reserve((dayStart) => github.countRelayIssuesSince(dayStart, deps.daily.cap), signal);
+      place = await deps.daily.reserve((dayStart, atLeast) => github.countRelayIssuesSince(dayStart, atLeast), signal);
     } catch (err) {
-      if (err instanceof DeadlineExceeded) return finish(error(502, TIMED_OUT), { outcome: 'timeout', step: 'count' });
-      return finish(error(502, UNREACHABLE), { outcome: 'count_failed' });
+      return lost(err, 'count', 'count_failed');
     }
     if (!place.ok) {
-      return finish(error(429, DAILY_FULL, { 'Retry-After': String(place.retryAfter) }), { outcome: 'limited_daily' });
+      return finish(
+        error(429, 'The relay has taken as many reports as it can today. Please try again tomorrow.', {
+          'Retry-After': String(place.retryAfter),
+        }),
+        { outcome: 'limited_daily' },
+      );
     }
 
     let created;
@@ -188,13 +185,15 @@ export async function handleRequest(request, deps) {
     } catch (err) {
       // The issue may or may not exist: keep the place for a while, never retry.
       place.release('uncertain');
-      if (err instanceof DeadlineExceeded) return finish(error(502, TIMED_OUT), { outcome: 'timeout', step: 'create' });
-      return finish(error(502, UNREACHABLE), { outcome: 'github_unreachable' });
+      return lost(err, 'create', 'github_unreachable');
     }
 
     if (!created.ok) {
       place.release(created.uncertain ? 'uncertain' : 'done');
-      return finish(error(502, REFUSED), { outcome: 'github_refused', githubStatus: created.status });
+      return finish(error(502, 'GitHub did not accept the report. Please try again later.'), {
+        outcome: 'github_refused',
+        githubStatus: created.status,
+      });
     }
     place.release('done');
     return finish(json(201, { ok: true, number: created.number, url: created.url }), {

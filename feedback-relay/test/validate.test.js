@@ -31,6 +31,9 @@ test('rejects a wrong or missing kind', () => {
   bad({ kind: 'Bug', text: 'x' }, /kind must be/);
   bad({ kind: 'question', text: 'x' }, /kind must be/);
   bad({ text: 'x' }, /kind must be/);
+  bad({ kind: ['bug'], text: 'x' }, /kind must be "bug" or "feedback"\./);
+  bad({ kind: 'constructor', text: 'x' }, /kind must be/);
+  bad({ kind: 'bug', text: 'x', app: { toString: 'x' } }, /app has "toString"/);
 });
 
 test('rejects missing, non-string, empty and whitespace-only text', () => {

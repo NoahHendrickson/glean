@@ -8,7 +8,16 @@
 // same moment and both see room.
 
 import { untilDeadline } from './deadline.js';
-import { startOfUtcDay, secondsUntilNextUtcDay } from './ratelimit.js';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function startOfUtcDay(ms) {
+  return Math.floor(ms / DAY_MS) * DAY_MS;
+}
+
+function secondsUntilNextUtcDay(ms) {
+  return Math.max(1, Math.ceil((startOfUtcDay(ms) + DAY_MS - ms) / 1000));
+}
 
 // How long a reservation whose creation had an uncertain outcome (timeout,
 // dropped connection) keeps counting, in case the issue exists after all.
@@ -61,15 +70,15 @@ export class DailyGate {
     return n;
   }
 
-  // count(dayStartMs) returns how many relay issues GitHub has for that day,
-  // or throws. Returns { ok: true, release } or { ok: false, retryAfter }.
+  // count(dayStartMs, cap) returns how many relay issues GitHub has for that
+  // day (it may stop counting at cap), or throws. Returns { ok: true, release } or { ok: false, retryAfter }.
   // Call release('done') once the issue exists or creation definitely failed,
   // release('uncertain') when its outcome is unknown.
   reserve(count, signal) {
     return this.queue.run(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const day = startOfUtcDay(this.now());
-        const existing = await count(day);
+        const existing = await count(day, this.cap);
         // A count that comes back after midnight belongs to the day before.
         if (startOfUtcDay(this.now()) !== day) continue;
         if (existing + this.pendingFor(day) >= this.cap) {

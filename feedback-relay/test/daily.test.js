@@ -1,20 +1,10 @@
-import './helpers.js';
+import { makeClock as clock, NOON } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DailyGate } from '../lib/daily.js';
 import { DeadlineExceeded } from '../lib/deadline.js';
 
-const NOON = Date.UTC(2026, 11, 14, 12, 0, 0);
 const never = new AbortController().signal;
-
-function clock(start = NOON) {
-  let t = start;
-  const now = () => t;
-  now.set = (v) => {
-    t = v;
-  };
-  return now;
-}
 
 test('reserves while the count plus pending reservations is under the cap', async () => {
   const gate = new DailyGate({ cap: 3, now: clock() });
@@ -97,4 +87,14 @@ test('a waiter whose deadline passes leaves the queue without blocking the rest'
   finishFirst(0);
   assert.equal((await first).ok, true);
   assert.equal((await third).ok, true);
+});
+
+test('Retry-After on a full day is the time to the next UTC day', async () => {
+  for (const [at, expected] of [
+    [Date.UTC(2026, 0, 1, 23, 59, 30), 30],
+    [Date.UTC(2026, 0, 1, 0, 0, 0), 86400],
+  ]) {
+    const gate = new DailyGate({ cap: 1, now: clock(at) });
+    assert.equal((await gate.reserve(async () => 1, never)).retryAfter, expected);
+  }
 });

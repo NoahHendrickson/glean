@@ -7,6 +7,21 @@ globalThis.fetch = () => {
 
 export const MARKER = '<!-- reverie-feedback-relay -->';
 
+export const NOON = Date.UTC(2026, 11, 14, 12, 0, 0);
+
+// A clock for tests: call it for the time, set() or advance() it.
+export function makeClock(start = NOON) {
+  let t = start;
+  const now = () => t;
+  now.set = (v) => {
+    t = v;
+  };
+  now.advance = (ms) => {
+    t += ms;
+  };
+  return now;
+}
+
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

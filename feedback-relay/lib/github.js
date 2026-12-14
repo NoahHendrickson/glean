@@ -3,26 +3,14 @@
 // environment.
 
 import { untilDeadline, DeadlineExceeded } from './deadline.js';
-import { MARKER } from './format.js';
+import { MARKER, LABELS } from './format.js';
 
 const API = 'https://api.github.com';
-
-const LABELS = {
-  'from-app': { color: '5319e7', description: 'Sent from the in-app bug button' },
-  bug: { color: 'd73a4a', description: "Something isn't working" },
-  feedback: { color: '0e8a16', description: 'Feedback sent from the app' },
-};
 
 const PER_PAGE = 100;
 // At most this many pages of today's issues are read to find the relay's own.
 // A day with more issues than that (500) is not counted; the relay refuses.
 const MAX_PAGES = 5;
-
-// The request to GitHub may or may not have arrived: a network error, a
-// dropped connection or the deadline.
-export class GitHubUnreachable extends Error {}
-// GitHub answered, but the daily count could not be taken from the answer.
-export class CountFailed extends Error {}
 
 export function isValidRepo(repo) {
   return typeof repo === 'string' && /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repo);
@@ -39,7 +27,7 @@ export function createGitHubClient({ token, repo, fetch, signal }) {
   const base = `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 
   // Returns { status, data }. Throws DeadlineExceeded when the request's
-  // deadline passes, GitHubUnreachable on any other failure to get an answer.
+  // deadline passes, an Error on any other failure to get an answer.
   async function call(method, path, body) {
     try {
       const response = await untilDeadline(
@@ -67,15 +55,14 @@ export function createGitHubClient({ token, repo, fetch, signal }) {
       return { status: response.status, data };
     } catch (err) {
       if (err instanceof DeadlineExceeded || signal.aborted) throw new DeadlineExceeded();
-      throw new GitHubUnreachable();
+      throw new Error('GitHub could not be reached.');
     }
   }
 
   // How many issues the relay created at or after sinceMs, found by the
   // marker at the start of their body. Pull requests are left out. Stops
   // early once atLeast is reached, since the caller only needs to know that.
-  // Throws CountFailed, GitHubUnreachable or DeadlineExceeded when it cannot
-  // be sure of the number.
+  // Throws (DeadlineExceeded, or an Error) when it cannot be sure of the number.
   async function countRelayIssuesSince(sinceMs, atLeast) {
     const since = encodeURIComponent(new Date(sinceMs).toISOString());
     let count = 0;
@@ -86,25 +73,24 @@ export function createGitHubClient({ token, repo, fetch, signal }) {
         'GET',
         `/issues?state=all&since=${since}&sort=created&direction=desc&per_page=${PER_PAGE}&page=${page}`,
       );
-      if (status !== 200 || !Array.isArray(data)) throw new CountFailed();
+      if (status !== 200 || !Array.isArray(data)) throw new Error('The day\'s issues could not be counted.');
       for (const item of data) {
         const created = Date.parse(item?.created_at);
-        if (!Number.isFinite(created)) throw new CountFailed();
+        if (!Number.isFinite(created)) throw new Error('The day\'s issues could not be counted.');
         if (created < sinceMs) return count;
         if (item.pull_request) continue;
         if (typeof item.body === 'string' && item.body.startsWith(MARKER)) count++;
       }
       if (count >= atLeast || data.length < PER_PAGE) return count;
     }
-    throw new CountFailed();
+    throw new Error('The day\'s issues could not be counted.');
   }
 
   // Labels are optional: true only if every label now exists.
   async function ensureLabels(labels) {
     try {
       for (const label of labels) {
-        const spec = LABELS[label] ?? { color: 'ededed', description: '' };
-        const { status } = await call('POST', '/labels', { name: label, ...spec });
+        const { status } = await call('POST', '/labels', { name: label, ...LABELS[label] });
         if (status !== 201 && status !== 422) return false; // 422: it exists already
       }
       return true;
@@ -120,7 +106,7 @@ export function createGitHubClient({ token, repo, fetch, signal }) {
   // - Any other refusal: { ok: false, status, uncertain: false }.
   // - A 201 without a usable issue number: { ok: false, status: 201, uncertain: true }.
   // - Success: { ok: true, number, url, labelled }.
-  // Throws GitHubUnreachable or DeadlineExceeded when a creation's outcome is
+  // Throws (DeadlineExceeded, or an Error) when a creation's outcome is
   // unknown; such a creation is never repeated.
   async function createIssue({ title, body, labels }) {
     const attempt = (withLabels) => call('POST', '/issues', withLabels ? { title, body, labels } : { title, body });

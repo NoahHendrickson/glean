@@ -17,7 +17,7 @@ lib/relay.js        request handling, in order: method, type, size, JSON, valida
 lib/validate.js     body validation
 lib/format.js       cleaning, title, body, labels, the body marker
 lib/ratelimit.js    per-caller limit, IP handling
-lib/daily.js        daily cap: reservations, one request at a time
+lib/daily.js        daily cap, UTC days
 lib/deadline.js     the one deadline per request
 lib/github.js       the GitHub REST calls, including the daily count
 test/               unit tests (node:test, GitHub mocked)
@@ -68,7 +68,7 @@ where noted:
 | 204 | no body, `Allow: POST, OPTIONS` | OPTIONS. This is part of the contract: OPTIONS is answered, not refused. No CORS headers: the caller is a desktop app, not a browser. |
 | 429 | `{"ok": false, "error": "..."}` and `Retry-After: <seconds>` | Too many from this address, or the day's cap is reached. |
 | 429 | plain text `Too Many Requests`, no `Retry-After` | The Vercel Firewall rule (below) stopped a caller that is hammering the endpoint. A well-behaved app hits the function's own JSON 429 first. |
-| 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached; the day's count could not be taken (nothing is created then); GitHub's answer was unusable; or the request ran out of time (10 s for the whole request, including reading the body). |
+| 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached; the day's count could not be taken (nothing is created then); GitHub's answer was unusable; or the request ran out of time (see Time limit). |
 | 503 | `{"ok": false, "error": "The relay is not configured yet."}` | No `GITHUB_TOKEN`, or `GITHUB_REPO` is not `owner/name`. |
 | 500 | `{"ok": false, "error": "Something went wrong in the relay."}` | An unexpected error. Should not happen. |
 
@@ -202,13 +202,10 @@ every request, and the Redis-style stores come from the Marketplace (Upstash
 and others) and need accepting a provider's terms, so none was added. If the owner adds one later, the
 per-caller limit in `lib/ratelimit.js` is the part to move into it.
 
-Bodies over 16 KB are refused before parsing.
-
 ## Time limit
 
 The whole request has one deadline of 10 seconds (`REQUEST_DEADLINE_MS` in
-`lib/relay.js`), well under the function's `maxDuration` of 20 seconds in
-`vercel.json`. It covers reading the request body, waiting for the daily-cap
+`lib/relay.js`), well under the function's `maxDuration` in `vercel.json`. It covers reading the request body, waiting for the daily-cap
 queue, every GitHub call and reading every GitHub answer. When it runs out,
 the relay answers the JSON 502 and logs the request, rather than letting the
 host cut it off with its own error.
@@ -311,7 +308,8 @@ new one is deployed.
 2. Redeploy.
 
 The default in `lib/relay.js` (`DEFAULT_REPO`) is the only other place the
-name appears; update it when convenient. A fine-grained token selects the
+code names the repository (the tests and this README also mention it);
+update it when convenient. A fine-grained token selects the
 repository itself, not its name, so the token keeps working after a rename.
 Until `GITHUB_REPO` is updated, GitHub redirects the old name. Depending on
 the redirect, the issue is either still created in the renamed repository or
