@@ -123,7 +123,7 @@ impl HoldTracker {
                 "held frames in {what}, holds {from}-{} of {total} (#position from the start counted in frame intervals \
                  (nominal: after a stall it is not the file's frame number), ms from the start: \
                  missed frame composed ms after the tick, frame intervals between the frames captured either side; \
-                 x2 = two frames held, T = next to a thrown-away frame, L = the video loop itself was late, \
+                 x2 = two frames held, T = next to a thrown-away frame (routine when the monitor is faster than the recording), L = the video loop itself was late, \
                  L? = unclear: the loop read late, but no frame was captured for that tick either):",
                 from + chunk.len() - 1
             );

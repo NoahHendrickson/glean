@@ -17,7 +17,9 @@
 //!   was captured in between, which may be the screen not updating (the
 //!   game's or the compositor's gap) or capture not delivering one.
 //! - whether a tick next to it took more than one frame from the pool, so
-//!   that a frame was thrown away (a repeat-then-skip: a phase problem).
+//!   that a frame was thrown away. On a monitor faster than the recording
+//!   that is routine and says little; on one at the recording rate it is a
+//!   repeat-then-skip, the tick landing on the frame arrivals.
 //!
 //! A hold where the video loop itself ran late is counted on its own:
 //! overdue ticks run back to back, the first takes every queued frame and the
@@ -282,8 +284,7 @@ impl HoldTracker {
 
     /// Adds a tick to the busy window; returns whether the picture is busy:
     /// the last second's ticks (a sliding window, full) had at least 85% new
-    /// frames. The 85% is `pacing::RateGuard`'s threshold for a busy screen;
-    /// it judges separate 2 s windows and has a 99% ceiling, this has none.
+    /// frames.
     fn push_window(&mut self, new: bool) -> bool {
         let (word, bit) = (self.pos / 64, 1u64 << (self.pos % 64));
         let old = self.bits[word] & bit != 0;
