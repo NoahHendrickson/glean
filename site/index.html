@@ -18,11 +18,11 @@
     (function () {
       var root = document.documentElement;
       function fit() {
-        var w = root.clientWidth;
-        var s = Math.min(w / 2560, window.innerHeight / 1440, 1.5);
+        var w = root.clientWidth, h = window.innerHeight;
+        if (!w || !h) return;
+        var s = Math.min(w / 2560, h / 1440, 1.5);
         root.style.setProperty('--s', String(s));
         root.style.setProperty('--g', String(Math.max(0, (w / s - 2560) / 2)));
-        root.style.setProperty('--ps', String(Math.min(w * 0.95, 900) / 920));
       }
       fit();
       window.addEventListener('resize', fit);
@@ -30,17 +30,6 @@
   </script>
 </head>
 <body>
-  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
-    <symbol id="i-chevron" viewBox="0 0 16 16"><path d="M12 6s-2.946 4-4 4c-1.054 0-4-4-4-4" fill="none" stroke="#fff" stroke-opacity=".65" stroke-width="1.33333" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="i-minus" viewBox="0 0 16 16"><path d="M13.3333 8H2.66667" fill="none" stroke="#fff" stroke-width="1.33333" stroke-linecap="round"/></symbol>
-    <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 2.66667V13.3333M13.3333 8H2.66667" fill="none" stroke="#fff" stroke-width="1.33333" stroke-linecap="round"/></symbol>
-    <symbol id="i-info" viewBox="0 0 16 16"><path d="M8 7.333c.368 0 .666.299.666.667v2.666a.667.667 0 0 1-1.333 0V8c0-.368.299-.667.667-.667ZM8 4.666a.834.834 0 1 1 0 1.667.834.834 0 0 1 0-1.667Z" fill="#fff"/><path d="M8 .666A7.334 7.334 0 1 1 8 15.333 7.334 7.334 0 0 1 8 .666ZM8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2Z" fill="#fff" fill-rule="evenodd"/></symbol>
-    <symbol id="i-pause" viewBox="0 0 16 16"><path d="M5.5 3c.707 0 1.06 0 1.28.274.22.275.22.717.22 1.601v6.25c0 .884 0 1.326-.22 1.6-.22.275-.573.275-1.28.275-.707 0-1.06 0-1.28-.274C4 12.45 4 12.009 4 11.125v-6.25c0-.884 0-1.326.22-1.6C4.44 3 4.793 3 5.5 3Zm5 0c.707 0 1.06 0 1.28.274.22.275.22.717.22 1.601v6.25c0 .884 0 1.326-.22 1.6-.22.275-.573.275-1.28.275-.707 0-1.06 0-1.28-.274C9 12.45 9 12.009 9 11.125v-6.25c0-.884 0-1.326.22-1.6C9.44 3 9.793 3 10.5 3Z" fill="#fff"/></symbol>
-    <symbol id="i-gamepad" viewBox="0 0 16 16"><path d="M8 1.334c2.5 0 3.75 0 4.626.636.283.206.532.455.737.738C14 3.584 14 4.834 14 7.334v1.333c0 2.5 0 3.75-.637 4.626a3.33 3.33 0 0 1-.737.737c-.876.637-2.126.637-4.626.637s-3.75 0-4.626-.637a3.33 3.33 0 0 1-.737-.737C2 12.417 2 11.167 2 8.667V7.334c0-2.5 0-3.75.637-4.626.205-.283.454-.532.737-.738C4.25 1.334 5.5 1.334 8 1.334ZM6 9.5a.5.5 0 0 0-.5.5v.833h-.833a.5.5 0 0 0 0 1H5.5v.834a.5.5 0 0 0 1 0v-.834h.834a.5.5 0 0 0 0-1H6.5V10a.5.5 0 0 0-.5-.5Zm5.333.667a.5.5 0 0 0-.5.5V12a.5.5 0 0 0 1 0v-1.333a.5.5 0 0 0-.5-.5ZM6.333 4c-.517 0-.776 0-.98.085a1.08 1.08 0 0 0-.602.6c-.084.205-.084.465-.084.982 0 .517 0 .776.084.98.113.273.33.49.602.602.204.085.463.084.98.084h3.334c.517 0 .776 0 .98-.084.273-.113.49-.33.602-.602.085-.204.084-.463.084-.98 0-.518 0-.777-.084-.982a1.08 1.08 0 0 0-.602-.6C10.443 4 10.184 4 9.667 4H6.333Z" fill="#fff"/></symbol>
-    <symbol id="i-close" viewBox="0 0 16 16"><path d="M12.666 12.667 3.333 3.334m9.334-.001-9.333 9.333" fill="none" stroke="#fff" stroke-width="1.33333" stroke-linecap="round"/></symbol>
-    <symbol id="i-folder" viewBox="0 0 16 16"><path d="M9.11 4.33h1.557c1.885 0 2.828 0 3.414.585.586.586.586 1.529.586 3.415v1.337c0 1.885 0 2.828-.586 3.414-.586.586-1.529.586-3.414.586H5.333c-1.885 0-2.828 0-3.414-.586-.586-.586-.586-1.529-.586-3.414V5.995c0-1.559 0-2.338.411-2.876.108-.141.234-.267.375-.375.538-.41 1.317-.41 2.876-.41.45 0 .674 0 .881.069.056.019.11.041.163.067.196.096.356.255.675.571l.518.515c.385.381.577.572.821.673.244.1.515.1 1.057.1Z" fill="none" stroke="#fff" stroke-opacity=".65" stroke-width="1.33333" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  </svg>
-
   <main class="hero">
     <div class="stage">
       <div class="copy">
@@ -79,71 +68,194 @@
       <div class="scene">
       <img class="portrait" src="img/portrait.svg" width="730" height="1200" alt="" fetchpriority="high">
       <div class="shot">
-      <div class="panel" role="img" aria-label="The Reverie Settings panel: frame rate, bitrate, codec, replay length, audio tracks, hotkeys and clip folder">
-        <div class="p-head" aria-hidden="true">
-          <span class="p-brand"><img src="img/mark-white.svg" width="22.8" height="12" alt="">Reverie</span>
-          <span class="p-status">
-            <span class="face icon"><svg><use href="#i-pause"/></svg></span>
-            <span class="chip"><i class="dot"></i>Replay ON<span class="dim">2:00 of 2:00</span><span class="dim">1.8 GB</span></span>
-            <span class="chip tall"><svg><use href="#i-gamepad"/></svg>Starfall</span>
-          </span>
-          <span class="icon bare"><svg><use href="#i-close"/></svg></span>
-        </div>
-
-        <div class="p-tabs" aria-hidden="true">
-          <span class="seg-track"><span class="seg">Clips</span><span class="seg on">Settings</span></span>
-        </div>
-
-        <div class="p-group" aria-hidden="true">
-          <h2>Video</h2>
-          <div class="row"><span class="lbl">Frame rate</span>
-            <span class="seg-track"><span class="seg">60 fps</span><span class="seg on">120 fps</span><span class="seg">144 fps</span><span class="seg">240 fps</span></span>
-          </div>
-          <div class="row"><span class="lbl">Bitrate</span>
-            <span class="face icon"><svg><use href="#i-minus"/></svg></span>
-            <span class="face value">150 Mbps</span>
-            <span class="face icon"><svg><use href="#i-plus"/></svg></span>
-          </div>
-          <div class="row"><span class="lbl">Codec</span>
-            <span class="face select" style="width:104px">AV1<svg><use href="#i-chevron"/></svg></span>
-            <span class="face select off" style="width:220px">2560x1440</span>
-          </div>
-          <div class="row"><span class="lbl">Replay buffer</span>
-            <span class="face select" style="width:104px">SSD<svg><use href="#i-chevron"/></svg></span>
-            <span class="face icon"><svg><use href="#i-info"/></svg></span>
-          </div>
-          <div class="row"><span class="lbl">Replay length</span>
-            <span class="seg-track"><span class="seg">30 s</span><span class="seg">1 min</span><span class="seg on">2 min</span><span class="seg">5 min</span><span class="seg">10 min</span><span class="seg">Custom</span></span>
-          </div>
-        </div>
-        <hr>
-        <div class="p-group" aria-hidden="true">
-          <h2>Audio</h2>
-          <div class="row"><span class="lbl">Clip audio</span><span class="face select wide">One track<svg><use href="#i-chevron"/></svg></span></div>
-          <div class="row"><span class="lbl">Recording audio</span><span class="face select wide">Mix + separate<svg><use href="#i-chevron"/></svg></span></div>
-          <div class="row"><span class="lbl">Microphone</span><span class="face select wide">Windows default (Microphone (Shure MV7))<svg><use href="#i-chevron"/></svg></span></div>
-          <div class="row"><span class="lbl">System audio</span><span class="face select wide">Windows default (Speakers (Realtek(R) Audio))<svg><use href="#i-chevron"/></svg></span></div>
-        </div>
-        <hr>
-        <div class="p-group" aria-hidden="true">
-          <h2>Hotkeys</h2>
-          <div class="row"><span class="lbl">Save clip</span><span class="well keys"><kbd>Alt</kbd><b>+</b><kbd>F10</kbd></span></div>
-          <div class="row"><span class="lbl">Start or stop recording</span><span class="well keys"><kbd>Alt</kbd><b>+</b><kbd>F9</kbd></span></div>
-          <div class="row"><span class="lbl">Open this panel</span><span class="well keys"><kbd>Alt</kbd><b>+</b><kbd>P</kbd></span></div>
-        </div>
-        <hr>
-        <div class="p-group" aria-hidden="true">
-          <div class="row"><span class="lbl">Folder</span>
-            <span class="well path"><svg><use href="#i-folder"/></svg>%USERPROFILE%\Videos\Reverie<span class="link">Change</span></span>
-          </div>
-        </div>
-        <hr>
-        <div class="p-foot" aria-hidden="true">
-          <span class="btn primary">Save</span>
-          <span class="btn face">Revert</span>
-          <span class="dim">Applying restarts the replay buffer.</span>
-        </div>
-        <i class="thumb" aria-hidden="true"></i>
+      <div class="panel" role="img" aria-label="The Reverie Settings panel: frame rate, bitrate, quality, codec, replay buffer, audio tracks, hotkeys and screens">
+<!-- Rendered from glean's overlay paint code (src/platform/overlay), Settings tab at 920 x 784. -->
+<svg class='settings' viewBox='0 0 920 784' width='920' height='784' aria-hidden='true'>
+<path transform='translate(24,26)' d='M18.195 11.078C19.624 10.506 20.784 9.762 21.584 8.905C22.383 8.049 22.8 7.103 22.8 6.144C22.8 4.514 21.598 2.952 19.461 1.799C17.323 0.647 14.423 0 11.4 0C8.376 0 5.476 0.647 3.338 1.799C1.201 2.952 0 4.514 0 6.144C-1.014e-06 7.103 0.416 8.049 1.215 8.905C2.015 9.762 3.175 10.506 4.604 11.078C4.644 11.093 4.686 11.099 4.729 11.095C4.771 11.090 4.812 11.075 4.847 11.051C4.882 11.027 4.911 10.995 4.931 10.957C4.951 10.920 4.961 10.878 4.961 10.835V6.761C4.961 6.737 4.955 6.714 4.943 6.693C4.930 6.673 4.913 6.656 4.892 6.645C4.029 6.185 3.513 5.642 3.401 5.077C3.290 4.511 3.587 3.945 4.260 3.440C4.932 2.935 5.955 2.511 7.215 2.215C8.475 1.920 9.923 1.763 11.4 1.763C12.876 1.763 14.324 1.920 15.584 2.215C16.844 2.511 17.867 2.935 18.54 3.440C19.212 3.945 19.509 4.511 19.398 5.077C19.286 5.642 18.770 6.185 17.907 6.645C17.886 6.656 17.869 6.673 17.856 6.693C17.844 6.714 17.838 6.737 17.838 6.761V10.835C17.838 10.878 17.848 10.920 17.868 10.957C17.888 10.995 17.917 11.027 17.952 11.051C17.987 11.075 18.028 11.090 18.070 11.095C18.113 11.099 18.156 11.093 18.195 11.078ZM14.572 7.894V11.738C14.572 11.776 14.580 11.814 14.596 11.849C14.612 11.883 14.636 11.914 14.665 11.938C14.694 11.963 14.728 11.980 14.764 11.990C14.801 12.000 14.839 12.002 14.877 11.996C15.583 11.874 16.266 11.715 16.915 11.521C16.969 11.505 17.016 11.472 17.050 11.427C17.084 11.382 17.102 11.327 17.102 11.271V7.384C17.102 7.342 17.092 7.302 17.073 7.265C17.054 7.228 17.026 7.196 16.992 7.172C16.959 7.147 16.920 7.132 16.879 7.126C16.838 7.120 16.796 7.124 16.756 7.137C16.168 7.340 15.504 7.508 14.787 7.637C14.727 7.648 14.672 7.679 14.633 7.726C14.594 7.773 14.572 7.833 14.572 7.894ZM8.227 7.894V11.738C8.227 11.776 8.219 11.814 8.203 11.849C8.187 11.883 8.163 11.914 8.134 11.938C8.105 11.963 8.071 11.980 8.035 11.990C7.998 12.000 7.960 12.002 7.922 11.996C7.216 11.874 6.533 11.715 5.884 11.521C5.830 11.505 5.783 11.472 5.749 11.427C5.715 11.382 5.697 11.327 5.697 11.271V7.384C5.697 7.342 5.707 7.302 5.726 7.265C5.745 7.228 5.773 7.196 5.807 7.172C5.840 7.147 5.879 7.132 5.920 7.126C5.962 7.120 6.003 7.124 6.043 7.137C6.631 7.340 7.295 7.508 8.012 7.637C8.073 7.648 8.127 7.679 8.166 7.726C8.206 7.773 8.227 7.833 8.227 7.894Z' fill='#fff'/>
+<text x='52.8' y='36.95' class='mono' font-weight='500' font-size='14' fill='#fff'>Reverie</text>
+<path transform='translate(880,24) scale(0.666)' d='M18.999 19L5 5.000 M19 5L5.000 18.999' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<path transform='translate(844,24) scale(0.666)' d='M15.5 12C15.5 13.933 13.933 15.5 12 15.5C10.067 15.5 8.5 13.933 8.5 12C8.5 10.067 10.067 8.5 12 8.5C13.933 8.5 15.5 10.067 15.5 12ZM21.011 14.096C21.532 13.955 21.793 13.885 21.896 13.750C22 13.616 22 13.399 22 12.966V11.033C22 10.600 22 10.383 21.896 10.249C21.793 10.114 21.532 10.044 21.011 9.903C19.060 9.377 17.839 7.338 18.343 5.400C18.481 4.867 18.550 4.601 18.484 4.445C18.418 4.289 18.229 4.181 17.849 3.965L16.125 2.986C15.752 2.775 15.566 2.669 15.399 2.692C15.232 2.714 15.044 2.902 14.667 3.278C13.208 4.734 10.793 4.734 9.334 3.278C8.957 2.902 8.768 2.714 8.601 2.692C8.434 2.669 8.248 2.775 7.876 2.986L6.151 3.965C5.772 4.181 5.582 4.288 5.516 4.445C5.450 4.601 5.519 4.867 5.658 5.400C6.161 7.338 4.939 9.377 2.989 9.903C2.467 10.044 2.206 10.114 2.103 10.249C2 10.383 2 10.600 2 11.033V12.966C2 13.399 2 13.616 2.103 13.750C2.206 13.885 2.467 13.955 2.989 14.096C4.939 14.622 6.160 16.661 5.656 18.599C5.518 19.132 5.449 19.398 5.515 19.554C5.581 19.711 5.770 19.818 6.150 20.034L7.874 21.013C8.247 21.224 8.433 21.330 8.600 21.307C8.767 21.285 8.955 21.097 9.332 20.721C10.792 19.264 13.208 19.264 14.668 20.721C15.045 21.097 15.234 21.285 15.401 21.307C15.568 21.330 15.754 21.224 16.126 21.013L17.851 20.034C18.230 19.818 18.420 19.711 18.486 19.554C18.552 19.398 18.483 19.132 18.344 18.599C17.841 16.661 19.060 14.622 21.011 14.096Z' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='281.5' y='15.5' width='33' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='280.5' y='14.5' width='35' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='282' y='16' width='32' height='32' rx='6' fill='#575757'/>
+<rect x='282.5' y='16.5' width='31' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<path transform='translate(290,24) scale(0.666)' d='M8.25 4.5C9.310 4.5 9.840 4.499 10.170 4.911C10.499 5.323 10.5 5.986 10.5 7.312V16.687C10.5 18.013 10.499 18.676 10.170 19.088C9.840 19.5 9.310 19.5 8.25 19.5C7.189 19.5 6.659 19.5 6.329 19.088C6.000 18.676 6 18.013 6 16.687V7.312C6 5.986 6.000 5.323 6.329 4.911C6.659 4.499 7.189 4.5 8.25 4.5ZM15.75 4.5C16.810 4.5 17.340 4.5 17.670 4.911C17.999 5.323 18 5.986 18 7.312V16.687C18 18.013 17.999 18.676 17.670 19.088C17.340 19.5 16.810 19.5 15.75 19.5C14.689 19.5 14.159 19.5 13.829 19.088C13.500 18.676 13.5 18.013 13.5 16.687V7.312C13.5 5.986 13.500 5.323 13.829 4.911C14.159 4.5 14.689 4.5 15.75 4.5Z' fill='#ffffff' fill-rule='evenodd'/>
+<rect x='322' y='16' width='212' height='32' rx='6' fill='rgba(255,255,255,0.08)'/>
+<circle class='dot' cx='333.5' cy='32' r='3.5' fill='#1f9d57'/>
+<text x='343' y='36.248' text-anchor='start' font-weight='400' font-size='12' fill='#ffffff' xml:space='preserve'>Replay ON</text>
+<text x='408' y='36.248' text-anchor='start' font-weight='400' font-size='12' fill='rgba(255,255,255,0.45)' xml:space='preserve'>1:00 of 1:00</text>
+<text x='487' y='36.248' text-anchor='start' font-weight='400' font-size='12' fill='rgba(255,255,255,0.45)' xml:space='preserve'>1.4 GB</text>
+<rect x='542' y='16' width='96' height='32' rx='6' fill='rgba(255,255,255,0.08)'/>
+<path transform='translate(552,24) scale(0.666)' d='M12 1.999C15.749 1.999 17.624 1.999 18.939 2.954C19.363 3.263 19.736 3.637 20.045 4.062C20.999 5.376 21 7.251 21 11.001V13.000C21 16.750 20.999 18.625 20.045 19.939C19.736 20.363 19.363 20.737 18.939 21.045C17.624 22.000 15.749 22.000 12 22.000C8.250 22.000 6.375 22.000 5.061 21.045C4.636 20.737 4.263 20.363 3.955 19.939C3.000 18.625 3 16.750 3 13.000V11.001C3 7.251 3.000 5.376 3.955 4.062C4.263 3.637 4.636 3.263 5.061 2.954C6.375 1.999 8.250 1.999 12 1.999ZM9 14.25C8.586 14.250 8.25 14.586 8.25 15V16.249H7.000C6.586 16.249 6.250 16.585 6.250 16.999C6.250 17.413 6.586 17.749 7.000 17.749H8.25V19.000C8.250 19.414 8.586 19.750 9 19.750C9.413 19.750 9.749 19.414 9.75 19.000V17.749H11.001C11.414 17.749 11.751 17.413 11.751 16.999C11.750 16.585 11.414 16.249 11.001 16.249H9.75V15C9.75 14.585 9.414 14.250 9 14.25ZM16.999 15.250C16.585 15.250 16.249 15.586 16.249 16.000V18C16.249 18.413 16.585 18.749 16.999 18.75C17.413 18.75 17.749 18.413 17.749 18V16.000C17.749 15.586 17.413 15.250 16.999 15.250ZM9.499 6C8.723 6 8.335 6.000 8.028 6.127C7.620 6.296 7.295 6.620 7.126 7.028C6.999 7.334 7.000 7.723 7.000 8.500C7.000 9.276 6.999 9.665 7.126 9.971C7.295 10.379 7.620 10.704 8.028 10.873C8.335 11.000 8.723 10.999 9.499 10.999H14.500C15.276 10.999 15.665 11.000 15.971 10.873C16.379 10.704 16.704 10.379 16.873 9.971C17.000 9.665 16.999 9.276 16.999 8.500C16.999 7.723 17.000 7.334 16.873 7.028C16.704 6.620 16.379 6.296 15.971 6.127C15.665 6.000 15.276 6 14.500 6H9.499Z' fill='#ffffff' fill-rule='evenodd'/>
+<text x='574' y='36.248' text-anchor='start' font-weight='400' font-size='12' fill='#ffffff' xml:space='preserve'>Destiny 2</text>
+<rect x='0' y='63' width='920' height='1' rx='0' fill='rgba(255,255,255,0.08)'/>
+<rect x='24' y='80' width='141' height='32' rx='8' fill='rgba(255,255,255,0.08)'/>
+<text x='53.5' y='100.956' text-anchor='middle' font-weight='400' font-size='14' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Clips</text>
+<rect x='84.5' y='81.5' width='79' height='29' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='83.5' y='80.5' width='81' height='31' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='85' y='82' width='78' height='28' rx='6' fill='#575757'/>
+<rect x='85.5' y='82.5' width='77' height='27' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='124' y='100.956' text-anchor='middle' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>Settings</text>
+<svg x='0' y='120' width='920' height='664' viewBox='0 120 920 664'>
+<text x='24' y='140.602' text-anchor='start' font-weight='500' font-size='13' fill='#ffffff' xml:space='preserve'>Video</text>
+<text x='24' y='172.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Quality</text>
+<rect x='191.5' y='151.5' width='105' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='150.5' width='107' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='152' width='104' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='152.5' width='103' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='172.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>120 fps</text>
+<path transform='translate(272,160) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='311.5' y='151.5' width='33' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='310.5' y='150.5' width='35' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='312' y='152' width='32' height='32' rx='6' fill='#575757'/>
+<rect x='312.5' y='152.5' width='31' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<path transform='translate(320,160) scale(0.666)' d='M20 12L4 12' fill='none' stroke='#ffffff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='351.5' y='151.5' width='123' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='350.5' y='150.5' width='125' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='352' y='152' width='122' height='32' rx='6' fill='#575757'/>
+<rect x='352.5' y='152.5' width='121' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='413' y='172.956' text-anchor='middle' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>up to 120 Mbps</text>
+<rect x='481.5' y='151.5' width='33' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='480.5' y='150.5' width='35' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='482' y='152' width='32' height='32' rx='6' fill='#575757'/>
+<rect x='482.5' y='152.5' width='31' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<path transform='translate(490,160) scale(0.666)' d='M12 4V20M20 12H4' fill='none' stroke='#ffffff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='529.5' y='151.5' width='105' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='528.5' y='150.5' width='107' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='530' y='152' width='104' height='32' rx='6' fill='#575757'/>
+<rect x='530.5' y='152.5' width='103' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='541' y='172.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>High</text>
+<path transform='translate(610,160) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='641.5' y='151.5' width='33' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='640.5' y='150.5' width='35' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='642' y='152' width='32' height='32' rx='6' fill='#575757'/>
+<rect x='642.5' y='152.5' width='31' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<path transform='translate(650,160) scale(0.666)' d='M12 10.999C12.551 10.999 12.998 11.448 12.999 12V15.999C12.999 16.551 12.552 16.999 12 16.999C11.447 16.999 10.999 16.551 10.999 15.999V12C10.999 11.448 11.448 10.999 12 10.999ZM12.127 7.006C12.757 7.070 13.249 7.603 13.249 8.25C13.249 8.939 12.690 9.499 12 9.499C11.353 9.499 10.820 9.007 10.756 8.377L10.749 8.25L10.756 8.121C10.820 7.491 11.353 6.999 12 6.999L12.127 7.006Z M12 0.999C18.074 0.999 22.999 5.925 22.999 12C22.999 18.074 18.074 22.999 12 22.999C5.925 22.999 0.999 18.074 0.999 12C0.999 5.925 5.925 0.999 12 0.999ZM12 3C7.029 3.000 3.000 7.029 3 12C3.000 16.970 7.029 20.999 12 21C16.970 20.999 20.999 16.970 21 12C20.999 7.029 16.970 3.000 12 3Z' fill='#ffffff' fill-rule='evenodd'/>
+<text x='24' y='212.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Codec</text>
+<rect x='191.5' y='191.5' width='105' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='190.5' width='107' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='192' width='104' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='192.5' width='103' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='212.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>AV1</text>
+<path transform='translate(272,200) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='303.5' y='191.5' width='221' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.080)' fill='none'/>
+<rect x='304' y='192' width='220' height='32' rx='6' fill='rgba(87,87,87,0.4)'/>
+<rect x='304.5' y='192.5' width='219' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.032)' fill='none'/>
+<text x='315' y='212.956' text-anchor='start' font-weight='400' font-size='14' fill='rgba(255,255,255,0.4)' xml:space='preserve'>2560x1440</text>
+<text x='24' y='252.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Replay buffer</text>
+<rect x='191.5' y='231.5' width='33' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='230.5' width='35' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='232' width='32' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='232.5' width='31' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<path transform='translate(200,240) scale(0.666)' d='M20 12L4 12' fill='none' stroke='#ffffff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='232' y='232' width='102' height='32' rx='6' fill='rgba(255,255,255,0.08)'/>
+<text x='243' y='252.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>1 min</text>
+<rect x='341.5' y='231.5' width='33' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='340.5' y='230.5' width='35' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='342' y='232' width='32' height='32' rx='6' fill='#575757'/>
+<rect x='342.5' y='232.5' width='31' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<path transform='translate(350,240) scale(0.666)' d='M12 4V20M20 12H4' fill='none' stroke='#ffffff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='389.5' y='231.5' width='105' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='388.5' y='230.5' width='107' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='390' y='232' width='104' height='32' rx='6' fill='#575757'/>
+<rect x='390.5' y='232.5' width='103' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='401' y='252.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>SSD</text>
+<path transform='translate(470,240) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='501.5' y='231.5' width='33' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='500.5' y='230.5' width='35' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='502' y='232' width='32' height='32' rx='6' fill='#575757'/>
+<rect x='502.5' y='232.5' width='31' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<path transform='translate(510,240) scale(0.666)' d='M12 10.999C12.551 10.999 12.998 11.448 12.999 12V15.999C12.999 16.551 12.552 16.999 12 16.999C11.447 16.999 10.999 16.551 10.999 15.999V12C10.999 11.448 11.448 10.999 12 10.999ZM12.127 7.006C12.757 7.070 13.249 7.603 13.249 8.25C13.249 8.939 12.690 9.499 12 9.499C11.353 9.499 10.820 9.007 10.756 8.377L10.749 8.25L10.756 8.121C10.820 7.491 11.353 6.999 12 6.999L12.127 7.006Z M12 0.999C18.074 0.999 22.999 5.925 22.999 12C22.999 18.074 18.074 22.999 12 22.999C5.925 22.999 0.999 18.074 0.999 12C0.999 5.925 5.925 0.999 12 0.999ZM12 3C7.029 3.000 3.000 7.029 3 12C3.000 16.970 7.029 20.999 12 21C16.970 20.999 20.999 16.970 21 12C20.999 7.029 16.970 3.000 12 3Z' fill='#ffffff' fill-rule='evenodd'/>
+<rect x='16' y='280' width='888' height='1' rx='0' fill='rgba(255,255,255,0.08)'/>
+<text x='24' y='308.602' text-anchor='start' font-weight='500' font-size='13' fill='#ffffff' xml:space='preserve'>Audio</text>
+<text x='24' y='340.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Clip audio</text>
+<rect x='191.5' y='319.5' width='381' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='318.5' width='383' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='320' width='380' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='320.5' width='379' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='340.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>One track</text>
+<path transform='translate(548,328) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<text x='24' y='380.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Recording audio</text>
+<rect x='191.5' y='359.5' width='381' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='358.5' width='383' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='360' width='380' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='360.5' width='379' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='380.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>Mix + separate</text>
+<path transform='translate(548,368) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<text x='24' y='420.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Microphone</text>
+<rect x='191.5' y='399.5' width='381' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='398.5' width='383' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='400' width='380' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='400.5' width='379' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='420.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>Windows default (Microphone (Elgato Wave:3))</text>
+<path transform='translate(548,408) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<text x='24' y='460.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>System audio</text>
+<rect x='191.5' y='439.5' width='381' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='438.5' width='383' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='440' width='380' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='440.5' width='379' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='460.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>Windows default (Speakers (Realtek(R) Audio))</text>
+<path transform='translate(548,448) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<rect x='16' y='488' width='888' height='1' rx='0' fill='rgba(255,255,255,0.08)'/>
+<text x='24' y='516.602' text-anchor='start' font-weight='500' font-size='13' fill='#ffffff' xml:space='preserve'>Hotkeys</text>
+<text x='24' y='548.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Save clip</text>
+<rect x='192' y='528' width='136' height='32' rx='6' fill='rgba(255,255,255,0.08)'/>
+<rect x='200.5' y='532.5' width='32' height='23' rx='4.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='199.5' y='531.5' width='34' height='25' rx='5.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='201' y='533' width='31' height='22' rx='4' fill='#575757'/>
+<rect x='201.5' y='533.5' width='30' height='21' rx='3.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='216.5' y='548.248' text-anchor='middle' font-weight='500' font-size='12' fill='#ffffff' xml:space='preserve'>Alt</text>
+<text x='236' y='548.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.45)' xml:space='preserve'>+</text>
+<rect x='247.5' y='532.5' width='39' height='23' rx='4.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='246.5' y='531.5' width='41' height='25' rx='5.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='248' y='533' width='38' height='22' rx='4' fill='#575757'/>
+<rect x='248.5' y='533.5' width='37' height='21' rx='3.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='267' y='548.248' text-anchor='middle' font-weight='500' font-size='12' fill='#ffffff' xml:space='preserve'>F10</text>
+<text x='24' y='588.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Start or stop recording</text>
+<rect x='192' y='568' width='136' height='32' rx='6' fill='rgba(255,255,255,0.08)'/>
+<rect x='200.5' y='572.5' width='32' height='23' rx='4.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='199.5' y='571.5' width='34' height='25' rx='5.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='201' y='573' width='31' height='22' rx='4' fill='#575757'/>
+<rect x='201.5' y='573.5' width='30' height='21' rx='3.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='216.5' y='588.248' text-anchor='middle' font-weight='500' font-size='12' fill='#ffffff' xml:space='preserve'>Alt</text>
+<text x='236' y='588.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.45)' xml:space='preserve'>+</text>
+<rect x='247.5' y='572.5' width='31' height='23' rx='4.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='246.5' y='571.5' width='33' height='25' rx='5.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='248' y='573' width='30' height='22' rx='4' fill='#575757'/>
+<rect x='248.5' y='573.5' width='29' height='21' rx='3.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='263' y='588.248' text-anchor='middle' font-weight='500' font-size='12' fill='#ffffff' xml:space='preserve'>F9</text>
+<text x='24' y='628.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Open this panel</text>
+<rect x='192' y='608' width='136' height='32' rx='6' fill='rgba(255,255,255,0.08)'/>
+<rect x='200.5' y='612.5' width='32' height='23' rx='4.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='199.5' y='611.5' width='34' height='25' rx='5.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='201' y='613' width='31' height='22' rx='4' fill='#575757'/>
+<rect x='201.5' y='613.5' width='30' height='21' rx='3.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='216.5' y='628.248' text-anchor='middle' font-weight='500' font-size='12' fill='#ffffff' xml:space='preserve'>Alt</text>
+<text x='236' y='628.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.45)' xml:space='preserve'>+</text>
+<rect x='247.5' y='612.5' width='23' height='23' rx='4.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='246.5' y='611.5' width='25' height='25' rx='5.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='248' y='613' width='22' height='22' rx='4' fill='#575757'/>
+<rect x='248.5' y='613.5' width='21' height='21' rx='3.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='259' y='628.248' text-anchor='middle' font-weight='500' font-size='12' fill='#ffffff' xml:space='preserve'>P</text>
+<rect x='16' y='656' width='888' height='1' rx='0' fill='rgba(255,255,255,0.08)'/>
+<text x='24' y='684.602' text-anchor='start' font-weight='500' font-size='13' fill='#ffffff' xml:space='preserve'>Screens</text>
+<text x='24' y='716.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Overlay opens on</text>
+<rect x='191.5' y='695.5' width='221' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='694.5' width='223' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='696' width='220' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='696.5' width='219' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='716.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>Primary monitor</text>
+<path transform='translate(388,704) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+<text x='24' y='756.602' text-anchor='start' font-weight='400' font-size='13' fill='rgba(255,255,255,0.65)' xml:space='preserve'>Saved notice</text>
+<rect x='191.5' y='735.5' width='221' height='33' rx='6.5' stroke-width='1' stroke='rgba(0,0,0,0.2)' fill='none'/>
+<rect x='190.5' y='734.5' width='223' height='35' rx='7.5' stroke-width='1' stroke='rgba(0,0,0,0.07)' fill='none'/>
+<rect x='192' y='736' width='220' height='32' rx='6' fill='#575757'/>
+<rect x='192.5' y='736.5' width='219' height='31' rx='5.5' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+<text x='203' y='756.956' text-anchor='start' font-weight='400' font-size='14' fill='#ffffff' xml:space='preserve'>Bottom left</text>
+<path transform='translate(388,744) scale(0.666)' d='M18 9.000C18 9.000 13.581 15 12 15C10.418 15 6 9 6 9' fill='none' stroke='rgba(255,255,255,0.65)' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>
+</svg>
+<rect x='0.5' y='0.5' width='919' height='783' rx='0' stroke-width='1' stroke='rgba(255,255,255,0.08)' fill='none'/>
+</svg>
       </div>
       </div>
       </div>

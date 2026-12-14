@@ -11,27 +11,23 @@
   --mono: "Cinnabar Mono", ui-monospace, Consolas, monospace;
   --out: cubic-bezier(.23, 1, .32, 1);
 
-  /* Settings panel tokens, from the app's Figma variables */
+  /* The overlay window's fill and edge, from theme.rs */
   --panel: #343434;
   --panel-border: #444;
-  --hairline: #ffffff14;
-  --face: #575757;
-  --card: #ffffff14;
-  --text: #fff;
-  --text-2: #ffffffa6;
-  --text-3: #ffffff73;
-  --accent-text: #7ad6ee;
 
   /* The page is drawn on a 2560 x 1440 stage, like the Figma frame, and scaled to fit.
      The inline script in index.html sets the same values as plain numbers. */
   --s: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
-  --ps: min(tan(atan2(95vw, 920px)), .978);
   color-scheme: light;
 }
 
 * { box-sizing: border-box; }
 
-html { background: var(--cyan); }
+html {
+  background: var(--cyan);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
 
 body {
   margin: 0;
@@ -75,10 +71,10 @@ body {
 
 .copy {
   position: absolute;
-  left: 1067px;
+  left: 1000px;
   top: 332px;
   bottom: 134px;
-  width: 880px;
+  width: 760px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -116,13 +112,9 @@ body {
 .get {
   margin-top: 80px;
   display: flex;
-  align-items: center;
-  gap: 36px;
-}
-
-/* Below about 1400 px the requirements would crowd the panel, so they go under the button */
-@media (max-width: 1400px) {
-  .get { flex-direction: column; align-items: flex-start; gap: 28px; }
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 28px;
 }
 
 .download {
@@ -170,7 +162,7 @@ body {
   display: grid;
   gap: 6px;
   white-space: nowrap;
-  font: 400 max(20px, calc(13px / var(--s)))/1.35 var(--sans);
+  font: 400 clamp(20px, calc(13px / var(--s)), 28px)/1.35 var(--sans);
   color: #eeddbecc;
 }
 
@@ -187,7 +179,8 @@ body {
 .epigraph {
   margin: auto 0 0;
   max-width: 689px;
-  font: 400 max(24px, calc(14px / var(--s)))/1.32 var(--sans);
+  padding-top: 32px;
+  font: 400 clamp(24px, calc(14px / var(--s)), 30px)/1.32 var(--sans);
 }
 
 .epigraph blockquote { margin: 0; }
@@ -207,227 +200,38 @@ body {
 
 .scene { display: contents; }
 
-/* Settings panel, rebuilt from the Figma frame at 1x */
+/* Settings panel: an SVG drawn by glean's own overlay paint code (920 x 784, the real window) */
 
 /* On windows wider than 16:9 the script sets --g, the spare width on each side in stage
    pixels, so the panel still runs off the right edge instead of floating short of it. */
 .shot {
   position: absolute;
-  left: calc(1995px + var(--g, 0) * 1px);
-  top: 194px;
+  left: calc(1830px + var(--g, 0) * 1px);
+  top: 332px;
 }
 
 .panel {
-  position: relative;
   width: 920px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
   overflow: clip;
   background: var(--panel);
   border: 1px solid var(--panel-border);
   border-radius: 8px;
   box-shadow: -8px 0 32px #00000033, -40px 40px 80px -40px #0a2f3d66;
-  color: var(--text);
-  font: 400 13px/1.35 var(--sans);
   user-select: none;
   animation: slide 1s var(--out) .18s both;
 }
 
-.panel svg { width: 16px; height: 16px; flex: none; }
-
-.p-head {
-  height: 64px;
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 16px 0 24px;
-  border-bottom: 1px solid var(--hairline);
+.settings {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: var(--sans);
+  font-variant-numeric: tabular-nums;
 }
 
-.p-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font: 500 14px/1.35 var(--mono);
-}
+.settings .mono { font-family: var(--mono); }
 
-.p-brand img { width: 22.8px; height: 12px; }
-
-.p-status { display: inline-flex; align-items: center; gap: 8px; }
-
-.face {
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  background: var(--face);
-  border: 1px solid var(--hairline);
-  border-radius: 6px;
-  box-shadow: 0 0 1px 1px #00000033;
-  white-space: nowrap;
-}
-
-.icon { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; }
-.icon.bare { flex: none; }
-
-.chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px;
-  border-radius: 6px;
-  background: var(--card);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.chip.tall { height: 32px; padding: 0 10px; }
-
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #20ef7c;
-  animation: live 2.4s ease-in-out 1.2s infinite;
-}
-
-.dim { color: var(--text-3); }
-
-.p-tabs { padding: 12px 20px; }
-
-.seg-track {
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--card);
-}
-
-.seg {
-  height: 28px;
-  display: inline-flex;
-  align-items: center;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  color: var(--text-2);
-  font-size: 14px;
-  white-space: nowrap;
-}
-
-.seg.on {
-  background: var(--face);
-  border-color: var(--hairline);
-  box-shadow: 0 0 1px 1px #00000033;
-  color: var(--text);
-}
-
-.p-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 0 24px;
-}
-
-.p-group h2 { margin: 0; font: 500 13px/1.35 var(--sans); }
-
-.row { height: 40px; display: flex; align-items: center; gap: 8px; }
-
-.lbl {
-  width: 160px;
-  flex: none;
-  color: var(--text-2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.select {
-  position: relative;
-  padding: 0 31px 0 10px;
-  font-size: 14px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.select svg { position: absolute; right: 7px; top: 7px; }
-.select.wide { width: 380px; }
-.select.off { opacity: .4; }
-
-.value { padding: 0 10px; font-size: 14px; }
-
-.panel hr {
-  height: 1px;
-  margin: 11.5px 17px;
-  border: 0;
-  background: var(--hairline);
-  flex: none;
-}
-
-.well {
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  border-radius: 6px;
-  background: var(--card);
-  white-space: nowrap;
-}
-
-.keys { width: 136px; gap: 4px; padding: 0 5px; }
-
-.keys kbd {
-  height: 22px;
-  display: inline-flex;
-  align-items: center;
-  padding: 0 6px;
-  border: 1px solid var(--hairline);
-  border-radius: 4px;
-  background: var(--face);
-  font: 500 12px/1.35 var(--sans);
-}
-
-.keys b { width: 8px; text-align: center; font-weight: 400; color: var(--text-3); }
-
-.path { gap: 4px; padding: 0 0 0 6px; font-size: 14px; }
-.path .link { color: var(--accent-text); padding: 0 6px; margin-left: 4px; }
-
-.p-foot {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 24px;
-  font-size: 12px;
-}
-
-.btn {
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  padding: 0 10px;
-  border-radius: 6px;
-  font-size: 14px;
-  opacity: .45;
-}
-
-.btn.primary {
-  background: var(--cyan);
-  border: 1px solid #ffffff52;
-  box-shadow: 0 0 1px 1px #00000033;
-}
-
-.thumb {
-  position: absolute;
-  left: 909px;
-  top: 140px;
-  width: 4px;
-  height: 772px;
-  border-radius: 2px;
-  background: #ffffff2e;
-}
+.settings .dot { animation: live 2.4s ease-in-out 1.2s infinite; }
 
 /* Motion */
 
@@ -484,11 +288,11 @@ body {
   .download {
     justify-content: center;
     height: 60px;
-    padding: 0 24px;
+    padding: 0 16px;
     gap: 12px;
     border-width: 2px;
     border-radius: 12px;
-    font-size: 21px;
+    font-size: clamp(17px, 5.6vw, 21px);
   }
 
   .download svg { width: 22px; height: 22px; }
@@ -515,13 +319,14 @@ body {
   }
 
   /* Overlap the panel on the portrait and let it run off the right edge, as on desktop */
-  .shot { width: 0; margin: calc(min(64%, 380px) * -1.3) 0 0 40%; }
+  .shot { width: 0; margin: calc(min(64%, 380px) * -1.3) 0 0 28%; }
 
-  .panel { zoom: var(--ps); }
+  .panel { width: min(95vw, 900px); }
 
   .epigraph {
     order: 6;
     margin-top: 48px;
+    padding-top: 0;
     font-size: 16px;
     max-width: 34em;
   }
