@@ -121,6 +121,10 @@ pub struct FeedbackForm {
     /// it is scrolled when the first is less.
     pub(super) body: (f32, f32),
     pub(super) body_scroll: f32,
+    /// The key whose press opened the form (Enter or Space on the bug
+    /// button), until it is released or another key goes down: its
+    /// `WM_CHAR` and its repeats are not typed into the form.
+    pub(super) opening_key: Option<u16>,
 }
 
 impl FeedbackForm {
@@ -138,6 +142,7 @@ impl FeedbackForm {
             read_system: crate::platform::feedback::system_info,
             body: (0.0, 0.0),
             body_scroll: 0.0,
+            opening_key: None,
         }
     }
 
@@ -190,6 +195,7 @@ impl Panel {
         self.dropdown = None;
         let f = &mut self.feedback;
         f.open = true;
+        f.opening_key = None;
         // A new draft: what Windows says now (the display mode can change
         // between openings), with the settings now.
         if f.app.is_none() || f.text.text().is_empty() {

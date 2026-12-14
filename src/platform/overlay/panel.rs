@@ -1138,6 +1138,17 @@ impl Panel {
         if self.feedback.open {
             return Some(self.form_key(vk, mods, false));
         }
+        let out = self.panel_key(vk, mods);
+        if self.feedback.open {
+            // This press opened the form: its character and its repeats
+            // aren't typed into it.
+            self.feedback.opening_key = Some(vk);
+        }
+        out
+    }
+
+    /// A key going down with the feedback form closed.
+    fn panel_key(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
         let mut out = Vec::new();
         if let Some(field) = self.capture {
             // While listening, every key belongs to the capture: Esc
@@ -1224,6 +1235,9 @@ impl Panel {
 
     /// Returns effects if the key was used.
     pub fn key_up(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.opening_key == Some(vk) {
+            self.feedback.opening_key = None;
+        }
         match self.capture {
             Some(field) if vk == VK_SNAPSHOT => {
                 let mut out = Vec::new();

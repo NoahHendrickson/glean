@@ -19,9 +19,18 @@ impl Panel {
         }
     }
 
-    /// Every key while the form is open.
+    /// Every key while the form is open. The key that opened it does
+    /// nothing while held; any other key going down ends that.
     pub(super) fn form_key(&mut self, vk: u16, mods: Mods, repeat: bool) -> Vec<Effect> {
         let mut out = Vec::new();
+        if let Some(key) = self.feedback.opening_key {
+            if repeat && vk == key {
+                return out;
+            }
+            if !repeat {
+                self.feedback.opening_key = None;
+            }
+        }
         let part = self.form_part();
         let editing = part == Some(Part::Text) && !self.feedback.locked();
         match vk {
@@ -80,9 +89,11 @@ impl Panel {
         out.push(Effect::Send(Action::SendReport { id, started: now, report: Box::new(report) }));
     }
 
-    /// A typed character while the form is open.
+    /// A typed character while the form is open. While the key that opened
+    /// it is held, its characters (the Space's, and its repeats') are not
+    /// typed.
     pub(super) fn form_char(&mut self, c: char) {
-        if self.form_part() == Some(Part::Text) && !self.feedback.locked() {
+        if self.feedback.opening_key.is_none() && self.form_part() == Some(Part::Text) && !self.feedback.locked() {
             self.feedback.text.char_input(c);
         }
     }
@@ -154,6 +165,7 @@ mod tests {
     use crate::feedback::{MSG_NETWORK, MSG_UNCONFIRMED, Outcome, Phase, SEND_DEADLINE, SystemInfo};
     use super::super::{Model, app_send};
     use super::super::feedback_form::SENT_FOR;
+    use super::super::format::VK_A;
     use super::super::panel::Tab;
     use super::super::view::Kind;
     use super::super::feedback_testing::{app_replies, click, open, panel, report_of, type_text};
@@ -191,6 +203,49 @@ mod tests {
         open(&mut p, &text);
         let gear = p.items.iter().find(|i| i.id == Some(Id::Select(super::super::panel::Select::Menu))).unwrap().rect;
         assert_eq!(p.hit(gear.x + 4.0, gear.y + 4.0), None);
+    }
+
+    /// A key press as Windows delivers it: the key-down, then its
+    /// character if it has one.
+    fn press(p: &mut Panel, vk: u16, c: Option<char>, repeat: bool) {
+        if repeat { p.key_repeat(vk, Mods::default()) } else { p.key_down(vk, Mods::default()) };
+        if let Some(c) = c {
+            p.char_input(c);
+        }
+    }
+
+    #[test]
+    fn the_key_that_opens_the_form_types_nothing_into_it() {
+        let (mut p, _text) = panel();
+        // Space on the bug button: its character, and its repeats while held.
+        p.focus = Some(Id::Feedback);
+        press(&mut p, VK_SPACE, Some(' '), false);
+        assert!(p.feedback.open && p.focus == Some(Id::Form(Part::Text)));
+        press(&mut p, VK_SPACE, Some(' '), true);
+        press(&mut p, VK_SPACE, Some(' '), true);
+        assert_eq!(p.feedback.text.text(), "");
+        p.key_up(VK_SPACE, Mods::default());
+        // Typing after it works as ever, held keys and Space included.
+        press(&mut p, VK_A, Some('a'), false);
+        press(&mut p, VK_A, Some('a'), true);
+        press(&mut p, VK_SPACE, Some(' '), false);
+        press(&mut p, VK_SPACE, Some(' '), true);
+        assert_eq!(p.feedback.text.text(), "aa  ");
+        p.key_down(VK_ESCAPE, Mods::default());
+
+        // Enter on the bug button: held, it types no new lines.
+        let (mut p, _text) = panel();
+        p.focus = Some(Id::Feedback);
+        press(&mut p, VK_RETURN, Some('\r'), false);
+        assert!(p.feedback.open);
+        press(&mut p, VK_RETURN, Some('\r'), true);
+        press(&mut p, VK_RETURN, Some('\r'), true);
+        assert_eq!(p.feedback.text.text(), "");
+        // Another key going down ends it, even before Enter's release.
+        press(&mut p, VK_A, Some('a'), false);
+        press(&mut p, VK_RETURN, Some('\r'), false);
+        press(&mut p, VK_RETURN, Some('\r'), true);
+        assert_eq!(p.feedback.text.text(), "a\n\n", "a fresh Enter, held, still repeats");
     }
 
     #[test]
