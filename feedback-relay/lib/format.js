@@ -59,17 +59,30 @@ const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
 // The cost: emoji joined with a zero-width joiner fall apart into their
 // parts, and scripts that use the zero-width non-joiner lose it.
 const INVISIBLE_RE = /[\p{Cf}\u{E0000}-\u{E007F}\u115F\u1160\u3164\uFFA0]/gu;
+// Variation selectors can carry hidden bytes the way tag characters can.
+// Removed: U+FE00 to U+FE0D, U+E0100 to U+E01EF and the combining grapheme
+// joiner U+034F. Kept: U+FE0E and U+FE0F (text and emoji presentation), but
+// only one, directly after a character that is neither a selector nor
+// whitespace; a selector at the start, after whitespace or after another
+// selector is removed. The cost: rare variant forms of some East Asian
+// characters fall back to the standard form.
+const SELECTOR_RE = /[\u034F\uFE00-\uFE0D\u{E0100}-\u{E01EF}]/gu;
+const LOOSE_PRESENTATION_RE = /(?<=^|\s|[\uFE0E\uFE0F])[\uFE0E\uFE0F]+/gu;
 
 // Normalises untrusted multi-line text: well-formed Unicode, \n line endings,
-// tabs as spaces, no control or invisible characters. The title's own
-// zero-width spaces (see defuse) are added after this, so they stay.
+// tabs as spaces, no control, invisible or extra selector characters. The
+// selector rule runs last, so characters removed between two selectors
+// cannot hide the second. The title's own zero-width spaces (see defuse)
+// are added after this, so they stay.
 export function cleanText(s) {
   return s
     .toWellFormed()
     .replace(/\r\n?|[\u0085\u2028\u2029]/g, '\n')
     .replace(/\t/g, '    ')
     .replace(CONTROL_RE, '')
-    .replace(INVISIBLE_RE, '');
+    .replace(INVISIBLE_RE, '')
+    .replace(SELECTOR_RE, '')
+    .replace(LOOSE_PRESENTATION_RE, '');
 }
 
 // Normalises an untrusted single-line value: cleanText, then all whitespace

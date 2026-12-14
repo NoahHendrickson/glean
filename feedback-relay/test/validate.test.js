@@ -96,3 +96,9 @@ test('a text of only invisible characters is empty; the limit still counts the t
 test('app fields lose invisible characters too', () => {
   assert.deepEqual(ok({ kind: 'bug', text: 'x', app: { gpu: 'RTX\u200B 4090\u{E0041}', os: '\u3164' } }).app, { gpu: 'RTX 4090' });
 });
+
+test('a text of only selectors or grapheme joiners is empty', () => {
+  for (const text of ['\uFE0F', '\uFE0E\uFE0F', ' \uFE0F ', '\u{E0100}\u{E01EF}', '\uFE00\u034F', '\n\uFE0F\n\u034F']) {
+    bad({ kind: 'bug', text }, /text is empty/);
+  }
+});

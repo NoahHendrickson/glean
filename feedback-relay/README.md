@@ -128,13 +128,20 @@ tracker, so the relay assumes the worst of every field.
    Unicode format character (category Cf: bidirectional marks, overrides
    and isolates, zero-width spaces and joiners, the word joiner and
    invisible operators, the soft hyphen, the byte order mark and the tag
-   characters), the whole tag block U+E0000 to U+E007F, and the Hangul
-   fillers U+115F, U+1160, U+3164 and U+FFA0. This applies to the text, the
-   title and every app field, so text cannot be hidden or shown reversed by
-   these characters. The cost: emoji joined with a zero-width joiner (such
-   as some family and job emoji) fall apart into their parts, and scripts
-   that use the zero-width non-joiner lose it. The title's own zero-width
-   spaces (point 5) are added after cleaning.
+   characters), the whole tag block U+E0000 to U+E007F, the Hangul
+   fillers U+115F, U+1160, U+3164 and U+FFA0, the variation selectors
+   U+FE00 to U+FE0D and U+E0100 to U+E01EF, and the combining grapheme
+   joiner U+034F. The text and emoji presentation selectors U+FE0E and
+   U+FE0F are kept, but only one directly after a character that is neither
+   a selector nor whitespace; any other is removed. This applies to the
+   text, the title and every app field, so text cannot be hidden or shown
+   reversed by these characters. The costs: emoji joined with a zero-width
+   joiner (such as some family and job emoji) fall apart into their parts;
+   scripts that use the zero-width non-joiner lose it; the flags of
+   England, Scotland and Wales show as a plain black flag; and rare variant
+   forms of some East Asian characters fall back to the standard form. The
+   braille blank U+2800 is left alone: it is a visible blank cell. The
+   title's own zero-width spaces (point 5) are added after cleaning.
 2. **The text and the app fields go inside fenced code blocks.** GitHub
    renders code blocks as literal text: `@name` and `@org/team` do not
    notify anyone, `#12`, `GH-12`, `owner/repo#12` and issue URLs are not
