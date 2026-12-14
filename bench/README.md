@@ -254,6 +254,11 @@ node bench/bench.cjs table bench\results\<flat-150> bench\results\<flat-300> ben
 - `--bitrate` and `--set <table>.<key>=<value>` go into the settings file
   the glean under test starts on, and into the result, so two results on
   different settings are never judged against each other.
+- `--bitrate` is written as `video.bitrate_mbps`, the key every release up
+  to 0.4.6 reads. Later builds read it as a fixed maximum, except 120, the
+  old default, which they read as Auto (`video.max_mbps` unset): the run
+  then stops because the encoder's maximum isn't the one asked for. To run
+  such a build at a fixed 120, pass `--bitrate 120 --set video.max_mbps=120`.
 - `--replay-only` is the short pass: no recording-off run and no start/stop
   recording, about 45 seconds on screen. It has no cost-over-off numbers.
   Check each pass says it is usable: Windows sometimes refuses the scene

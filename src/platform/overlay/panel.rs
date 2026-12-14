@@ -16,7 +16,7 @@ use anyhow::Result;
 
 use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
 use crate::media::VideoCodec;
-use crate::rate_control::{BITRATE_RANGE, QualityOption, RateControl};
+use crate::rate_control::{QualityOption, RateControl};
 use crate::update::Tone;
 
 use super::format::{self, Mods};
@@ -38,8 +38,8 @@ const INSTALL_ARM_DELAY: Duration = Duration::from_millis(500);
 /// own refresh, so the model can lag a tick; if it still disagrees after
 /// this, the change failed and the model wins.
 const AUTOSTART_WAIT: Duration = Duration::from_secs(1);
-/// Settings save this long after the last change, so a few clicks on the
-/// bitrate stepper restart capture once, not once per click.
+/// Settings save this long after the last change, so a few quick changes
+/// restart capture once, not once per change.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 /// How long "Saved" stays in the footer.
 const SAVED_FOR: Duration = Duration::from_secs(4);
@@ -51,6 +51,8 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const WHEEL_STEP: f32 = 48.0;
 
 pub const FPS_CHOICES: [u32; 4] = [60, 120, 144, 240];
+/// The fixed maximum bitrates offered, in Mbps, after Auto.
+pub const MAX_CHOICES: [u32; 5] = [100, 150, 200, 300, 400];
 /// What `Config::validate` accepts for `replay.seconds`.
 pub const LENGTH_RANGE: (u32, u32) = (5, 1800);
 /// The replay length field holds at most this many characters.
@@ -177,6 +179,8 @@ pub enum Select {
     Menu,
     /// High or Ultra (`QualityOption`).
     Quality,
+    /// The maximum bitrate: Auto, or a fixed number (`max_choices`).
+    MaxBitrate,
     /// The frame rate.
     Fps,
     /// AV1 or HEVC.
@@ -318,11 +322,6 @@ pub enum Id {
     Card(usize),
     Reveal(usize),
     Delete(usize),
-    BitrateDown,
-    BitrateUp,
-    /// Carry the displayed ceiling so a resolution change between press
-    /// and release cancels the click.
-    UseBitrate(u32),
     /// The replay length's - and + (see `step_length`).
     LengthDown,
     LengthUp,
@@ -331,8 +330,9 @@ pub enum Id {
     /// The info button beside the replay buffer: hovering or focusing it
     /// shows what the running buffer is doing.
     BufferInfo,
-    /// The info button beside High or Ultra: hovering or focusing it says
-    /// what each does and about how big clips get.
+    /// The info button at the end of the Quality row: hovering or focusing
+    /// it says what High and Ultra do, about how big clips get, and what
+    /// Auto does.
     QualityInfo,
     /// A dropdown's button.
     Select(Select),
@@ -510,6 +510,46 @@ impl Panel {
         choices
     }
 
+    /// The maximum bitrates offered: Auto (None), then `MAX_CHOICES`, with
+    /// a fixed value set by hand in the settings file (or kept from an
+    /// older version) in its place in number order while it is the
+    /// current one, so the current value is always in the list.
+    pub fn max_choices(&self) -> Vec<Option<u32>> {
+        let mut fixed = MAX_CHOICES.to_vec();
+        if let Some(mbps) = self.settings().video.max_mbps
+            && !fixed.contains(&mbps)
+        {
+            fixed.push(mbps);
+            fixed.sort_unstable();
+        }
+        std::iter::once(None).chain(fixed.into_iter().map(Some)).collect()
+    }
+
+    /// A maximum bitrate choice as the list shows it: "Auto (300 Mbps)",
+    /// or "Auto" while the capture size isn't known, or "200 Mbps". Auto's
+    /// number follows the draft's frame rate.
+    fn max_choice_label(&self, choice: Option<u32>) -> String {
+        match choice {
+            Some(mbps) => format!("{mbps} Mbps"),
+            None => match self.settings().auto_mbps(self.model.capture_size) {
+                Some(mbps) => format!("Auto ({mbps} Mbps)"),
+                None => "Auto".into(),
+            },
+        }
+    }
+
+    /// What the maximum bitrate's button reads, in two runs: the main
+    /// text, then Auto's number in secondary text when there is one.
+    /// "Max: Auto" "(300 Mbps)", "Max: Auto" alone while the capture size
+    /// isn't known, or "Max: 200 Mbps".
+    pub fn max_button(&self) -> (String, Option<String>) {
+        let cfg = self.settings();
+        match cfg.video.max_mbps {
+            Some(mbps) => (format!("Max: {mbps} Mbps"), None),
+            None => ("Max: Auto".into(), cfg.auto_mbps(self.model.capture_size).map(|mbps| format!("({mbps} Mbps)"))),
+        }
+    }
+
     /// Whether "Start with Windows" is shown on: the value last sent to the
     /// app until the model agrees (see `AUTOSTART_WAIT`), else the model's.
     pub fn autostart(&self) -> bool {
@@ -601,6 +641,7 @@ impl Panel {
         match select {
             Select::Menu => MenuItem::ALL.into_iter().map(|i| self.menu_choice(i)).collect(),
             Select::Quality => QUALITY_CHOICES.iter().map(Choice::detailed).collect(),
+            Select::MaxBitrate => self.max_choices().into_iter().map(|m| Choice::new(self.max_choice_label(m))).collect(),
             Select::Fps => self.fps_choices().into_iter().map(|f| Choice::new(format!("{f} fps"))).collect(),
             Select::Codec => CODEC_CHOICES.iter().map(Choice::detailed).collect(),
             Select::Storage => STORAGE_CHOICES.iter().map(Choice::detailed).collect(),
@@ -622,9 +663,10 @@ impl Panel {
             // Nothing is chosen: "Start with Windows" is a checkbox.
             Select::Menu => None,
             Select::Quality => {
-                let option = QualityOption::of(cfg.rate_control().ok()?, cfg.codec().ok()?)?;
+                let option = QualityOption::of(cfg.rate_control(self.model.capture_size).ok()?, cfg.codec().ok()?)?;
                 QUALITY_CHOICES.iter().position(|c| c.0 == option)
             }
+            Select::MaxBitrate => self.max_choices().iter().position(|&m| m == cfg.video.max_mbps),
             Select::Fps => self.fps_choices().iter().position(|&f| f == cfg.video.fps),
             Select::Codec => {
                 let codec = cfg.codec().unwrap_or(VideoCodec::Av1);
@@ -652,6 +694,10 @@ impl Panel {
     pub fn select_label(&self, select: Select) -> String {
         if select == Select::Quality && self.chosen(select).is_none() {
             return CUSTOM_QUALITY.into();
+        }
+        if select == Select::MaxBitrate {
+            let (label, number) = self.max_button();
+            return number.map_or(label.clone(), |n| format!("{label} {n}"));
         }
         let i = self.chosen(select).unwrap_or(0);
         self.choices(select).into_iter().nth(i).map(|c| c.label).unwrap_or_default()
@@ -731,6 +777,11 @@ impl Panel {
                     });
                 }
             }
+            Select::MaxBitrate => {
+                if let Some(&max) = self.max_choices().get(index) {
+                    self.edit(|c| c.video.max_mbps = max);
+                }
+            }
             Select::Fps => {
                 if let Some(fps) = self.fps_choices().get(index).copied() {
                     self.edit(|c| c.video.fps = fps);
@@ -747,7 +798,8 @@ impl Panel {
                     // (unset, the default, stays unset).
                     let saved = &self.model.settings;
                     let draft = self.settings();
-                    let option = draft.rate_control().ok().zip(draft.codec().ok()).and_then(|(r, c)| QualityOption::of(r, c));
+                    let option =
+                        draft.rate_control(self.model.capture_size).ok().zip(draft.codec().ok()).and_then(|(r, c)| QualityOption::of(r, c));
                     let quality = match (option, saved.codec(), saved.video.quality) {
                         (Some(option), ..) => draft.video.quality.map(|_| option.level(codec)),
                         (None, Ok(from), Some(level)) => Some(from.rescale_quality(level, codec)),
@@ -1341,13 +1393,6 @@ impl Panel {
                     }
                 }
             }
-            Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
-            Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
-            Id::UseBitrate(mbps) => {
-                self.edit(|c| c.video.bitrate_mbps = mbps);
-                // The link becomes a label. Keep Tab moving through this row.
-                self.focus = Some(Id::QualityInfo);
-            }
             // A length being typed is dropped (a click commits it first;
             // see `mouse_down`), then the saved one steps.
             Id::LengthDown | Id::LengthUp => {
@@ -1407,7 +1452,7 @@ impl Panel {
                 // "Saving…" until the app reports them back (`set_model`).
                 self.status = None;
                 self.hotkey_error = None;
-                let restart = self.model.settings.needs_capture_restart(&cfg);
+                let restart = self.model.settings.needs_capture_restart(&cfg, self.model.capture_size);
                 self.sent = Some(Sent { at: Instant::now(), settings: cfg.clone(), restart });
                 out.push(Effect::Send(Action::ApplySettings(Box::new(cfg))));
             }
@@ -1444,8 +1489,6 @@ pub fn duplicate_hotkeys(cfg: &Config) -> Option<String> {
     None
 }
 
-/// One step up or down a (min, max, step) range. Values off the grid snap
-/// to the neighbouring grid value in the chosen direction.
 /// The replay length's - and +: to the next length on a grid of 15 s
 /// below a minute, 30 s up to 5 minutes and whole minutes above, within
 /// `LENGTH_RANGE`. A typed length off the grid steps to the grid.
@@ -1465,17 +1508,6 @@ pub fn step_length(secs: u32, up: bool) -> u32 {
             _ => 60,
         };
         (secs - 1) / grid * grid
-    };
-    next.clamp(min, max)
-}
-
-pub fn step(v: u32, (min, max, step): (u32, u32, u32), up: bool) -> u32 {
-    let next = if up {
-        (v / step + 1) * step
-    } else if v.is_multiple_of(step) {
-        v.saturating_sub(step)
-    } else {
-        v - v % step
     };
     next.clamp(min, max)
 }
@@ -1623,8 +1655,8 @@ mod tests {
     #[test]
     fn changes_save_after_a_pause() {
         let mut p = panel(Config::default());
-        p.activate(Id::BitrateUp);
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
+        p.activate(Id::Choice(Select::MaxBitrate, 3));
         assert!(p.save_pending());
         assert!(!sends_settings(&p.tick()), "saved before the delay");
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
@@ -1960,7 +1992,7 @@ mod tests {
     #[test]
     fn saved_only_once_the_app_reports_it() {
         let mut p = panel(Config::default());
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 1));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         let sent = sent_settings(p.tick()).expect("sent");
         assert!(p.saving());
@@ -1980,11 +2012,11 @@ mod tests {
     #[test]
     fn a_save_never_reported_back_keeps_newer_edits() {
         let mut p = panel(Config::default());
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 1));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(sent_settings(p.tick()).is_some());
         // Another change, not yet saved, when the first save times out.
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
         if let Some(sent) = &mut p.sent {
             sent.at = Instant::now() - SAVE_TIMEOUT;
         }
@@ -2090,10 +2122,10 @@ mod tests {
         // default doesn't, but is saved.
         let mut p = load("rate_control = \"flat\"\n");
         p.activate(Id::Choice(Select::Quality, 1));
-        assert!(p.model.settings.needs_capture_restart(p.settings()));
+        assert!(p.model.settings.needs_capture_restart(p.settings(), None));
         let mut p = load("");
         p.activate(Id::Choice(Select::Quality, 0));
-        assert!(!p.model.settings.needs_capture_restart(p.settings()));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), None));
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(sends_settings(&p.tick()));
 
@@ -2112,74 +2144,174 @@ mod tests {
 
     #[test]
     fn quality_info_button_holds_the_size_tooltip() {
-        let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
+        let mut p = panel(Config::from_toml("[video]\nmax_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
         p.model.capture_size = Some((2560, 1440));
         let expected = format::quality_tooltip(p.settings(), p.model.capture_size);
         assert_eq!(p.tooltip(Id::QualityInfo), Some(expected));
-        // In one place only: the dropdown itself has none.
+        // In one place only: the dropdowns themselves have none.
         assert_eq!(p.tooltip(Id::Select(Select::Quality)), None);
-        // Flat has no size estimate, just the bound and a suggested rate.
-        p.activate(Id::BitrateDown);
-        p.draft.as_mut().unwrap().video.rate_control = "flat".into();
-        assert_eq!(p.tooltip(Id::QualityInfo).unwrap().last().unwrap(), "Suggested maximum 300 Mbps, average 300 Mbps.");
+        assert_eq!(p.tooltip(Id::Select(Select::MaxBitrate)), None);
+        // It follows the draft: Auto at 60 fps says what Auto picked.
+        p.activate(Id::Choice(Select::MaxBitrate, 0));
+        p.activate(Id::Choice(Select::Fps, 0));
+        let auto = p.tooltip(Id::QualityInfo).unwrap();
+        assert!(auto.iter().any(|l| l == "Max: Auto picks the maximum from the resolution and frame rate, 180 Mbps here."), "{auto:?}");
+    }
+
+    fn labels(p: &Panel) -> Vec<String> {
+        p.choices(Select::MaxBitrate).into_iter().map(|c| c.label).collect()
     }
 
     #[test]
-    fn bitrate_link_loses_focus_when_the_suggestion_changes_or_disappears() {
-        let text = Text::new().unwrap();
+    fn the_maximum_is_auto_or_a_number() {
         let mut p = panel(Config::default());
-        p.size.0 = 760.0; // The suggestion wraps below Quality.
-        let codec_y = |p: &Panel| p.items.iter().find(|i| i.id == Some(Id::Select(Select::Codec))).unwrap().rect.y;
-        for (size, key) in [(Some((1280, 720)), VK_RETURN), (None, VK_SPACE)] {
-            p.model.capture_size = Some((2560, 1440));
-            p.relayout(&text);
-            let before = codec_y(&p);
-            p.focus = Some(Id::QualityInfo);
-            p.key_down(VK_TAB, Mods::default());
-            assert_eq!(p.focus, Some(Id::UseBitrate(300)));
-            let mut model = p.model.clone();
-            model.capture_size = size;
-            p.set_model(model);
-            p.relayout(&text);
-            assert_eq!(codec_y(&p), before);
-            assert_eq!(p.focus, None);
-            p.key_down(key, Mods::default());
-            assert!(p.draft.is_none());
+        // Auto by default. Its number needs the capture size.
+        assert_eq!(p.max_button(), ("Max: Auto".to_string(), None));
+        assert_eq!(p.select_label(Select::MaxBitrate), "Max: Auto");
+        assert_eq!(labels(&p), ["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps"]);
+        assert_eq!(p.chosen(Select::MaxBitrate), Some(0));
+        p.model.capture_size = Some((2560, 1440));
+        assert_eq!(p.max_button(), ("Max: Auto".to_string(), Some("(300 Mbps)".to_string())));
+        assert_eq!(p.select_label(Select::MaxBitrate), "Max: Auto (300 Mbps)");
+        assert_eq!(labels(&p)[0], "Auto (300 Mbps)");
+        // Auto's number follows the frame rate being chosen.
+        p.activate(Id::Choice(Select::Fps, 0));
+        assert_eq!(p.select_label(Select::MaxBitrate), "Max: Auto (180 Mbps)");
+
+        // A number: fixed, whatever the capture or frame rate.
+        p.activate(Id::Choice(Select::MaxBitrate, 3));
+        assert_eq!(p.settings().video.max_mbps, Some(200));
+        assert_eq!(p.max_button(), ("Max: 200 Mbps".to_string(), None));
+        assert_eq!(p.chosen(Select::MaxBitrate), Some(3));
+        p.activate(Id::Choice(Select::Fps, 3));
+        assert_eq!(p.select_label(Select::MaxBitrate), "Max: 200 Mbps");
+        // The Auto row still shows what Auto would pick.
+        assert_eq!(labels(&p)[0], "Auto (400 Mbps)");
+        // And back to Auto.
+        p.activate(Id::Choice(Select::MaxBitrate, 0));
+        assert_eq!(p.settings().video.max_mbps, None);
+        assert_eq!(p.chosen(Select::MaxBitrate), Some(0));
+        // Choosing a fixed 300 where Auto picks 300 is saved, but capture
+        // keeps running: the encoder and buffer stay the same.
+        let mut p = panel(Config::default());
+        p.model.capture_size = Some((2560, 1440));
+        p.activate(Id::Choice(Select::MaxBitrate, 4));
+        assert_eq!(p.settings().video.max_mbps, Some(300));
+        assert!(!p.model.settings.needs_capture_restart(p.settings(), p.model.capture_size));
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(sent_settings(p.tick()).map(|c| c.video.max_mbps), Some(Some(300)));
+        // A different number restarts capture.
+        assert!(p.model.settings.needs_capture_restart(&Config::from_toml("[video]\nmax_mbps = 200\n").unwrap(), p.model.capture_size));
+    }
+
+    #[test]
+    fn a_hand_set_maximum_is_listed_in_order_while_in_use() {
+        for (video, list, chosen) in [
+            ("max_mbps = 250\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "250 Mbps", "300 Mbps", "400 Mbps"], 4),
+            ("max_mbps = 50\n", vec!["Auto", "50 Mbps", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps"], 1),
+            ("max_mbps = 1000\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps", "1000 Mbps"], 6),
+            // A 0.4.6 file's own number, carried over.
+            ("bitrate_mbps = 250\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "250 Mbps", "300 Mbps", "400 Mbps"], 4),
+            // One that is offered anyway is not listed twice.
+            ("max_mbps = 150\n", vec!["Auto", "100 Mbps", "150 Mbps", "200 Mbps", "300 Mbps", "400 Mbps"], 2),
+        ] {
+            let mut p = panel(Config::from_toml(&format!("[video]\n{video}")).unwrap());
+            assert_eq!(labels(&p), list, "{video:?}");
+            assert_eq!(p.chosen(Select::MaxBitrate), Some(chosen), "{video:?}");
+            assert_eq!(p.select_label(Select::MaxBitrate), format!("Max: {}", list[chosen]));
+            assert!(p.draft.is_none(), "listing it changes nothing");
+            // Once another is chosen it is gone from the list.
+            if list.len() == 7 {
+                p.activate(Id::Choice(Select::MaxBitrate, 0));
+                assert_eq!(labels(&p).len(), 6);
+            }
         }
     }
 
     #[test]
-    fn suggested_bitrate_only_changes_the_ceiling_on_request() {
-        let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 300\nrate_control = \"peak\"\naverage_mbps = 175\n").unwrap());
-        p.model.capture_size = Some((2560, 1440));
-        p.activate(Id::Choice(Select::Fps, 0));
-        p.activate(Id::Choice(Select::Codec, 1));
-        assert_eq!(p.settings().video.bitrate_mbps, 300);
-        let info = p.tooltip(Id::QualityInfo).unwrap();
-        assert!(info.iter().any(|line| line == "Suggested maximum 150 Mbps, average 75 Mbps."));
+    fn the_maximum_list_works_from_the_keyboard() {
         let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.model.capture_size = Some((2560, 1440));
         p.relayout(&text);
-        p.focus = Some(Id::UseBitrate(150));
+        // Tab goes frame rate, quality, maximum, info, then on to codec.
+        p.focus = Some(Id::Select(Select::Fps));
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            p.key_down(VK_TAB, Mods::default());
+            order.push(p.focus);
+        }
+        assert_eq!(
+            order,
+            [Some(Id::Select(Select::Quality)), Some(Id::Select(Select::MaxBitrate)), Some(Id::QualityInfo), Some(Id::Select(Select::Codec))]
+        );
+        // Down opens the list on the current choice (Auto), Down again
+        // moves to 100, Enter picks it and leaves focus on the button.
+        p.focus = Some(Id::Select(Select::MaxBitrate));
+        p.key_down(VK_DOWN, Mods::default());
+        assert_eq!(p.dropdown, Some(Dropdown { select: Select::MaxBitrate, highlight: 0, first: 0 }));
+        p.key_down(VK_DOWN, Mods::default());
         p.key_down(VK_RETURN, Mods::default());
+        assert_eq!(p.settings().video.max_mbps, Some(100));
+        assert_eq!(p.dropdown, None);
+        assert_eq!(p.focus, Some(Id::Select(Select::MaxBitrate)));
+        // Esc closes without a change; Home and Space pick Auto again.
+        p.key_down(VK_DOWN, Mods::default());
+        p.key_down(VK_END, Mods::default());
+        p.key_down(VK_ESCAPE, Mods::default());
+        assert_eq!(p.settings().video.max_mbps, Some(100));
+        p.key_down(VK_DOWN, Mods::default());
+        p.key_down(VK_HOME, Mods::default());
+        p.key_down(VK_SPACE, Mods::default());
+        assert_eq!(p.settings().video.max_mbps, None);
+        // The open list sits under its button.
         p.relayout(&text);
-        p.key_down(VK_TAB, Mods::default());
-        assert_eq!(p.focus, Some(Id::Select(Select::Codec)));
-        let v = &p.settings().video;
-        assert_eq!((v.bitrate_mbps, v.average_mbps, v.rate_control.as_str()), (150, Some(175), "peak"));
-        assert_eq!(p.settings().rate_control().unwrap(), RateControl::Peak { average_mbps: 150 });
-        p.activate(Id::Choice(Select::Fps, 1));
-        assert_eq!(p.settings().video.bitrate_mbps, 150);
+        p.key_down(VK_DOWN, Mods::default());
+        p.relayout(&text);
+        let rect = |kind: fn(&Kind) -> bool| p.items.iter().find(|i| kind(&i.kind)).map(|i| i.rect).unwrap();
+        let button = p.items.iter().find(|i| i.id == Some(Id::Select(Select::MaxBitrate))).unwrap().rect;
+        let list = rect(|k| matches!(k, Kind::Popover { .. }));
+        assert_eq!(list.x, button.x);
+        assert!(list.y >= button.bottom() && list.y <= button.bottom() + 8.0, "{list:?} under {button:?}");
     }
 
     #[test]
-    fn stepping_the_bitrate_never_rewrites_the_peak_average() {
+    fn the_quality_row_fits_the_panel() {
+        let text = Text::new().unwrap();
+        let mut widths = Vec::new();
+        for size in [Some((2560, 1440)), None] {
+            for max in [None, Some(250), Some(1000)] {
+                let mut cfg = Config::default();
+                cfg.video.max_mbps = max;
+                let mut p = panel(cfg);
+                p.model.capture_size = size;
+                p.relayout(&text);
+                let rect = |id| p.items.iter().find(|i| i.id == Some(id)).unwrap().rect;
+                let row = [Id::Select(Select::Fps), Id::Select(Select::Quality), Id::Select(Select::MaxBitrate), Id::QualityInfo].map(rect);
+                for pair in row.windows(2) {
+                    assert!(pair[0].right() <= pair[1].x, "{pair:?}");
+                    assert_eq!(pair[0].y, pair[1].y);
+                }
+                assert!(row[3].right() <= p.size.0 - 24.0);
+                widths.push(row[2].w);
+            }
+        }
+        // The button keeps its width, so nothing after it moves.
+        assert!(widths.iter().all(|&w| w == widths[0]), "{widths:?}");
+    }
+
+    #[test]
+    fn choosing_a_maximum_never_rewrites_the_peak_average() {
         let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 160\nrate_control = \"peak\"\naverage_mbps = 155\n").unwrap());
-        p.activate(Id::BitrateDown);
+        p.model.capture_size = Some((2560, 1440));
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
         let draft = p.settings();
-        assert_eq!((draft.video.bitrate_mbps, draft.video.average_mbps), (150, Some(155)));
+        assert_eq!((draft.video.max_mbps, draft.video.average_mbps), (Some(150), Some(155)));
+        assert_eq!(draft.rate_control(p.model.capture_size).unwrap(), RateControl::Peak { average_mbps: 150 });
         assert!(draft.validate().is_ok());
-        p.activate(Id::BitrateUp);
+        p.activate(Id::Choice(Select::MaxBitrate, 0));
         assert_eq!(p.settings().video.average_mbps, Some(155));
+        assert_eq!(p.settings().rate_control(p.model.capture_size).unwrap(), RateControl::Peak { average_mbps: 155 });
     }
 
     #[test]

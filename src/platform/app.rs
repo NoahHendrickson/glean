@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::audio::{AudioDevices, AudioNotices};
+use super::capture::monitor_size;
 use super::disk;
 use super::game::Game;
 use super::overlay::{ClipEntry, Model, StorageInfo};
@@ -89,6 +90,12 @@ struct Engine {
     /// The video loop's tick count at the last `tick`, and when it last
     /// moved: a loop that stops ticking is stuck.
     ticks_seen: (u64, Instant),
+    /// The maximum bitrate this capture runs with, resolved when it
+    /// started (`Config::max_mbps`): the encoder's ceiling and what the
+    /// replay buffer was sized for.
+    max_mbps: u32,
+    /// The capture size it was resolved for, if known.
+    capture: Option<(u32, u32)>,
 }
 
 /// An engine's SSD buffer: where its file goes and how big it is.
@@ -107,9 +114,13 @@ impl DiskTarget {
 }
 
 impl Engine {
-    fn start(cfg: &Config, dirs: &Dirs, stats: &Arc<WriteStats>) -> Result<Self> {
+    /// `capture` is the size capture is expected to have (see
+    /// `App::expected_capture`), for an automatic maximum bitrate.
+    fn start(cfg: &Config, dirs: &Dirs, stats: &Arc<WriteStats>, capture: Option<(u32, u32)>) -> Result<Self> {
+        let max_mbps = cfg.max_mbps(capture);
+        log::info!("maximum bitrate {}", max_for_log(cfg, capture));
         let ram = system_ram_mb();
-        let limit_mb = cfg.buffer_ram_limit_mb(ram);
+        let limit_mb = cfg.buffer_ram_limit_mb(ram, max_mbps);
         let ram_limit = limit_mb as usize * 1_000_000;
         // One extra GOP so a full-length clip can still start on a keyframe.
         let max_duration = (cfg.replay.seconds as i64 + 2) * HNS_PER_SECOND;
@@ -121,7 +132,7 @@ impl Engine {
             ReplayStorage::Disk => {
                 let target = DiskTarget {
                     path: dirs.replay_buffer.clone(),
-                    bytes: file_bytes(cfg.disk_buffer_mb(), BLOCK),
+                    bytes: file_bytes(cfg.disk_buffer_mb(max_mbps), BLOCK),
                     max_duration,
                 };
                 let opened = {
@@ -151,7 +162,7 @@ impl Engine {
         let mut threads = Vec::new();
         {
             let (cfg, shared) = (cfg.clone(), shared.clone());
-            threads.push(std::thread::Builder::new().name("video".into()).spawn(move || video::run(cfg, shared))?);
+            threads.push(std::thread::Builder::new().name("video".into()).spawn(move || video::run(cfg, shared, max_mbps))?);
         }
         {
             let (cfg, shared, game, notices) = (cfg.clone(), shared.clone(), game.clone(), audio_notices.clone());
@@ -169,7 +180,14 @@ impl Engine {
             started: now,
             last: (Counts::default(), holds::Stats::EMPTY, now),
             ticks_seen: (0, now),
+            max_mbps,
+            capture,
         })
+    }
+
+    /// The size of the frames being encoded, once the encoder has started.
+    fn encoder_size(&self) -> Option<(u32, u32)> {
+        self.shared.video.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|v| (v.width, v.height))
     }
 
     /// Never panics, even after one of its threads did (a poisoned lock).
@@ -301,6 +319,10 @@ pub struct App {
     /// Waiting to be shown; `tick` hands them to the tray. Shared with the
     /// startup recovery thread.
     notes: Arc<Mutex<Vec<Note>>>,
+    /// The last frame size encoded, and the monitor setting it was for:
+    /// what the next capture of that monitor is expected to be when
+    /// Windows doesn't say (`expected_capture`).
+    seen: Option<(u32, (u32, u32))>,
 }
 
 /// Result of a background save, delivered back to the UI thread.
@@ -316,8 +338,8 @@ impl App {
             format!("The clips folder {} isn't available ({e}). Saves will fail until it is.", output.display())
         });
         let write_stats = Arc::new(WriteStats::new(disk::day_key));
-        let engine = Engine::start(&cfg, &dirs, &write_stats)?;
-        let notice = replay_fit_notice(&cfg);
+        let engine = Engine::start(&cfg, &dirs, &write_stats, monitor_size(cfg.video.monitor))?;
+        let notice = replay_fit_notice(&cfg, engine.max_mbps);
         let notes = Arc::new(Mutex::new(Vec::new()));
         recover_recordings(&output, notes.clone());
         if let Some(problem) = folder_problem {
@@ -345,7 +367,28 @@ impl App {
             last_engine_try: Instant::now(),
             last_crash: None,
             notes,
+            seen: None,
         })
+    }
+
+    /// The size capture of `cfg`'s monitor is expected to have, for its
+    /// maximum bitrate: the monitor's display mode, or the frames last
+    /// encoded from it if Windows doesn't say. None if neither is known;
+    /// `Config::max_mbps` then sizes for the top of Auto's range.
+    fn expected_capture(&self, cfg: &Config) -> Option<(u32, u32)> {
+        let seen = self.seen.filter(|(monitor, _)| *monitor == cfg.video.monitor).map(|(_, size)| size);
+        monitor_size(cfg.video.monitor).or(seen)
+    }
+
+    /// The size being captured now, for settings changes: the frames being
+    /// encoded, else what capture started for.
+    fn current_capture(&self) -> Option<(u32, u32)> {
+        let engine = self.engine.as_ref()?;
+        engine.encoder_size().or(engine.capture)
+    }
+
+    fn start_engine(&self, cfg: &Config) -> Result<Engine> {
+        Engine::start(cfg, &self.dirs, &self.write_stats, self.expected_capture(cfg))
     }
 
     /// Queue something to tell the user at the next `tick`.
@@ -391,6 +434,7 @@ impl App {
     fn tick_inner(&mut self) -> Vec<Note> {
         self.watch();
         self.is_recording();
+        self.follow_capture_size();
         if let Some(engine) = &mut self.engine {
             let ticks = engine.shared.health.counts().get(Counter::Ticks);
             if ticks != engine.ticks_seen.0 {
@@ -434,6 +478,44 @@ impl App {
         std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// An automatic maximum follows the capture. When the frames being
+    /// encoded are a size Auto picks another maximum for than the one
+    /// capture started with (the monitor changed resolution, or Windows
+    /// didn't say its size), capture restarts with the new maximum, so the
+    /// encoder and the replay buffer change together, as for a maximum set
+    /// by hand: not while a recording or a clip save runs, and not while
+    /// settings that wait for one are pending (they restart capture
+    /// anyway). Until then the encoder keeps the maximum the buffer was
+    /// sized for. A new resolution has cleared the buffer already.
+    fn follow_capture_size(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let Some(size) = engine.encoder_size() else { return };
+        self.seen = Some((self.cfg.video.monitor, size));
+        if !self.cfg.max_changed(engine.max_mbps, size) || self.pending.is_some() || self.capture_in_use() {
+            return;
+        }
+        let (old, new) = (engine.max_mbps, self.cfg.max_mbps(Some(size)));
+        log::info!("capture is {}x{} now, where Auto's maximum bitrate is {new} Mbps (was {old}); restarting capture", size.0, size.1);
+        if let Some(e) = self.engine.take() {
+            e.stop();
+        }
+        match Engine::start(&self.cfg, &self.dirs, &self.write_stats, Some(size)) {
+            Ok(engine) => {
+                // A RAM warning for the old maximum is replaced; any other
+                // notice stays.
+                if self.notice == replay_fit_notice(&self.cfg, old) {
+                    self.notice = replay_fit_notice(&self.cfg, engine.max_mbps);
+                }
+                self.engine = Some(engine);
+            }
+            Err(e) => {
+                // The watchdog tries again every minute.
+                log::error!("restarting capture for the new maximum failed: {e:#}");
+                self.last_engine_try = Instant::now();
+            }
+        }
+    }
+
     /// Where the buffer is, for the log.
     fn buffer_mode(&self) -> String {
         let Some(shared) = self.shared() else { return "stopped".into() };
@@ -474,7 +556,7 @@ impl App {
                 Some(Err(e)) => format!(" The recording stopped: {e:#}"),
                 None => String::new(),
             };
-            match Engine::start(&self.cfg, &self.dirs, &self.write_stats) {
+            match self.start_engine(&self.cfg) {
                 Ok(engine) => {
                     self.engine = Some(engine);
                     self.note("Capture restarted", format!("glean's {name} thread crashed, so the replay buffer started over.{saved}"), true);
@@ -489,7 +571,7 @@ impl App {
         }
         if self.engine.is_none() && !self.held && self.last_engine_try.elapsed() >= ENGINE_RETRY_EVERY {
             self.last_engine_try = Instant::now();
-            match Engine::start(&self.cfg, &self.dirs, &self.write_stats) {
+            match self.start_engine(&self.cfg) {
                 // Quietly: the tray icon goes back to normal.
                 Ok(engine) => {
                     log::info!("capture started again");
@@ -782,11 +864,12 @@ impl App {
         // folder, notices, updates), or capture is busy: save, keep
         // capturing. The tray registers new hotkeys after this returns. A
         // recording in progress finishes in the folder it started in.
-        let restart = self.cfg.needs_capture_restart(&cfg);
+        let capture = self.current_capture();
+        let restart = self.cfg.needs_capture_restart(&cfg, capture);
         if self.engine.is_some() && (!restart || self.capture_in_use()) {
             paths::save_config(&self.dirs.config_file, &cfg)?;
             let now = if restart { cfg.with_capture_of(&self.cfg) } else { cfg.clone() };
-            self.notice = replay_fit_notice(&cfg);
+            self.notice = replay_fit_notice(&cfg, cfg.max_mbps(capture));
             if output != self.output {
                 log::info!("clips folder is now {}", output.display());
                 self.output = output;
@@ -807,20 +890,24 @@ impl App {
         if let Some(e) = self.engine.take() {
             e.stop();
         }
-        match Engine::start(&cfg, &self.dirs, &self.write_stats) {
-            Ok(engine) => self.engine = Some(engine),
+        let max_mbps = match self.start_engine(&cfg) {
+            Ok(engine) => {
+                let max_mbps = engine.max_mbps;
+                self.engine = Some(engine);
+                max_mbps
+            }
             Err(e) => {
                 // Keep capturing with the old settings rather than not at all
                 // (if that fails too, the watchdog keeps trying).
                 self.last_engine_try = Instant::now();
-                self.engine = Some(Engine::start(&self.cfg, &self.dirs, &self.write_stats)?);
+                self.engine = Some(self.start_engine(&self.cfg)?);
                 return Err(e);
             }
-        }
+        };
         // Saved only once the new settings are running, so a failure above
         // never leaves settings on disk that can't start.
         self.notice = match paths::save_config(&self.dirs.config_file, &cfg) {
-            Ok(()) => replay_fit_notice(&cfg),
+            Ok(()) => replay_fit_notice(&cfg, max_mbps),
             Err(e) => {
                 log::error!("saving settings: {e:#}");
                 Some(format!("Settings are in use but couldn't be saved, so they'll reset next launch: {e:#}"))
@@ -866,7 +953,7 @@ impl App {
         self.held = false;
         self.last_engine_try = Instant::now();
         if self.engine.is_none() {
-            self.engine = Some(Engine::start(&self.cfg, &self.dirs, &self.write_stats)?);
+            self.engine = Some(self.start_engine(&self.cfg)?);
             log::info!("update: capture restarted");
         }
         Ok(())
@@ -1037,15 +1124,26 @@ pub fn system_ram_mb() -> u64 {
     }
 }
 
+/// The maximum bitrate for the log: "300 Mbps (auto)" when Auto picked it.
+pub(super) fn max_for_log(cfg: &Config, capture: Option<(u32, u32)>) -> String {
+    let mbps = cfg.max_mbps(capture);
+    match (cfg.max_is_auto(), capture) {
+        (false, _) => format!("{mbps} Mbps"),
+        (true, Some((w, h))) => format!("{mbps} Mbps (auto, for {w}x{h} at {} fps)", cfg.video.fps),
+        (true, None) => format!("{mbps} Mbps (auto, the monitor's size not known yet)"),
+    }
+}
+
 /// A warning when the RAM limit makes the replay shorter than asked for.
-/// (The SSD buffer is always sized for the full length.)
-fn replay_fit_notice(cfg: &Config) -> Option<String> {
-    let fits = cfg.effective_replay_seconds(system_ram_mb());
+/// (The SSD buffer is always sized for the full length.) `max_mbps` is the
+/// maximum as resolved for the capture (`Config::max_mbps`).
+fn replay_fit_notice(cfg: &Config, max_mbps: u32) -> Option<String> {
+    let fits = cfg.effective_replay_seconds(system_ram_mb(), max_mbps);
     // Allow a little slack: VBR averages wander a few percent either way.
     (fits + 5 < cfg.replay.seconds).then(|| {
         format!(
-            "At {} Mbps, a {} replay needs more RAM than glean will use ({}). It will hold about {}. Lower the bitrate or the length to fit.",
-            cfg.video.bitrate_mbps,
+            "At {} Mbps, a {} replay needs more RAM than glean will use ({}). It will hold about {}. Lower the maximum bitrate or the length to fit.",
+            max_mbps,
             mins_secs(cfg.replay.seconds),
             if cfg.replay.max_ram_mb == 0 {
                 "half of this PC's".to_string()

@@ -7,7 +7,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::media::{AudioStream, VideoCodec};
-use crate::rate_control::{RateControl, is_default_mode};
+use crate::rate_control::{AUTO_RANGE_MBPS, RateControl, auto_max_mbps, is_default_mode, pixel_rate};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -31,9 +31,19 @@ pub struct VideoConfig {
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
-    /// The maximum bitrate in megabits per second: every rate-control mode
-    /// is capped by it.
-    pub bitrate_mbps: u32,
+    /// The maximum bitrate in megabits per second, the ceiling every
+    /// rate-control mode stays under; unset (the default) is Auto, which
+    /// picks it from the capture's resolution and `fps`. Only
+    /// `Config::max_mbps` turns this into a number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mbps: Option<u32>,
+    /// The maximum of 0.4.6 and earlier, which always wrote it (120 by
+    /// default). Read only when `max_mbps` is absent, by `Config::from_toml`:
+    /// 120, the old default, becomes Auto, any other number that fixed
+    /// maximum. Cleared once read and never written, so a fixed 120 chosen
+    /// later is saved as `max_mbps` and stays fixed.
+    #[serde(rename = "bitrate_mbps", skip_serializing)]
+    retired_bitrate_mbps: Option<u32>,
     /// How the bitrate follows the picture: "quality" (the default), or
     /// "flat" or "peak", set by hand. See `RateControl`.
     #[serde(skip_serializing_if = "is_default_mode")]
@@ -44,7 +54,7 @@ pub struct VideoConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<u32>,
     /// The average for `rate_control = "peak"`, in Mbps. Unset means half
-    /// the ceiling; above `bitrate_mbps` it runs at the ceiling, and keeps
+    /// the ceiling; above the maximum it runs at the ceiling, and keeps
     /// what was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub average_mbps: Option<u32>,
@@ -298,7 +308,8 @@ impl Default for VideoConfig {
         Self {
             codec: "av1".into(),
             fps: 120,
-            bitrate_mbps: 120,
+            max_mbps: None,
+            retired_bitrate_mbps: None,
             rate_control: RateControl::QUALITY.into(),
             quality: None,
             average_mbps: None,
@@ -379,6 +390,16 @@ impl Config {
         // Any case reads ("Flat"); saved lower-case, so "Quality" is the
         // default and isn't written back.
         cfg.video.rate_control.make_ascii_lowercase();
+        // A file from 0.4.6 or earlier: its maximum carries over, except the
+        // old default, which becomes Auto. `max_mbps` wins when both are set.
+        if let Some(old) = cfg.video.retired_bitrate_mbps.take()
+            && cfg.video.max_mbps.is_none()
+        {
+            if !MAX_MBPS_RANGE.contains(&old) {
+                bail!("video.bitrate_mbps must be {}-{}, got {old}", MAX_MBPS_RANGE.start(), MAX_MBPS_RANGE.end());
+            }
+            cfg.video.max_mbps = (old != RETIRED_DEFAULT_MBPS).then_some(old);
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -392,10 +413,12 @@ impl Config {
         if !(1..=360).contains(&self.video.fps) {
             bail!("video.fps must be 1-360, got {}", self.video.fps);
         }
-        if !(1..=1000).contains(&self.video.bitrate_mbps) {
-            bail!("video.bitrate_mbps must be 1-1000, got {}", self.video.bitrate_mbps);
+        if let Some(mbps) = self.video.max_mbps
+            && !MAX_MBPS_RANGE.contains(&mbps)
+        {
+            bail!("video.max_mbps must be {}-{}, got {mbps}", MAX_MBPS_RANGE.start(), MAX_MBPS_RANGE.end());
         }
-        self.rate_control()?;
+        self.rate_control(None)?;
         if !(5..=1800).contains(&self.replay.seconds) {
             bail!("replay.seconds must be 5-1800, got {}", self.replay.seconds);
         }
@@ -437,16 +460,19 @@ impl Config {
     }
 
     /// Whether going from these settings to `new` means restarting capture
-    /// (and clearing the replay buffer). The update, notice, overlay,
-    /// hotkey and clips folder settings change without a restart.
-    pub fn needs_capture_restart(&self, new: &Config) -> bool {
+    /// (and clearing the replay buffer), for a capture of `capture` (see
+    /// `max_mbps`). The update, notice, overlay, hotkey and clips folder
+    /// settings change without a restart.
+    pub fn needs_capture_restart(&self, new: &Config, capture: Option<(u32, u32)>) -> bool {
         // The capture threads never read these: hotkeys are registered by
         // the tray, and the clips folder is only used when a file is saved.
-        // The encoder reads the rate control as resolved, so numbers its
-        // mode doesn't use, or that resolve the same, don't count.
+        // The encoder and the buffer read the maximum and the rate control
+        // as resolved, so numbers its mode doesn't use, or that resolve the
+        // same (Auto or a fixed maximum of the same number), don't count.
         let v = &self.video;
         let same_otherwise = Config {
             video: VideoConfig {
+                max_mbps: v.max_mbps,
                 rate_control: v.rate_control.clone(),
                 quality: v.quality,
                 average_mbps: v.average_mbps,
@@ -459,7 +485,42 @@ impl Config {
             output: self.output.clone(),
             ..new.clone()
         };
-        same_otherwise != *self || self.rate_control().ok() != new.rate_control().ok()
+        let (max, new_max) = (self.max_mbps(capture), new.max_mbps(capture));
+        same_otherwise != *self || max != new_max || self.rate_control_at(max).ok() != new.rate_control_at(new_max).ok()
+    }
+
+    /// The maximum bitrate in Mbps for a capture of `capture` (width,
+    /// height) at `video.fps`: the fixed `video.max_mbps`, or Auto's
+    /// (`rate_control::auto_max_mbps`). Everything that needs the maximum
+    /// as a number gets it here: the encoder's ceiling, the replay buffer's
+    /// size, the peak average, the log and the Settings panel.
+    ///
+    /// Auto with the size not known gives the top of Auto's range: a buffer
+    /// sized from it holds whatever Auto later picks. The app sizes the
+    /// buffer from the monitor's mode before capture starts, so this is a
+    /// fallback.
+    pub fn max_mbps(&self, capture: Option<(u32, u32)>) -> u32 {
+        self.video.max_mbps.or_else(|| self.auto_mbps(capture)).unwrap_or(AUTO_RANGE_MBPS.1)
+    }
+
+    /// What Auto picks for a capture of `capture` at `video.fps`, whether
+    /// or not the maximum is Auto now (Settings lists it); None when the
+    /// size isn't known.
+    pub fn auto_mbps(&self, capture: Option<(u32, u32)>) -> Option<u32> {
+        capture.map(|size| auto_max_mbps(pixel_rate(size, self.video.fps)))
+    }
+
+    /// Whether the maximum is Auto (`video.max_mbps` unset).
+    pub fn max_is_auto(&self) -> bool {
+        self.video.max_mbps.is_none()
+    }
+
+    /// Whether capture running with a maximum of `running_mbps` should
+    /// restart now that it captures `capture`: Auto wants another number
+    /// for that size. The app then restarts capture under the same rules
+    /// as for a maximum changed by hand.
+    pub fn max_changed(&self, running_mbps: u32, capture: (u32, u32)) -> bool {
+        self.max_mbps(Some(capture)) != running_mbps
     }
 
     /// These settings with the capture threads' part (video, replay buffer,
@@ -479,9 +540,16 @@ impl Config {
     }
 
     /// `video.rate_control` with its numbers, checked against the codec
-    /// and the ceiling (`RateControl::resolve`).
-    pub fn rate_control(&self) -> Result<RateControl> {
-        RateControl::resolve(&self.video, self.codec()?)
+    /// and the ceiling for a capture of `capture` (`max_mbps`,
+    /// `RateControl::resolve`).
+    pub fn rate_control(&self, capture: Option<(u32, u32)>) -> Result<RateControl> {
+        self.rate_control_at(self.max_mbps(capture))
+    }
+
+    /// The same under a ceiling already resolved by `max_mbps`: what a
+    /// running capture uses, whose ceiling is fixed when it starts.
+    pub fn rate_control_at(&self, max_mbps: u32) -> Result<RateControl> {
+        RateControl::resolve(&self.video, self.codec()?, max_mbps)
     }
 
     pub fn storage(&self) -> Result<ReplayStorage> {
@@ -534,62 +602,70 @@ impl Config {
         self.recording_layout().unwrap_or(TrackLayout::RECORDING_DEFAULT).streams()
     }
 
-    /// Bytes per second the buffer takes: the video bitrate plus one AAC
+    // The buffer sizes below all take `max_mbps`, the maximum as resolved by
+    // `max_mbps` for the capture the buffer is for.
+
+    /// Bytes per second the buffer takes: the maximum bitrate plus one AAC
     /// track at ~192 kbps per audio stream kept (the clip layout's).
-    fn buffer_bytes_per_second(&self) -> u64 {
-        (self.video.bitrate_mbps as u64 * 1_000_000 + self.clip_streams().len() as u64 * 192_000) / 8
+    fn buffer_bytes_per_second(&self, max_mbps: u32) -> u64 {
+        (max_mbps as u64 * 1_000_000 + self.clip_streams().len() as u64 * 192_000) / 8
     }
 
     /// Estimated bytes the replay buffer holds at these settings, in MB.
-    pub fn estimated_buffer_mb(&self) -> u64 {
-        self.buffer_bytes_per_second() * self.replay.seconds as u64 / 1_000_000
+    pub fn estimated_buffer_mb(&self, max_mbps: u32) -> u64 {
+        self.buffer_bytes_per_second(max_mbps) * self.replay.seconds as u64 / 1_000_000
     }
 
     /// The RAM the replay buffer may use, in MB, on a PC with
     /// `system_ram_mb` of memory. Automatic mode allows 1.25x the estimate:
-    /// every rate-control mode is capped at the bitrate setting (a single
+    /// every rate-control mode is capped at the maximum bitrate (a single
     /// second ran up to 15% over in one GPU's tests), so the margin mainly
     /// covers the extra keyframe interval the buffer keeps and audio. If a
     /// burst ever outruns it, the ring evicts its oldest GOPs early: less
     /// history, nothing corrupted. Never more than half
     /// of the PC's RAM, so a long buffer can't starve games of memory.
-    pub fn buffer_ram_limit_mb(&self, system_ram_mb: u64) -> u64 {
+    pub fn buffer_ram_limit_mb(&self, system_ram_mb: u64, max_mbps: u32) -> u64 {
         let wanted = match self.replay.max_ram_mb {
-            0 => self.auto_buffer_mb(),
+            0 => self.auto_buffer_mb(max_mbps),
             mb => mb as u64,
         };
         wanted.min((system_ram_mb / 2).max(64))
     }
 
     /// The automatic buffer size: 1.25x the estimate plus 64 MB.
-    fn auto_buffer_mb(&self) -> u64 {
-        self.estimated_buffer_mb() * 5 / 4 + 64
+    fn auto_buffer_mb(&self, max_mbps: u32) -> u64 {
+        self.estimated_buffer_mb(max_mbps) * 5 / 4 + 64
     }
 
     /// Size of the SSD buffer file, in MB: the automatic RAM formula
     /// without the half-of-RAM cap (disk space is checked separately, when
     /// the file is created). `max_ram_mb` doesn't apply; it sizes the RAM
     /// buffer only.
-    pub fn disk_buffer_mb(&self) -> u64 {
-        self.auto_buffer_mb()
+    pub fn disk_buffer_mb(&self, max_mbps: u32) -> u64 {
+        self.auto_buffer_mb(max_mbps)
     }
 
     /// The buffer's size limit for the chosen storage, in MB.
-    pub fn buffer_limit_mb(&self, system_ram_mb: u64) -> u64 {
+    pub fn buffer_limit_mb(&self, system_ram_mb: u64, max_mbps: u32) -> u64 {
         match self.storage() {
-            Ok(ReplayStorage::Disk) => self.disk_buffer_mb(),
-            _ => self.buffer_ram_limit_mb(system_ram_mb),
+            Ok(ReplayStorage::Disk) => self.disk_buffer_mb(max_mbps),
+            _ => self.buffer_ram_limit_mb(system_ram_mb, max_mbps),
         }
     }
 
     /// Seconds of replay that fit in the buffer limit for the chosen
-    /// storage at the average bitrate: `replay.seconds`, or less if the
+    /// storage at the maximum bitrate: `replay.seconds`, or less if the
     /// limit cuts it short (only the RAM limit can).
-    pub fn effective_replay_seconds(&self, system_ram_mb: u64) -> u32 {
-        let fits = self.buffer_limit_mb(system_ram_mb) * 1_000_000 / self.buffer_bytes_per_second().max(1);
+    pub fn effective_replay_seconds(&self, system_ram_mb: u64, max_mbps: u32) -> u32 {
+        let fits = self.buffer_limit_mb(system_ram_mb, max_mbps) * 1_000_000 / self.buffer_bytes_per_second(max_mbps).max(1);
         fits.min(self.replay.seconds as u64) as u32
     }
 }
+
+/// Fixed maximums `validate` accepts, in Mbps (Settings offers 100-400).
+const MAX_MBPS_RANGE: std::ops::RangeInclusive<u32> = 1..=1000;
+/// The `bitrate_mbps` every settings file had unless changed, up to 0.4.6.
+const RETIRED_DEFAULT_MBPS: u32 = 120;
 
 /// A parsed hotkey, independent of the platform's key codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,22 +761,23 @@ mod tests {
 
     #[test]
     fn replay_length_sizes_the_ram_limit() {
-        let mut cfg = Config::default(); // 120 Mbps
+        let mut cfg = Config::default();
+        let max = 120;
         cfg.replay.seconds = 120;
         cfg.replay.storage = "memory".into();
         // 64 GB PC: the auto limit covers the full length with VBR headroom.
-        assert_eq!(cfg.buffer_ram_limit_mb(65_536), cfg.estimated_buffer_mb() * 5 / 4 + 64);
-        assert_eq!(cfg.effective_replay_seconds(65_536), 120);
+        assert_eq!(cfg.buffer_ram_limit_mb(65_536, max), cfg.estimated_buffer_mb(max) * 5 / 4 + 64);
+        assert_eq!(cfg.effective_replay_seconds(65_536, max), 120);
         // 20 minutes needs ~18 GB; on a 16 GB PC it is capped at 8 GB.
         cfg.replay.seconds = 1200;
-        assert_eq!(cfg.buffer_ram_limit_mb(16_384), 8192);
-        let fits = cfg.effective_replay_seconds(16_384);
+        assert_eq!(cfg.buffer_ram_limit_mb(16_384, max), 8192);
+        let fits = cfg.effective_replay_seconds(16_384, max);
         assert!((500..600).contains(&fits), "{fits}");
         // An explicit cap wins, but still never above half the RAM.
         cfg.replay.max_ram_mb = 2048;
-        assert_eq!(cfg.buffer_ram_limit_mb(65_536), 2048);
+        assert_eq!(cfg.buffer_ram_limit_mb(65_536, max), 2048);
         cfg.replay.max_ram_mb = 60_000;
-        assert_eq!(cfg.buffer_ram_limit_mb(65_536), 32_768);
+        assert_eq!(cfg.buffer_ram_limit_mb(65_536, max), 32_768);
         cfg.replay.max_ram_mb = 32;
         assert!(cfg.validate().is_err());
         cfg.replay.max_ram_mb = 0;
@@ -724,25 +801,147 @@ mod tests {
         assert_eq!(ReplayStorage::Memory.as_str(), "memory");
         assert_eq!(ReplayStorage::Disk.as_str(), "disk");
         // Changing it restarts capture (and so clears the buffer).
-        assert!(cfg.needs_capture_restart(&mem));
+        assert!(cfg.needs_capture_restart(&mem, None));
     }
 
     #[test]
     fn disk_buffer_size() {
-        let mut cfg = Config::default(); // 120 Mbps
+        let mut cfg = Config::default();
+        let max = 120;
         cfg.replay.seconds = 120; // ~1.8 GB of data
         // Same formula as the automatic RAM limit...
-        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 5 / 4 + 64);
+        assert_eq!(cfg.disk_buffer_mb(max), cfg.estimated_buffer_mb(max) * 5 / 4 + 64);
         // ...but never capped by the PC's RAM, and max_ram_mb doesn't apply.
         cfg.replay.seconds = 1200;
         cfg.replay.max_ram_mb = 2048;
-        assert_eq!(cfg.disk_buffer_mb(), cfg.estimated_buffer_mb() * 5 / 4 + 64);
-        assert_eq!(cfg.buffer_limit_mb(16_384), cfg.disk_buffer_mb());
-        assert_eq!(cfg.effective_replay_seconds(16_384), 1200);
+        assert_eq!(cfg.disk_buffer_mb(max), cfg.estimated_buffer_mb(max) * 5 / 4 + 64);
+        assert_eq!(cfg.buffer_limit_mb(16_384, max), cfg.disk_buffer_mb(max));
+        assert_eq!(cfg.effective_replay_seconds(16_384, max), 1200);
         // In memory mode the RAM limit still cuts a long buffer short.
         cfg.replay.storage = "memory".into();
-        assert_eq!(cfg.buffer_limit_mb(16_384), 2048);
-        assert!(cfg.effective_replay_seconds(16_384) < 1200);
+        assert_eq!(cfg.buffer_limit_mb(16_384, max), 2048);
+        assert!(cfg.effective_replay_seconds(16_384, max) < 1200);
+    }
+
+    #[test]
+    fn old_maximums_load_and_120_becomes_auto() {
+        let load = |video: &str| Config::from_toml(&format!("[video]\n{video}")).unwrap();
+        // Every release up to 0.4.6 wrote bitrate_mbps, 120 unless changed:
+        // the old default becomes Auto, any other number stays fixed.
+        assert_eq!(load("bitrate_mbps = 120\n").video.max_mbps, None);
+        assert_eq!(load("bitrate_mbps = 300\n").video.max_mbps, Some(300));
+        assert_eq!(load("bitrate_mbps = 250\n").video.max_mbps, Some(250));
+        assert_eq!(load("bitrate_mbps = 1\n").video.max_mbps, Some(1));
+        assert_eq!(load("bitrate_mbps = 1000\n").video.max_mbps, Some(1000));
+        // No key at all, or a new file: Auto, the default for a new install.
+        assert_eq!(load("fps = 60\n").video.max_mbps, None);
+        assert!(Config::default().max_is_auto());
+        // The new key wins over the old one, whatever the old one says.
+        assert_eq!(load("bitrate_mbps = 300\nmax_mbps = 120\n").video.max_mbps, Some(120));
+        assert_eq!(load("bitrate_mbps = 120\nmax_mbps = 200\n").video.max_mbps, Some(200));
+        // The old key is never written back, and a loaded file equals what
+        // it saves.
+        for video in ["bitrate_mbps = 120\n", "bitrate_mbps = 300\n", ""] {
+            let cfg = load(video);
+            let text = cfg.to_toml();
+            assert!(!text.contains("bitrate_mbps"), "{text}");
+            assert_eq!(Config::from_toml(&text).unwrap(), cfg, "{video:?}");
+        }
+        // Auto writes nothing, so the file stays as a release before it
+        // would write it.
+        assert!(!Config::default().to_toml().contains("max_mbps"));
+        assert!(load("bitrate_mbps = 300\n").to_toml().contains("max_mbps = 300"));
+        // Out of range, under either name.
+        for video in ["bitrate_mbps = 0\n", "bitrate_mbps = 1001\n", "max_mbps = 0\n", "max_mbps = 1001\n"] {
+            assert!(Config::from_toml(&format!("[video]\n{video}")).is_err(), "{video:?}");
+        }
+        assert!(Config::from_toml("[video]\nmax_mbps = \"auto\"\n").is_err(), "not a number");
+        assert!(Config::from_toml("[video]\nmax_mbp = 100\n").is_err(), "typo");
+    }
+
+    #[test]
+    fn a_fixed_120_chosen_by_hand_stays_fixed() {
+        let mut cfg = Config::default();
+        cfg.video.max_mbps = Some(120);
+        let text = cfg.to_toml();
+        assert!(text.contains("max_mbps = 120"), "{text}");
+        let back = Config::from_toml(&text).unwrap();
+        assert_eq!(back.video.max_mbps, Some(120));
+        assert_eq!(back, cfg);
+        // And again, as a second save and load would.
+        assert_eq!(Config::from_toml(&back.to_toml()).unwrap().video.max_mbps, Some(120));
+    }
+
+    #[test]
+    fn the_maximum_resolves_from_the_capture_and_frame_rate() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.max_mbps(Some((2560, 1440))), 300);
+        assert_eq!(cfg.max_mbps(Some((1920, 1080))), 190);
+        cfg.video.fps = 60;
+        assert_eq!(cfg.max_mbps(Some((1920, 1080))), 120);
+        // Size not known yet: the top of Auto's range, which every Auto
+        // figure fits under.
+        assert_eq!(cfg.max_mbps(None), 400);
+        // A fixed maximum is that number, whatever the capture.
+        cfg.video.max_mbps = Some(250);
+        for capture in [None, Some((1280, 720)), Some((3840, 2160))] {
+            assert_eq!(cfg.max_mbps(capture), 250);
+        }
+    }
+
+    #[test]
+    fn the_buffer_is_sized_for_the_resolved_maximum() {
+        let auto = Config::default();
+        let fixed = |mbps| Config { video: VideoConfig { max_mbps: Some(mbps), ..VideoConfig::default() }, ..Config::default() };
+        // Auto at 1440p120 sizes the buffer as a fixed 300 Mbps does, and
+        // at 1080p120 as a fixed 190 does.
+        for (capture, mbps) in [((2560, 1440), 300), ((1920, 1080), 190)] {
+            let max = auto.max_mbps(Some(capture));
+            assert_eq!(max, mbps);
+            let same = fixed(mbps);
+            let same_max = same.max_mbps(Some(capture));
+            assert_eq!(auto.estimated_buffer_mb(max), same.estimated_buffer_mb(same_max));
+            assert_eq!(auto.disk_buffer_mb(max), same.disk_buffer_mb(same_max));
+            assert_eq!(auto.buffer_ram_limit_mb(65_536, max), same.buffer_ram_limit_mb(65_536, same_max));
+        }
+        // 300 Mbps for a minute is 2.25 GB of video.
+        assert!((2250..2260).contains(&auto.estimated_buffer_mb(auto.max_mbps(Some((2560, 1440))))));
+        // Before the size is known the buffer is sized for Auto's top, so
+        // it is never smaller than what Auto later lets the encoder spend.
+        for capture in [(1280, 720), (2560, 1440), (3840, 2160)] {
+            assert!(auto.disk_buffer_mb(auto.max_mbps(None)) >= auto.disk_buffer_mb(auto.max_mbps(Some(capture))));
+        }
+    }
+
+    #[test]
+    fn a_new_capture_size_restarts_capture_only_when_auto_moves() {
+        let auto = Config::default();
+        let mut fixed = Config::default();
+        fixed.video.max_mbps = Some(300);
+        // Capture running at 1440p120: Auto picked 300 Mbps.
+        let running = auto.max_mbps(Some((2560, 1440)));
+        assert!(!auto.max_changed(running, (2560, 1440)));
+        // The monitor goes to 1080p: Auto wants 190, so capture restarts
+        // with it, as for a new maximum set by hand.
+        assert!(auto.max_changed(running, (1920, 1080)));
+        // A rotated monitor has the same pixels: nothing changes.
+        assert!(!auto.max_changed(running, (1440, 2560)));
+        // A fixed maximum never follows the capture.
+        assert!(!fixed.max_changed(300, (1920, 1080)));
+        // Settings that resolve to the same maximum don't restart capture;
+        // ones that don't, do.
+        assert!(!auto.needs_capture_restart(&fixed, Some((2560, 1440))));
+        assert!(!fixed.needs_capture_restart(&auto, Some((2560, 1440))));
+        assert!(auto.needs_capture_restart(&fixed, Some((1920, 1080))));
+        let mut fixed_120 = Config::default();
+        fixed_120.video.max_mbps = Some(120);
+        assert!(fixed.needs_capture_restart(&fixed_120, Some((2560, 1440))));
+        // A new frame rate restarts capture anyway; Auto's maximum moves
+        // with it.
+        let mut faster = auto.clone();
+        faster.video.fps = 240;
+        assert!(auto.needs_capture_restart(&faster, Some((2560, 1440))));
+        assert_eq!(faster.max_mbps(Some((2560, 1440))), 400);
     }
 
     #[test]
@@ -763,8 +962,8 @@ mod tests {
 
     #[test]
     fn partial_file_fills_defaults() {
-        let cfg = Config::from_toml("[video]\nbitrate_mbps = 200\n").unwrap();
-        assert_eq!(cfg.video.bitrate_mbps, 200);
+        let cfg = Config::from_toml("[video]\nmax_mbps = 200\n").unwrap();
+        assert_eq!(cfg.video.max_mbps, Some(200));
         assert_eq!(cfg.video.fps, 120);
         assert_eq!(cfg.video.codec, "av1");
         assert_eq!(cfg.replay.seconds, 60);
@@ -810,11 +1009,11 @@ mod tests {
 
         // Turning checks on or off doesn't restart capture; anything else does.
         let base = Config::default();
-        assert!(!base.needs_capture_restart(&base));
-        assert!(!base.needs_capture_restart(&off));
+        assert!(!base.needs_capture_restart(&base, None));
+        assert!(!base.needs_capture_restart(&off, None));
         let mut faster = off.clone();
         faster.video.fps = 60;
-        assert!(base.needs_capture_restart(&faster));
+        assert!(base.needs_capture_restart(&faster, None));
         // Hand-edited files follow the overlay's hotkey rules, and the clips
         // folder must be a full path.
         for (key, ok) in [("S", false), ("5", false), ("Alt+F4", false), ("F10", true), ("Alt+S", true), ("Ctrl+Alt+F4", true)] {
@@ -837,9 +1036,9 @@ mod tests {
         let mut moved = base.clone();
         moved.hotkeys.save_clip = "Alt+F9".into();
         moved.output.folder = "D:\\Clips".into();
-        assert!(!base.needs_capture_restart(&moved));
+        assert!(!base.needs_capture_restart(&moved, None));
         moved.audio.mic_device = "{0.0.1.00000000}.{mic}".into();
-        assert!(base.needs_capture_restart(&moved));
+        assert!(base.needs_capture_restart(&moved, None));
     }
 
     #[test]
@@ -852,7 +1051,7 @@ mod tests {
         assert_eq!(Config::from_toml(&top.to_toml()).unwrap(), top);
         assert!(Config::from_toml("[notice]\ncorner = \"middle\"\n").is_err());
         // Moving the card doesn't restart capture.
-        assert!(!Config::default().needs_capture_restart(&top));
+        assert!(!Config::default().needs_capture_restart(&top, None));
     }
 
     #[test]
@@ -864,13 +1063,13 @@ mod tests {
         assert_eq!(focused.overlay_monitor().unwrap(), OverlayMonitor::Focused);
         assert_eq!(Config::from_toml(&focused.to_toml()).unwrap(), focused);
         assert!(Config::from_toml("[overlay]\nmonitor = \"second\"\n").is_err());
-        assert!(!Config::default().needs_capture_restart(&focused));
+        assert!(!Config::default().needs_capture_restart(&focused, None));
     }
 
     #[test]
     fn buffer_estimate() {
         // 120 Mbps for the default minute is 0.9 GB of video.
-        let mb = Config::default().estimated_buffer_mb();
+        let mb = Config::default().estimated_buffer_mb(120);
         assert!((900..910).contains(&mb), "{mb}");
     }
 
@@ -948,10 +1147,10 @@ mod tests {
         // recording's own tracks are never buffered.
         let one = Config::default();
         let solo = Config::from_toml("[audio]\nrecording_tracks = \"one\"\n").unwrap();
-        assert_eq!(one.buffer_bytes_per_second(), solo.buffer_bytes_per_second());
+        assert_eq!(one.buffer_bytes_per_second(300), solo.buffer_bytes_per_second(300));
         let four = Config::from_toml("[audio]\nclip_tracks = \"mix_separate\"\n").unwrap();
-        assert_eq!(four.buffer_bytes_per_second(), one.buffer_bytes_per_second() + 3 * 192_000 / 8);
-        assert!(four.estimated_buffer_mb() > one.estimated_buffer_mb());
+        assert_eq!(four.buffer_bytes_per_second(300), one.buffer_bytes_per_second(300) + 3 * 192_000 / 8);
+        assert!(four.estimated_buffer_mb(300) > one.estimated_buffer_mb(300));
     }
 
     #[test]
@@ -982,13 +1181,13 @@ mod tests {
     fn capture_part_can_wait() {
         let running = Config::default();
         let mut new = running.clone();
-        new.video.bitrate_mbps += 10;
+        new.video.max_mbps = Some(130);
         new.replay.seconds = 90;
         new.hotkeys.save_clip = "Alt+F11".into();
         new.notice.sound = false;
-        assert!(running.needs_capture_restart(&new));
+        assert!(running.needs_capture_restart(&new, None));
         let now = new.with_capture_of(&running);
-        assert!(!running.needs_capture_restart(&now));
+        assert!(!running.needs_capture_restart(&now, None));
         assert_eq!(now.video, running.video);
         assert_eq!(now.replay, running.replay);
         assert_eq!(now.hotkeys, new.hotkeys);

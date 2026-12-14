@@ -26,7 +26,7 @@ use super::shadow::{LIST_SHADOW, TOOLTIP_SHADOW};
 use super::theme::*;
 use super::thumbnails::Thumbnails;
 use crate::config::ReplayStorage;
-use crate::rate_control::{BITRATE_RANGE, RateControl, pixel_rate, suggested_ceiling_mbps};
+use crate::rate_control::{AUTO_RANGE_MBPS, RateControl};
 
 pub struct Item {
     pub rect: Rect,
@@ -138,6 +138,10 @@ pub enum Kind {
     /// chevron. Pressed-looking while its list is open.
     Dropdown {
         label: String,
+        /// More of the choice after the label, in secondary text, and
+        /// where it starts from the label's left (Auto's number in
+        /// "Max: Auto (300 Mbps)").
+        detail: Option<(String, f32)>,
         open: bool,
         /// An amber ring around it: the choice can't be used right now.
         warn: bool,
@@ -787,47 +791,25 @@ impl Panel {
         let mut y = top;
         heading(b, &mut y, w, "Video");
 
-        // Quality, in one row: frame rate, the maximum bitrate as
-        // - [up to value] + (the value in a raised box as wide as the
-        // largest, so nothing after it moves), then High or Ultra and an
-        // info button whose tooltip says what each does and about how big
-        // clips get. 16 between groups, 8 inside them.
+        // Quality, in one row: frame rate, then High or Ultra, the maximum
+        // bitrate (Auto or a number) and an info button whose tooltip says
+        // what each option does, about how big clips get and what Auto
+        // does. The maximum's button is as wide as its longest reading, so
+        // nothing after it moves. 16 between groups, 8 inside them.
         row_label(b, y, "Quality");
         let fps = control(y, SHORT_SELECT_W);
         self.select(b, fps, Select::Fps, false);
-
-        let (min, max, _) = BITRATE_RANGE;
-        let v = cfg.video.bitrate_mbps;
-        let down = Rect { x: fps.right() + 2.0 * GRID, w: CONTROL_H, ..fps };
-        b.push(down, Some(Id::BitrateDown), v > min, Kind::IconButton { icon: Icon::Minus, framed: true });
-        let value_w = (text.measure(&format!("up to {max} Mbps"), Font::Control) + 2.0 * 9.0).ceil();
-        let value = Rect { x: down.right() + GRID, w: value_w, ..down };
-        b.push(value, None, true, Kind::Segment { label: format!("up to {v} Mbps"), selected: true });
-        let up = Rect { x: value.right() + GRID, ..down };
-        b.push(up, Some(Id::BitrateUp), v < max, Kind::IconButton { icon: Icon::Plus, framed: true });
-
-        let quality = Rect { x: up.right() + 2.0 * GRID, w: SHORT_SELECT_W, ..up };
+        let quality = Rect { x: fps.right() + 2.0 * GRID, w: SHORT_SELECT_W, ..fps };
         self.select(b, quality, Select::Quality, false);
-        let info = Rect { x: quality.right() + GRID, w: CONTROL_H, ..quality };
+        // Measured as drawn, in two runs, with the pixel text needs past
+        // its measured width (see `MenuRow`).
+        let longest = text.measure("Max: Auto ", Font::Control) + text.measure(&format!("({} Mbps)", AUTO_RANGE_MBPS.1), Font::Control);
+        let max = Rect { x: quality.right() + GRID, w: BUTTON_INSET + longest + 1.0 + CHEVRON_SPACE, ..quality };
+        let (label, number) = self.max_button();
+        let detail = number.map(|n| (n, text.measure(&format!("{label} "), Font::Control)));
+        self.push_select(b, max, Select::MaxBitrate, false, label, detail);
+        let info = Rect { x: max.right() + GRID, w: CONTROL_H, ..max };
         b.push(info, Some(Id::QualityInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
-
-        // Reserve the widest suggestion even during a capture restart, so
-        // neither a new frame rate nor a missing size shifts the rows below.
-        let slot_w = text.measure(&format!("Use suggested {max} Mbps"), Font::ControlMedium) + 2.0 * LINK_INSET;
-        let mut slot = Rect { x: info.right() + GRID, w: slot_w, ..info };
-        if slot.right() > right {
-            y += pitch;
-            slot = control(y, slot_w);
-        }
-        if let Some(size) = self.model.capture_size {
-            let mbps = suggested_ceiling_mbps(pixel_rate(size, cfg.video.fps));
-            if v == mbps {
-                b.label(slot.outset(-LINK_INSET), format!("Suggested {mbps} Mbps"), Font::ControlMedium, Align::Leading, TEXT_SECONDARY);
-            } else {
-                let (bw, kind) = button(text, &format!("Use suggested {mbps} Mbps"), None, ButtonStyle::Link, None, None);
-                b.push(Rect { w: bw, ..slot }, Some(Id::UseBitrate(mbps)), true, kind);
-            }
-        }
         y += pitch;
 
         // Codec, with the resolution being captured beside it (read-only:
@@ -973,11 +955,17 @@ impl Panel {
 
     /// A dropdown's button. The open one is where its list is placed.
     fn select(&self, b: &mut Builder, r: Rect, select: Select, warn: bool) {
+        self.push_select(b, r, select, warn, self.select_label(select), None);
+    }
+
+    /// The same with the button's text given, and any `detail` after it
+    /// (see `Kind::Dropdown`).
+    fn push_select(&self, b: &mut Builder, r: Rect, select: Select, warn: bool, label: String, detail: Option<(String, f32)>) {
         let open = self.dropdown.is_some_and(|d| d.select == select);
         if open {
             b.dropdown_anchor = Some(r.offset_y(b.dy));
         }
-        b.push(r, Some(Id::Select(select)), true, Kind::Dropdown { label: self.select_label(select), open, warn });
+        b.push(r, Some(Id::Select(select)), true, Kind::Dropdown { label, detail, open, warn });
     }
 
     /// Whether the last change saved, at the right end of the tabs row
@@ -1035,7 +1023,7 @@ impl Panel {
         if ram == 0 || cfg.storage().is_ok_and(|s| s == ReplayStorage::Disk) {
             return Vec::new();
         }
-        let fits = cfg.effective_replay_seconds(ram);
+        let fits = cfg.effective_replay_seconds(ram, cfg.max_mbps(self.model.capture_size));
         if fits >= cfg.replay.seconds {
             return Vec::new();
         }
@@ -1053,7 +1041,11 @@ impl Panel {
                 format!(
                     "It will hold about {}{}; lower the maximum bitrate or the length.",
                     format::short_length(fits as u64),
-                    if cfg.rate_control().is_ok_and(|r| r != RateControl::Flat) { " at the maximum bitrate, usually more" } else { "" },
+                    if cfg.rate_control(self.model.capture_size).is_ok_and(|r| r != RateControl::Flat) {
+                        " at the maximum bitrate, usually more"
+                    } else {
+                        ""
+                    },
                 ),
                 AMBER,
             ),
@@ -1278,7 +1270,7 @@ impl Panel {
                     t.border(r, THUMB_RADIUS, HAIRLINE);
                 }
             }
-            Kind::Dropdown { label, open, warn } => {
+            Kind::Dropdown { label, detail, open, warn } => {
                 let bg = if *open { FACE_PRESSED } else { face(s) };
                 raised(t, r, RADIUS, bg, HAIRLINE, 1.0);
                 if *warn && !s.focus {
@@ -1287,6 +1279,10 @@ impl Panel {
                 }
                 let inner = Rect { x: r.x + BUTTON_INSET, w: (r.w - BUTTON_INSET - CHEVRON_SPACE).max(0.0), ..r };
                 t.text(text, label, inner, Font::Control, Align::Leading, TEXT);
+                if let Some((more, at)) = detail {
+                    let rest = Rect { x: inner.x + at, w: (inner.w - at).max(0.0), ..inner };
+                    t.text(text, more, rest, Font::Control, Align::Leading, TEXT_SECONDARY);
+                }
                 let chevron = Rect::new(r.right() - 8.0 - ICON, r.center_y() - ICON / 2.0, ICON, ICON);
                 paint_icon(t, Icon::Chevron, chevron, if *open || s.hover { TEXT } else { TEXT_SECONDARY });
             }
