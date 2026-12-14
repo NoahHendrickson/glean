@@ -31,6 +31,7 @@ cd "$(dirname "$0")/.."
 
 # The GitHub repository, owner/name: the one place this script names it.
 repo="NoahHendrickson/reverie"
+name="reverie"  # the exe, and the trusted comment Reverie accepts
 key="$HOME/.config/rewind-release/rewind.key"
 target="x86_64-pc-windows-msvc"
 
@@ -59,7 +60,7 @@ commit=$(git rev-parse HEAD)
 
 # Release notes: a file, or the text given.
 mkdir -p dist
-rm -f dist/reverie.exe dist/reverie.exe.minisig dist/latest.json dist/notes.md
+rm -f dist/$name.exe dist/$name.exe.minisig dist/latest.json dist/notes.md
 if [ -f "$1" ]; then
     cp "$1" dist/notes.md
 else
@@ -71,38 +72,40 @@ cargo test --quiet --locked
 
 echo "release: building Reverie $version"
 cargo xwin build --release --locked --target "$target"
-cp "target/$target/release/reverie.exe" dist/reverie.exe
+cp "target/$target/release/$name.exe" dist/$name.exe
 
 echo "release: signing"
-minisign -S -s "$key" -m dist/reverie.exe -t "reverie $version"
+minisign -S -s "$key" -m dist/$name.exe -t "$name $version"
 
 # Check the signature with the public key built into Reverie, so a release
 # signed with the wrong key never goes out.
 pubkey=$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";$/\1/p' src/update.rs)
 [ -n "$pubkey" ] || die "couldn't read PUBLIC_KEY from src/update.rs"
-minisign -V -P "$pubkey" -m dist/reverie.exe -x dist/reverie.exe.minisig >/dev/null ||
+minisign -V -P "$pubkey" -m dist/$name.exe -x dist/$name.exe.minisig >/dev/null ||
     die "the signature doesn't verify with the public key in src/update.rs"
 
-# The download address Reverie accepts (DOWNLOAD_PREFIX in src/update.rs).
+# The download address and the signed name Reverie accepts (DOWNLOAD_PREFIX
+# and SIGNED_NAME in src/update.rs).
 grep -qF "\"$repo\"" src/update.rs || die "src/update.rs doesn't name the repository $repo"
+grep -qF "const SIGNED_NAME: &str = \"$name\";" src/update.rs || die "src/update.rs doesn't sign as $name"
 
-sha256=$(shasum -a 256 dist/reverie.exe | cut -d ' ' -f 1)
-size=$(wc -c < dist/reverie.exe | tr -d ' ')
-[ "$size" -le $((50 * 1024 * 1024)) ] || die "reverie.exe is over 50 MB; Reverie would refuse it"
+sha256=$(shasum -a 256 dist/$name.exe | cut -d ' ' -f 1)
+size=$(wc -c < dist/$name.exe | tr -d ' ')
+[ "$size" -le $((50 * 1024 * 1024)) ] || die "$name.exe is over 50 MB; Reverie would refuse it"
 
 jq -n \
     --arg version "$version" \
     --rawfile notes dist/notes.md \
     --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --arg url "https://github.com/$repo/releases/download/$tag/reverie.exe" \
-    --rawfile signature dist/reverie.exe.minisig \
+    --arg url "https://github.com/$repo/releases/download/$tag/$name.exe" \
+    --rawfile signature dist/$name.exe.minisig \
     --arg sha256 "$sha256" \
     '{version: $version, notes: $notes, pub_date: $pub_date, url: $url, signature: $signature, sha256: $sha256}' \
     > dist/latest.json
 
-echo "release: reverie.exe $size bytes, SHA-256 $sha256"
+echo "release: $name.exe $size bytes, SHA-256 $sha256"
 echo "release: publishing $tag"
-gh release create "$tag" dist/reverie.exe dist/reverie.exe.minisig dist/latest.json \
+gh release create "$tag" dist/$name.exe dist/$name.exe.minisig dist/latest.json \
     --repo "$repo" \
     --target "$commit" \
     --title "Reverie $version" \
