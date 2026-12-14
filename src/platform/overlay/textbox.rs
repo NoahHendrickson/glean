@@ -57,8 +57,11 @@ pub enum KeyOutcome {
     Used,
     /// Ctrl+V: the caller reads the clipboard and calls `insert`.
     Paste,
-    /// Ctrl+C or Ctrl+X: this goes on the clipboard.
+    /// Ctrl+C: this goes on the clipboard.
     Copy(String),
+    /// Ctrl+X or Shift+Delete with a selection: the caller calls `cut`,
+    /// which deletes the selection once the clipboard has it.
+    Cut,
 }
 
 #[derive(Clone, Default)]
@@ -155,7 +158,8 @@ impl TextBox {
 
     /// Replaces the selection with `s`: new lines as `\n`, tabs as a space,
     /// other control characters left out, and cut to what fits under the
-    /// limit. Returns false if nothing changed.
+    /// limit. When nothing is left to insert, nothing changes (a selection
+    /// is not deleted) and it returns false.
     pub fn insert(&mut self, s: &str) -> bool {
         let clean: String = s
             .replace("\r\n", "\n")
@@ -170,7 +174,7 @@ impl TextBox {
         let (a, b) = self.selection();
         let room = self.limit.saturating_sub(self.units() - text_len(&self.text[a..b]));
         let piece = cut(&clean, room);
-        if piece.is_empty() && a == b {
+        if piece.is_empty() {
             return false;
         }
         self.text.replace_range(a..b, piece);
@@ -243,14 +247,21 @@ impl TextBox {
         KeyOutcome::Used
     }
 
-    fn cut_selection(&mut self) -> KeyOutcome {
+    fn cut_selection(&self) -> KeyOutcome {
         let (a, b) = self.selection();
-        if a == b {
-            return KeyOutcome::Used;
+        if a == b { KeyOutcome::Used } else { KeyOutcome::Cut }
+    }
+
+    /// Puts the selection on the clipboard with `write` and deletes it only
+    /// if `write` says it worked (the clipboard can be busy). Returns true
+    /// if the text changed.
+    pub fn cut(&mut self, write: impl FnOnce(&str) -> bool) -> bool {
+        let (a, b) = self.selection();
+        if a == b || !write(&self.text[a..b]) {
+            return false;
         }
-        let s = self.text[a..b].to_string();
         self.delete(a, b);
-        KeyOutcome::Copy(s)
+        true
     }
 
     /// The line the caret at `pos` shows on. At a soft wrap, the position
@@ -528,6 +539,27 @@ mod tests {
     }
 
     #[test]
+    fn an_insertion_that_fits_nothing_keeps_the_selection() {
+        // Full, with one ASCII character selected: a two-unit character
+        // doesn't fit in the one unit the selection frees.
+        let mut b = TextBox::new(5);
+        assert!(b.insert("abcde"));
+        b.key(VK_LEFT, SHIFT);
+        assert_eq!(b.selection(), (4, 5));
+        assert!(!b.char_input('\u{1D11E}'));
+        assert_eq!((b.text(), b.selection()), ("abcde", (4, 5)));
+        // A paste of nothing but left-out control characters.
+        let mut b = TextBox::new(100);
+        assert!(b.insert("hello"));
+        b.key(VK_LEFT, SHIFT);
+        b.key(VK_LEFT, SHIFT);
+        assert!(!b.insert("\u{7}\u{1}\u{1b}"));
+        assert_eq!((b.text(), b.selection()), ("hello", (3, 5)));
+        assert!(!b.insert(""));
+        assert_eq!(b.text(), "hello");
+    }
+
+    #[test]
     fn caret_moves_across_lines() {
         let mut b = boxed("the quick brown fox jumps", 100.0);
         // The caret ends at the end; Home goes to the start of its line.
@@ -565,8 +597,14 @@ mod tests {
         b.key(VK_LEFT, SHIFT);
         assert_eq!(b.selection(), (9, 11));
         assert_eq!(b.key(0x43, CTRL), KeyOutcome::Copy("ld".into()));
-        assert_eq!(b.key(0x58, CTRL), KeyOutcome::Copy("ld".into()));
-        assert_eq!(b.text(), "hello wor");
+        assert_eq!(b.key(0x58, CTRL), KeyOutcome::Cut);
+        assert_eq!(b.text(), "hello world", "deleted only once the clipboard has it");
+        let mut cut = String::new();
+        assert!(b.cut(|s| {
+            cut = s.to_string();
+            true
+        }));
+        assert_eq!((b.text(), cut.as_str()), ("hello wor", "ld"));
         assert_eq!(b.key(0x56, CTRL), KeyOutcome::Paste);
         assert_eq!(b.key(0x43, CTRL), KeyOutcome::Used, "nothing selected");
         // AltGr (Ctrl+Alt) is typing, not a shortcut.
@@ -578,6 +616,20 @@ mod tests {
         b.key(0x41, CTRL);
         b.key(VK_BACK, NONE);
         assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn a_cut_the_clipboard_refused_keeps_the_selection() {
+        let mut b = boxed("hello world", 100.0);
+        b.key(VK_LEFT, SHIFT);
+        b.key(VK_LEFT, SHIFT);
+        assert_eq!(b.key(VK_DELETE, SHIFT), KeyOutcome::Cut);
+        assert!(!b.cut(|_| false), "the clipboard is busy");
+        assert_eq!((b.text(), b.selection()), ("hello world", (9, 11)));
+        assert!(b.cut(|s| s == "ld"));
+        assert_eq!((b.text(), b.selection()), ("hello wor", (9, 9)));
+        // Nothing selected: nothing is written.
+        assert!(!b.cut(|_| panic!("nothing to write")));
     }
 
     #[test]

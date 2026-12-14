@@ -40,15 +40,17 @@ unsafe fn read(handle: Option<HANDLE>) -> Option<String> {
     }
 }
 
-/// Puts `text` on the clipboard. Failures are logged and otherwise ignored.
-pub fn set_text(owner: HWND, text: &str) {
+/// Puts `text` on the clipboard. Returns true if it is there; a failure
+/// (the clipboard is busy, say) is logged and otherwise ignored.
+pub fn set_text(owner: HWND, text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         if OpenClipboard(Some(owner)).is_err() {
             log::debug!("overlay: the clipboard is busy");
-            return;
+            return false;
         }
         let _ = EmptyClipboard();
+        let mut done = false;
         match GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
             Ok(global) => {
                 let ptr = GlobalLock(global) as *mut u16;
@@ -56,7 +58,8 @@ pub fn set_text(owner: HWND, text: &str) {
                     std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                     let _ = GlobalUnlock(global);
                     // The clipboard owns the memory once this succeeds.
-                    if SetClipboardData(UNICODE_TEXT, Some(HANDLE(global.0))).is_err() {
+                    done = SetClipboardData(UNICODE_TEXT, Some(HANDLE(global.0))).is_ok();
+                    if !done {
                         let _ = GlobalFree(Some(global));
                     }
                 } else {
@@ -66,5 +69,6 @@ pub fn set_text(owner: HWND, text: &str) {
             Err(e) => log::debug!("overlay: clipboard memory: {e}"),
         }
         let _ = CloseClipboard();
+        done
     }
 }

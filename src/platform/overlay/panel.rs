@@ -368,6 +368,8 @@ pub enum Effect {
     /// Read the clipboard's text into the feedback form (`form_paste`).
     Paste,
     Copy(String),
+    /// Cut the feedback form's selection to the clipboard (`form_cut`).
+    Cut,
     /// Send a report on a worker thread; its outcome lands in the slot.
     SendReport(Box<Report>, Pending),
 }

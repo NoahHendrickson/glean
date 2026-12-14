@@ -39,10 +39,16 @@ impl Panel {
             VK_ESCAPE => self.close_feedback(&mut out),
             VK_F4 if mods.alt => out.push(Effect::Close),
             VK_TAB if !mods.ctrl => self.form_tab(!mods.shift),
-            VK_RETURN if mods.ctrl && !mods.alt => self.send_feedback(&mut out),
+            // Held down, it neither sends again nor types a new line.
+            VK_RETURN if mods.ctrl && !mods.alt => {
+                if !repeat {
+                    self.send_feedback(&mut out);
+                }
+            }
             _ if editing => match self.feedback.text.key(vk, mods) {
                 KeyOutcome::Paste => out.push(Effect::Paste),
                 KeyOutcome::Copy(s) => out.push(Effect::Copy(s)),
+                KeyOutcome::Cut => out.push(Effect::Cut),
                 KeyOutcome::Used | KeyOutcome::Unused => {}
             },
             VK_LEFT | VK_RIGHT if matches!(part, Some(Part::Bug | Part::Feedback)) && !self.feedback.locked() => {
@@ -112,6 +118,14 @@ impl Panel {
         if self.feedback.open && !self.feedback.locked() {
             self.focus = Some(Id::Form(Part::Text));
             self.feedback.text.insert(s);
+        }
+    }
+
+    /// Cuts the selection (`Effect::Cut`): `write` puts it on the clipboard
+    /// and says whether that worked.
+    pub(super) fn form_cut(&mut self, write: impl FnOnce(&str) -> bool) {
+        if self.feedback.open && !self.feedback.locked() {
+            self.feedback.text.cut(write);
         }
     }
 
@@ -274,6 +288,26 @@ mod tests {
         assert!(matches!(&p.feedback.phase, Phase::Failed(m) if m == MSG_NETWORK));
         assert_eq!(p.feedback.text.text(), "crash on save");
         assert!(p.feedback.can_send());
+    }
+
+    #[test]
+    fn a_held_ctrl_enter_sends_once() {
+        let (mut p, text) = panel();
+        open(&mut p, &text);
+        type_text(&mut p, "crash on save");
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let out = p.key_repeat(VK_RETURN, ctrl).unwrap();
+        assert!(out.is_empty() && !p.feedback.sending(), "a repeat doesn't send");
+        assert_eq!(p.feedback.text.text(), "crash on save", "nor type a new line");
+        let out = p.key_down(VK_RETURN, ctrl).unwrap();
+        let Some(Effect::SendReport(_, pending)) = out.into_iter().next() else { panic!("no report") };
+        *pending.lock().unwrap() = Some(Outcome::Failed(MSG_NETWORK.into()));
+        p.feedback_tick(&mut Vec::new());
+        p.focus = Some(Id::Form(Part::Text));
+        // Still held after the failure: nothing is sent again.
+        let out = p.key_repeat(VK_RETURN, ctrl).unwrap();
+        assert!(out.is_empty() && !p.feedback.sending());
+        assert_eq!(p.feedback.text.text(), "crash on save");
     }
 
     #[test]

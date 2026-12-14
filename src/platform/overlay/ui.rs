@@ -394,7 +394,10 @@ impl Shared {
                 Effect::PickFolder => self.pick_folder(),
                 Effect::Close => self.close(),
                 Effect::Paste => self.paste(),
-                Effect::Copy(s) => clipboard::set_text(self.hwnd.get(), &s),
+                Effect::Copy(s) => {
+                    clipboard::set_text(self.hwnd.get(), &s);
+                }
+                Effect::Cut => self.cut(),
                 Effect::SendReport(report, pending) => crate::platform::feedback::spawn(*report, pending),
             }
         }
@@ -414,6 +417,17 @@ impl Shared {
             && let Ok(mut p) = self.panel.try_borrow_mut()
         {
             p.form_paste(&s);
+        }
+        self.relayout();
+    }
+
+    fn cut(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_invalid() {
+            return;
+        }
+        if let Ok(mut p) = self.panel.try_borrow_mut() {
+            p.form_cut(|s| clipboard::set_text(hwnd, s));
         }
         self.relayout();
     }
