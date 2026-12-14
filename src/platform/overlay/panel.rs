@@ -1343,7 +1343,11 @@ impl Panel {
             }
             Id::BitrateDown => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, false)),
             Id::BitrateUp => self.edit(|c| c.video.bitrate_mbps = step(c.video.bitrate_mbps, BITRATE_RANGE, true)),
-            Id::UseBitrate(mbps) => self.edit(|c| c.video.bitrate_mbps = mbps),
+            Id::UseBitrate(mbps) => {
+                self.edit(|c| c.video.bitrate_mbps = mbps);
+                // The link becomes a label. Keep Tab moving through this row.
+                self.focus = Some(Id::QualityInfo);
+            }
             // A length being typed is dropped (a click commits it first;
             // see `mouse_down`), then the saved one steps.
             Id::LengthDown | Id::LengthUp => {
@@ -2121,6 +2125,30 @@ mod tests {
     }
 
     #[test]
+    fn bitrate_link_loses_focus_when_the_suggestion_changes_or_disappears() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.size.0 = 760.0; // The suggestion wraps below Quality.
+        let codec_y = |p: &Panel| p.items.iter().find(|i| i.id == Some(Id::Select(Select::Codec))).unwrap().rect.y;
+        for (size, key) in [(Some((1280, 720)), VK_RETURN), (None, VK_SPACE)] {
+            p.model.capture_size = Some((2560, 1440));
+            p.relayout(&text);
+            let before = codec_y(&p);
+            p.focus = Some(Id::QualityInfo);
+            p.key_down(VK_TAB, Mods::default());
+            assert_eq!(p.focus, Some(Id::UseBitrate(300)));
+            let mut model = p.model.clone();
+            model.capture_size = size;
+            p.set_model(model);
+            p.relayout(&text);
+            assert_eq!(codec_y(&p), before);
+            assert_eq!(p.focus, None);
+            p.key_down(key, Mods::default());
+            assert!(p.draft.is_none());
+        }
+    }
+
+    #[test]
     fn suggested_bitrate_only_changes_the_ceiling_on_request() {
         let mut p = panel(Config::from_toml("[video]\nbitrate_mbps = 300\nrate_control = \"peak\"\naverage_mbps = 175\n").unwrap());
         p.model.capture_size = Some((2560, 1440));
@@ -2129,7 +2157,13 @@ mod tests {
         assert_eq!(p.settings().video.bitrate_mbps, 300);
         let info = p.tooltip(Id::QualityInfo).unwrap();
         assert!(info.iter().any(|line| line == "Suggested maximum 150 Mbps, average 75 Mbps."));
-        p.activate(Id::UseBitrate(150));
+        let text = Text::new().unwrap();
+        p.relayout(&text);
+        p.focus = Some(Id::UseBitrate(150));
+        p.key_down(VK_RETURN, Mods::default());
+        p.relayout(&text);
+        p.key_down(VK_TAB, Mods::default());
+        assert_eq!(p.focus, Some(Id::Select(Select::Codec)));
         let v = &p.settings().video;
         assert_eq!((v.bitrate_mbps, v.average_mbps, v.rate_control.as_str()), (150, Some(175), "peak"));
         assert_eq!(p.settings().rate_control().unwrap(), RateControl::Peak { average_mbps: 150 });

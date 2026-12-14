@@ -811,21 +811,21 @@ impl Panel {
         let info = Rect { x: quality.right() + GRID, w: CONTROL_H, ..quality };
         b.push(info, Some(Id::QualityInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
 
+        // Reserve the widest suggestion even during a capture restart, so
+        // neither a new frame rate nor a missing size shifts the rows below.
+        let slot_w = text.measure(&format!("Use suggested {max} Mbps"), Font::ControlMedium) + 2.0 * LINK_INSET;
+        let mut slot = Rect { x: info.right() + GRID, w: slot_w, ..info };
+        if slot.right() > right {
+            y += pitch;
+            slot = control(y, slot_w);
+        }
         if let Some(size) = self.model.capture_size {
             let mbps = suggested_ceiling_mbps(pixel_rate(size, cfg.video.fps));
-            // Reserve the full action width even when the bitrate matches,
-            // so applying it never moves the rows below.
-            let label = format!("Use suggested {mbps} Mbps");
-            let (bw, kind) = button(text, &label, None, ButtonStyle::Link, None, None);
-            let mut link = Rect { x: info.right() + GRID, w: bw, ..info };
-            if link.right() > right {
-                y += pitch;
-                link = control(y, bw);
-            }
             if v == mbps {
-                b.label(link, format!("Suggested {mbps} Mbps"), Font::Control, Align::Leading, TEXT_SECONDARY);
+                b.label(slot.outset(-LINK_INSET), format!("Suggested {mbps} Mbps"), Font::ControlMedium, Align::Leading, TEXT_SECONDARY);
             } else {
-                b.push(link, Some(Id::UseBitrate(mbps)), true, kind);
+                let (bw, kind) = button(text, &format!("Use suggested {mbps} Mbps"), None, ButtonStyle::Link, None, None);
+                b.push(Rect { w: bw, ..slot }, Some(Id::UseBitrate(mbps)), true, kind);
             }
         }
         y += pitch;

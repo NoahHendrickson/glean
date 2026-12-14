@@ -172,8 +172,12 @@ pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String>
             && let Some(avg) = rate.and_then(|r| r.suggested_average_mbps(ceiling))
         {
             lines.push(format!("Suggested maximum {ceiling} Mbps, average {avg} Mbps."));
-            if matches!(rate, Some(RateControl::Peak { .. })) && cfg.video.average_mbps.is_some() {
-                lines.push("Your average in glean.toml stays set and runs up to the maximum.".into());
+            if let (Some(RateControl::Peak { .. }), Some(saved)) = (rate, cfg.video.average_mbps) {
+                lines.push(if saved >= ceiling {
+                    format!("Your saved {saved} Mbps average would run at the {ceiling} Mbps maximum.")
+                } else {
+                    format!("Your saved average of {saved} Mbps would still apply.")
+                });
             }
         }
     } else {
@@ -330,7 +334,9 @@ mod tests {
         cfg.video.rate_control = "peak".into();
         assert_eq!(quality_tooltip(&cfg, capture).last().unwrap(), "Suggested maximum 300 Mbps, average 150 Mbps.");
         cfg.video.average_mbps = Some(175);
-        assert_eq!(quality_tooltip(&cfg, capture).last().unwrap(), "Your average in glean.toml stays set and runs up to the maximum.");
+        assert_eq!(quality_tooltip(&cfg, capture).last().unwrap(), "Your saved average of 175 Mbps would still apply.");
+        cfg.video.fps = 60;
+        assert_eq!(quality_tooltip(&cfg, capture).last().unwrap(), "Your saved 175 Mbps average would run at the 150 Mbps maximum.");
         assert_eq!(quality_tooltip(&cfg, None).len(), 4);
     }
 
