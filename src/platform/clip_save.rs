@@ -16,9 +16,10 @@ use crate::replay::{ReplayBuffer, write_clip};
 pub type SaveResult = Result<PathBuf, String>;
 
 /// What one clip save tells the UI thread, in this order: `Started` at
-/// most once, then always `Finished`. Both come from the save's worker
-/// thread, or `Finished` alone comes at once when the save is refused
-/// before it starts. Saves can overlap; each has its own events.
+/// most once, then always `Finished`, even if the worker panics after
+/// `Started` (`STOPPED`). Both come from the save's worker thread, or
+/// `Finished` alone comes at once when the save is refused before it
+/// starts. Saves can overlap; each has its own events.
 #[derive(Debug)]
 pub enum SaveEvent {
     /// The replay buffer has been snapshotted, so the clip's content is
@@ -28,6 +29,38 @@ pub enum SaveEvent {
     Started { path: PathBuf },
     /// The save ended.
     Finished { result: SaveResult },
+}
+
+/// The error of a save whose worker panicked after `Started`.
+pub const STOPPED: &str = "the save stopped unexpectedly";
+
+/// Passes a save's events to `report`, and when dropped sends `Finished`
+/// with `STOPPED` if `Started` went out and `Finished` did not: the worker
+/// panicked in between (a poisoned buffer lock, an `expect` in the muxer),
+/// and the UI thread must not wait for that save forever.
+struct Reporter<F: FnMut(SaveEvent)> {
+    report: F,
+    started: bool,
+    finished: bool,
+}
+
+impl<F: FnMut(SaveEvent)> Reporter<F> {
+    fn send(&mut self, event: SaveEvent) {
+        match event {
+            SaveEvent::Started { .. } => self.started = true,
+            SaveEvent::Finished { .. } => self.finished = true,
+        }
+        (self.report)(event);
+    }
+}
+
+impl<F: FnMut(SaveEvent)> Drop for Reporter<F> {
+    fn drop(&mut self) {
+        if self.started && !self.finished {
+            log::error!("save failed: {STOPPED}");
+            self.send(SaveEvent::Finished { result: Err(STOPPED.into()) });
+        }
+    }
 }
 
 /// A clip save's work, on its worker thread: writes the clip to `tmp`
@@ -41,8 +74,9 @@ pub fn write_clip_file(
     audio: &[(u8, AudioParams)],
     tmp: &Path,
     path: PathBuf,
-    mut report: impl FnMut(SaveEvent),
+    report: impl FnMut(SaveEvent),
 ) -> Option<TickSpan> {
+    let mut report = Reporter { report, started: false, finished: false };
     let result = (|| -> Result<(PathBuf, Option<TickSpan>)> {
         // Streamed: from the SSD each payload is read from the file
         // as the MP4 needs it, from RAM it is written straight from
@@ -52,7 +86,7 @@ pub fn write_clip_file(
         let times = MovieTimes::at(SystemTime::now());
         // The snapshot is taken: tell the user now, not when the file is
         // written.
-        let snapshotted = || report(SaveEvent::Started { path: path.clone() });
+        let snapshotted = || report.send(SaveEvent::Started { path: path.clone() });
         let (out, span) = write_clip(buffer, duration, video, audio, times, snapshotted, || {
             let file = std::fs::File::create(tmp).with_context(|| format!("creating {}", tmp.display()))?;
             Ok(std::io::BufWriter::with_capacity(8 << 20, file))
@@ -67,12 +101,12 @@ pub fn write_clip_file(
     match result {
         Ok((p, span)) => {
             log::info!("saved {}", p.display());
-            report(SaveEvent::Finished { result: Ok(p) });
+            report.send(SaveEvent::Finished { result: Ok(p) });
             span
         }
         Err(e) => {
             log::error!("save failed: {e:#}");
-            report(SaveEvent::Finished { result: Err(format!("{e:#}")) });
+            report.send(SaveEvent::Finished { result: Err(format!("{e:#}")) });
             None
         }
     }
@@ -168,6 +202,43 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(!path.exists() && !recording::part_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save whose worker panics while writing, after "Started", still
+    /// ends with "Finished": the error that it stopped, so the card does
+    /// not follow it forever.
+    #[test]
+    fn a_save_that_panics_after_it_started_still_finishes() {
+        let dir = folder("panicked");
+        let dur = 10 * HNS_PER_SECOND;
+        let store = MemStore::new(256 * 4096, 512);
+        let opts = DiskOptions { block: 4096, queue_blocks: 4096 };
+        let mut ring = DiskRing::new(store.clone(), dur, opts, stats()).unwrap();
+        for p in stream(240, 30, 300) {
+            ring.push(&p).unwrap();
+        }
+        // The clip's payloads are read from the file; the first read panics.
+        ring.wait_written();
+        *store.on_read.lock().unwrap() = Some(Box::new(|| panic!("the write step panicked")));
+        let buffer = Mutex::new(ReplayBuffer::on_disk(dur, usize::MAX, ring));
+        let path = dir.join("Game 2026-12-14 20-00-00.mp4");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::scope(|s| {
+            s.spawn(|| {
+                let tmp = recording::part_path(&path);
+                let report = |e| tx.send(e).unwrap();
+                let video = || Some(video_params());
+                write_clip_file(&buffer, HNS_PER_SECOND, video, &audio_tracks(), &tmp, path.clone(), report)
+            })
+            .join()
+        });
+        assert!(worker.is_err(), "the worker should have panicked");
+        match &rx.try_iter().collect::<Vec<_>>()[..] {
+            [SaveEvent::Started { .. }, SaveEvent::Finished { result: Err(e) }] => assert_eq!(e, STOPPED),
+            other => panic!("{other:?}"),
+        }
+        buffer.lock().unwrap().shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
