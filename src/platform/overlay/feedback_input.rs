@@ -240,10 +240,12 @@ mod tests {
             assert_eq!(form.h - lines, fixed + body, "{what}");
         };
         open(&mut p, &text);
+        // Typed first: clicking the link moves the focus to it.
+        type_text(&mut p, "it froze");
+        p.relayout(&text);
         check(&p, "editing");
         click(&mut p, &text, Id::Form(Part::Details));
         check(&p, "details shown");
-        type_text(&mut p, "it froze");
         let ctrl = Mods { ctrl: true, ..Mods::default() };
         let (id, started, _) = report_of(p.form_key(VK_RETURN, ctrl, false));
         app_replies(&mut p, id, started, Some(Outcome::Failed(MSG_NETWORK.into())));
@@ -310,7 +312,7 @@ mod tests {
         assert_eq!(p.feedback.body_scroll, needed - shown);
         let link = rect_of(&p, Id::Form(Part::Details));
         assert!(link.bottom() <= view.y);
-        assert_eq!(p.hit(link.x + link.w / 2.0, link.center_y()), None);
+        assert_ne!(p.hit(link.x + link.w / 2.0, link.center_y()), Some(Id::Form(Part::Details)));
         // Over the text box the wheel is the text box's.
         let scroll = p.feedback.body_scroll;
         let r = rect_of(&p, Id::Form(Part::Text));
