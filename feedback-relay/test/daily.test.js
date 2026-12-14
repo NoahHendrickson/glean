@@ -1,100 +1,101 @@
-import { makeClock as clock, NOON } from './helpers.js';
+import { makeClock as clock, NOON, deferred, until } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DailyGate } from '../lib/daily.js';
 import { DeadlineExceeded } from '../lib/deadline.js';
 
-const never = new AbortController().signal;
+const noDeadline = new AbortController().signal;
+const created = async () => ({ ok: true });
 
-test('reserves while the count plus pending reservations is under the cap', async () => {
+test('creates while the count is under the cap, refuses at the cap', async () => {
   const gate = new DailyGate({ cap: 3, now: clock() });
-  const a = await gate.reserve(async () => 1, never);
-  const b = await gate.reserve(async () => 1, never);
-  assert.equal(a.ok, true);
-  assert.equal(b.ok, true);
-  const c = await gate.reserve(async () => 1, never);
-  assert.equal(c.ok, false);
-  assert.equal(c.retryAfter, 12 * 3600);
-});
-
-test('a released reservation stops counting; an uncertain one counts for a minute', async () => {
-  const now = clock();
-  const gate = new DailyGate({ cap: 1, now });
-  const a = await gate.reserve(async () => 0, never);
-  a.release('done');
-  const b = await gate.reserve(async () => 0, never);
-  assert.equal(b.ok, true);
-  b.release('uncertain');
-  assert.equal((await gate.reserve(async () => 0, never)).ok, false);
-  now.set(NOON + 61 * 1000);
-  assert.equal((await gate.reserve(async () => 0, never)).ok, true);
-});
-
-test('reservations from an earlier day do not count against today', async () => {
-  const now = clock(Date.UTC(2026, 11, 14, 23, 59, 0));
-  const gate = new DailyGate({ cap: 1, now });
-  assert.equal((await gate.reserve(async () => 0, never)).ok, true);
-  now.set(Date.UTC(2026, 11, 15, 0, 1, 0));
-  assert.equal((await gate.reserve(async () => 0, never)).ok, true);
-});
-
-test('the count is asked for the day it is about, and asked again if the day changed', async () => {
-  const now = clock(Date.UTC(2026, 11, 14, 23, 59, 59));
-  const gate = new DailyGate({ cap: 5, now });
-  const asked = [];
-  const result = await gate.reserve(async (day) => {
-    asked.push(day);
-    if (asked.length === 1) now.set(Date.UTC(2026, 11, 15, 0, 0, 1));
-    return asked.length === 1 ? 5 : 0;
-  }, never);
-  assert.equal(result.ok, true);
-  assert.deepEqual(asked, [Date.UTC(2026, 11, 14), Date.UTC(2026, 11, 15)]);
-});
-
-test('one at a time: the second count starts after the first reservation is made', async () => {
-  const gate = new DailyGate({ cap: 1, now: clock() });
-  let running = 0;
-  let overlap = false;
-  const count = async () => {
-    running++;
-    if (running > 1) overlap = true;
-    await new Promise((r) => setTimeout(r, 10));
-    running--;
-    return 0;
-  };
-  const [a, b] = await Promise.all([gate.reserve(count, never), gate.reserve(count, never)]);
-  assert.equal(overlap, false);
-  assert.deepEqual([a.ok, b.ok].sort(), [false, true]);
-});
-
-test('a failed count is passed on and does not block the queue', async () => {
-  const gate = new DailyGate({ cap: 1, now: clock() });
-  await assert.rejects(gate.reserve(async () => {
-    throw new Error('no');
-  }, never));
-  assert.equal((await gate.reserve(async () => 0, never)).ok, true);
-});
-
-test('a waiter whose deadline passes leaves the queue without blocking the rest', async () => {
-  const gate = new DailyGate({ cap: 10, now: clock() });
-  let finishFirst;
-  const first = gate.reserve(() => new Promise((r) => (finishFirst = r)), never);
-  const controller = new AbortController();
-  const second = gate.reserve(async () => 0, controller.signal);
-  const third = gate.reserve(async () => 0, never);
-  controller.abort();
-  await assert.rejects(second, DeadlineExceeded);
-  finishFirst(0);
-  assert.equal((await first).ok, true);
-  assert.equal((await third).ok, true);
+  const yes = await gate.run({ count: async () => 2, create: created }, noDeadline);
+  assert.deepEqual(yes, { ok: true, created: { ok: true } });
+  let createdAgain = false;
+  const no = await gate.run({ count: async () => 3, create: async () => (createdAgain = true) }, noDeadline);
+  assert.equal(no.ok, false);
+  assert.equal(createdAgain, false);
 });
 
 test('Retry-After on a full day is the time to the next UTC day', async () => {
   for (const [at, expected] of [
     [Date.UTC(2026, 0, 1, 23, 59, 30), 30],
     [Date.UTC(2026, 0, 1, 0, 0, 0), 86400],
+    [NOON, 43200],
   ]) {
     const gate = new DailyGate({ cap: 1, now: clock(at) });
-    assert.equal((await gate.reserve(async () => 1, never)).retryAfter, expected);
+    assert.equal((await gate.run({ count: async () => 1, create: created }, noDeadline)).retryAfter, expected);
   }
+});
+
+test('the count is asked for the day the turn started in, with the cap', async () => {
+  const gate = new DailyGate({ cap: 7, now: clock(Date.UTC(2026, 11, 14, 23, 59, 59)) });
+  const asked = [];
+  await gate.run({ count: async (day, cap) => (asked.push([day, cap]), 0), create: created }, noDeadline);
+  assert.deepEqual(asked, [[Date.UTC(2026, 11, 14), 7]]);
+});
+
+test('a confirmed creation raises the floor for that day only', async () => {
+  const now = clock();
+  const gate = new DailyGate({ cap: 5, now });
+  await gate.run({ count: async () => 4, create: created }, noDeadline);
+  // GitHub still says 4, but the instance knows of 5.
+  assert.equal((await gate.run({ count: async () => 4, create: created }, noDeadline)).ok, false);
+  now.set(NOON + 24 * 60 * 60 * 1000);
+  assert.equal((await gate.run({ count: async () => 0, create: created }, noDeadline)).ok, true);
+});
+
+test('a refused or uncertain creation raises nothing', async () => {
+  const gate = new DailyGate({ cap: 5, now: clock() });
+  const refused = await gate.run({ count: async () => 4, create: async () => ({ ok: false, status: 502 }) }, noDeadline);
+  assert.deepEqual(refused, { ok: true, created: { ok: false, status: 502 } });
+  await assert.rejects(
+    gate.run({ count: async () => 4, create: async () => Promise.reject(new Error('dropped')) }, noDeadline),
+    /dropped/,
+  );
+  assert.equal((await gate.run({ count: async () => 4, create: created }, noDeadline)).ok, true);
+});
+
+test('one at a time, start to finish: the next count waits for the creation', async () => {
+  const gate = new DailyGate({ cap: 10, now: clock() });
+  const events = [];
+  const creating = deferred();
+  const a = gate.run(
+    {
+      count: async () => (events.push('count a'), 0),
+      create: async () => (events.push('create a'), creating.promise),
+    },
+    noDeadline,
+  );
+  const b = gate.run({ count: async () => (events.push('count b'), 1), create: created }, noDeadline);
+  await until(() => events.includes('create a'), 'the first creation');
+  assert.deepEqual(events, ['count a', 'create a']);
+  creating.resolve({ ok: true });
+  await Promise.all([a, b]);
+  assert.deepEqual(events, ['count a', 'create a', 'count b']);
+});
+
+test('a failed count is passed on and does not block the queue', async () => {
+  const gate = new DailyGate({ cap: 1, now: clock() });
+  await assert.rejects(
+    gate.run({ count: async () => Promise.reject(new Error('no')), create: created }, noDeadline),
+    /no/,
+  );
+  assert.equal((await gate.run({ count: async () => 0, create: created }, noDeadline)).ok, true);
+});
+
+test('a waiter whose deadline passes leaves the queue without blocking the rest', async () => {
+  const gate = new DailyGate({ cap: 10, now: clock() });
+  const first = deferred();
+  const a = gate.run({ count: () => first.promise, create: created }, noDeadline);
+  const deadline = new AbortController();
+  let bCounted = false;
+  const b = gate.run({ count: async () => ((bCounted = true), 0), create: created }, deadline.signal);
+  const c = gate.run({ count: async () => 0, create: created }, noDeadline);
+  deadline.abort();
+  await assert.rejects(b, DeadlineExceeded);
+  first.resolve(0);
+  assert.equal((await a).ok, true);
+  assert.equal((await c).ok, true);
+  assert.equal(bCounted, false);
 });

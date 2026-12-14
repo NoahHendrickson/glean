@@ -1,11 +1,18 @@
 // The daily cap. GitHub is the record: before each issue the relay counts the
 // issues it created since 00:00 UTC (see countRelayIssuesSince in github.js).
-// This class adds what a count alone cannot see, the issues that are being
-// created right now, and makes the count-and-reserve step happen one request
-// at a time within this instance.
 //
-// Across instances the cap is best effort: two instances can count at the
-// same moment and both see room.
+// Within an instance, reports go one at a time, start to finish: a report
+// counts, and if there is room creates its issue, before the next one may
+// count. So two reports in one instance can never both see room for one.
+//
+// GitHub's list can lag behind a creation, so after a confirmed creation the
+// instance remembers "that day has at least this many" and uses the larger
+// of that floor and GitHub's count for the same day. Only confirmed creations
+// raise it; an uncertain outcome raises nothing and is found (or not) by the
+// next count.
+//
+// Across instances the cap is best effort, and a creation that straddles
+// midnight can land on either day (see the README).
 
 import { untilDeadline } from './deadline.js';
 
@@ -14,14 +21,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 function startOfUtcDay(ms) {
   return Math.floor(ms / DAY_MS) * DAY_MS;
 }
-
-function secondsUntilNextUtcDay(ms) {
-  return Math.max(1, Math.ceil((startOfUtcDay(ms) + DAY_MS - ms) / 1000));
-}
-
-// How long a reservation whose creation had an uncertain outcome (timeout,
-// dropped connection) keeps counting, in case the issue exists after all.
-const UNCERTAIN_HOLD_MS = 60 * 1000;
 
 // Runs tasks one at a time. A waiter whose deadline passes leaves the queue
 // without blocking the ones behind it.
@@ -57,42 +56,28 @@ export class DailyGate {
     this.cap = cap;
     this.now = now;
     this.queue = new Queue();
-    this.pending = new Set(); // { day, until } for creations not known to have finished
+    this.floor = { day: null, count: 0 };
   }
 
-  pendingFor(day) {
-    const t = this.now();
-    let n = 0;
-    for (const r of this.pending) {
-      if (r.until <= t || r.day < day) this.pending.delete(r);
-      else if (r.day === day) n++;
-    }
-    return n;
-  }
-
-  // count(dayStartMs, cap) returns how many relay issues GitHub has for that
-  // day (it may stop counting at cap), or throws. Returns { ok: true, release } or { ok: false, retryAfter }.
-  // Call release('done') once the issue exists or creation definitely failed,
-  // release('uncertain') when its outcome is unknown.
-  reserve(count, signal) {
+  // Takes this report's turn, start to finish.
+  // - count(dayStartMs, cap): how many relay issues GitHub has for that day
+  //   (it may stop counting at cap); throws when it cannot tell.
+  // - create(): makes the issue and returns { ok, ... }; throws when the
+  //   outcome is unknown.
+  // Returns { ok: true, created } with create()'s result, or
+  // { ok: false, retryAfter } (seconds until the counted day ends) when that
+  // day is full. Errors from count or create are passed on.
+  run({ count, create }, signal) {
     return this.queue.run(async () => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const day = startOfUtcDay(this.now());
-        const existing = await count(day, this.cap);
-        // A count that comes back after midnight belongs to the day before.
-        if (startOfUtcDay(this.now()) !== day) continue;
-        if (existing + this.pendingFor(day) >= this.cap) {
-          return { ok: false, retryAfter: secondsUntilNextUtcDay(this.now()) };
-        }
-        const reservation = { day, until: Infinity };
-        this.pending.add(reservation);
-        const release = (outcome) => {
-          if (outcome === 'uncertain') reservation.until = this.now() + UNCERTAIN_HOLD_MS;
-          else this.pending.delete(reservation);
-        };
-        return { ok: true, release };
+      const day = startOfUtcDay(this.now());
+      const counted = await count(day, this.cap);
+      const known = this.floor.day === day ? Math.max(counted, this.floor.count) : counted;
+      if (known >= this.cap) {
+        return { ok: false, retryAfter: Math.max(1, Math.ceil((day + DAY_MS - this.now()) / 1000)) };
       }
-      throw new Error('The day kept changing while counting.');
+      const created = await create();
+      if (created.ok) this.floor = { day, count: known + 1 };
+      return { ok: true, created };
     }, signal);
   }
 }

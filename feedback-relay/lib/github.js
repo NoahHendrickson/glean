@@ -103,8 +103,7 @@ export function createGitHubClient({ token, repo, fetch, signal }) {
   // - A 422 that is clearly about labels: create the labels and try again
   //   with them; if creating them fails or GitHub still rejects them, create
   //   the issue without labels. Each retry follows a definite refusal.
-  // - Any other refusal: { ok: false, status, uncertain: false }.
-  // - A 201 without a usable issue number: { ok: false, status: 201, uncertain: true }.
+  // - Any other refusal, or a 201 without a usable issue number: { ok: false, status }.
   // - Success: { ok: true, number, url, labelled }.
   // Throws (DeadlineExceeded, or an Error) when a creation's outcome is
   // unknown; such a creation is never repeated.
@@ -121,9 +120,9 @@ export function createGitHubClient({ token, repo, fetch, signal }) {
       }
     }
 
-    if (result.status !== 201) return { ok: false, status: result.status, uncertain: false };
+    if (result.status !== 201) return { ok: false, status: result.status };
     const number = result.data?.number;
-    if (!Number.isSafeInteger(number) || number <= 0) return { ok: false, status: 201, uncertain: true };
+    if (!Number.isSafeInteger(number) || number <= 0) return { ok: false, status: 201 };
 
     const given = result.data.html_url;
     const url =

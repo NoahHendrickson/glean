@@ -1,4 +1,4 @@
-import { mockGitHub, fakeRepo, relayIssue, otherIssue, issueResponse, post, sleep, makeClock, NOON as NOW, MARKER } from './helpers.js';
+import { mockGitHub, fakeRepo, relayIssue, otherIssue, issueResponse, post, deferred, never, until, makeClock, NOON as NOW, MARKER } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { handleRequest, readConfig } from '../lib/relay.js';
@@ -9,7 +9,9 @@ const DAY = 24 * 60 * 60 * 1000;
 const TOKEN = 'test-token-not-real';
 const LIMIT = { timeout: 5000 };
 
-function setup({ env, routes, repo, perIp = 5, cap = 50, clock = makeClock(), deadlineMs = 2000 } = {}) {
+// signal: the request's deadline. By default it never fires; deadline tests
+// pass an AbortController's signal and abort it themselves.
+function setup({ env, routes, repo, perIp = 5, cap = 50, clock = makeClock(), signal } = {}) {
   const fake = repo ?? fakeRepo();
   const github = mockGitHub(
     routes ?? {
@@ -25,9 +27,10 @@ function setup({ env, routes, repo, perIp = 5, cap = 50, clock = makeClock(), de
     daily: new DailyGate({ cap, now: clock }),
     now: clock,
     log: (line) => logs.push(line),
-    deadlineMs,
+    signal: signal ?? new AbortController().signal,
   };
-  return { deps, github, logs, fake, clock, run: (req) => handleRequest(req, deps) };
+  const run = (req, extra = {}) => handleRequest(req, { ...deps, ...extra });
+  return { deps, github, logs, fake, clock, run };
 }
 
 async function read(res) {
@@ -229,89 +232,131 @@ test('daily cap: too many issues today to count within the page limit fails clos
   assert.ok(github.count('GET', '/issues') <= 5);
 });
 
-test('daily cap: a definite creation failure gives the reservation back', async () => {
-  const repo = fakeRepo(Array.from({ length: 49 }, (_, i) => relayIssue(todayAt(1) + i)));
-  const clock = makeClock();
-  let fail = true;
-  const routes = {
-    'GET /issues': repo.list,
-    'POST /issues': (body) => {
-      if (fail) {
-        fail = false;
-        return [503, { message: 'Service Unavailable' }];
-      }
-      return repo.create(clock)(body);
-    },
-  };
-  const s = setup({ repo, routes, clock, cap: 50 });
-  assert.equal((await s.run(from(1))).status, 502);
-  assert.equal((await s.run(from(2))).status, 201);
-  assert.equal(s.github.count('POST', '/issues'), 2);
-  assert.equal((await s.run(from(3))).status, 429);
+test('daily cap: a full day is refused with Retry-After until the next UTC day', async () => {
+  const repo = fakeRepo(Array.from({ length: 50 }, (_, i) => relayIssue(todayAt(1) + i)));
+  const res = await read(await setup({ repo }).run(post(valid)));
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get('retry-after'), String(12 * 3600));
 });
 
-test('daily cap: an uncertain creation keeps its reservation for a while', async () => {
+test('one report at a time: the second does not start counting until the first has finished creating', async () => {
+  const repo = fakeRepo(Array.from({ length: 10 }, (_, i) => relayIssue(todayAt(1) + i)));
+  const clock = makeClock();
+  const countA = deferred();
+  const createA = deferred();
+  let counts = 0;
+  const routes = {
+    'GET /issues': async (body, call) => {
+      counts++;
+      if (counts === 1) await countA.promise;
+      return repo.list(body, call);
+    },
+    'POST /issues': async (body) => {
+      if (repo.items.length === 10) await createA.promise;
+      return repo.create(clock)(body);
+    },
+  };
+  const s = setup({ repo, routes, clock });
+  const a = s.run(from(1));
+  const b = s.run(from(2));
+  await until(() => counts === 1, 'the first count');
+  countA.resolve();
+  await until(() => s.github.count('POST', '/issues') === 1, 'the first creation');
+  // A has counted and is creating; B has not even asked GitHub yet.
+  assert.equal(counts, 1);
+  createA.resolve();
+  assert.equal((await a).status, 201);
+  assert.equal((await b).status, 201);
+  assert.deepEqual(
+    s.github.calls.map((c) => `${c.method} ${c.path}`),
+    ['GET /issues', 'POST /issues', 'GET /issues', 'POST /issues'],
+  );
+});
+
+test('two reports at once at 49 of 50: the second counts after the first created, and is refused', async () => {
   const repo = fakeRepo(Array.from({ length: 49 }, (_, i) => relayIssue(todayAt(1) + i)));
   const clock = makeClock();
-  let drop = true;
+  const createA = deferred();
   const routes = {
     'GET /issues': repo.list,
-    'POST /issues': (body) => {
-      if (drop) {
-        drop = false;
-        throw new TypeError('socket hang up');
-      }
+    'POST /issues': async (body) => {
+      await createA.promise;
       return repo.create(clock)(body);
     },
   };
   const s = setup({ repo, routes, clock, cap: 50 });
-  assert.equal((await s.run(from(1))).status, 502);
-  // The dropped request may have created an issue that the list does not show yet.
-  assert.equal((await s.run(from(2))).status, 429);
-  clock.advance(2 * 60 * 1000);
+  const a = s.run(from(1));
+  const b = s.run(from(2));
+  await until(() => s.github.count('POST', '/issues') === 1, 'the first creation');
+  assert.equal(s.github.count('GET', '/issues'), 1);
+  createA.resolve();
+  assert.equal((await a).status, 201);
+  assert.equal((await b).status, 429);
+  assert.equal(s.github.count('POST', '/issues'), 1);
+});
+
+test('floor: a confirmed creation counts even while GitHub\'s list does not show it yet', async () => {
+  // A list that lags: it never shows issues created during the test.
+  const existing = Array.from({ length: 49 }, (_, i) => relayIssue(todayAt(1) + i));
+  const clock = makeClock();
+  const lagging = fakeRepo(existing);
+  let next = 500;
+  const routes = { 'GET /issues': lagging.list, 'POST /issues': () => [201, issueResponse(next++)] };
+  const s = setup({ routes, clock, cap: 50 });
+  assert.equal((await s.run(from(1))).status, 201);
+  const refused = await read(await s.run(from(2)));
+  assert.equal(refused.status, 429);
+  assert.equal(refused.headers.get('retry-after'), String(12 * 3600));
+  // The floor belongs to its day: tomorrow GitHub's count alone decides.
+  clock.set(NOW + DAY);
   assert.equal((await s.run(from(3))).status, 201);
 });
 
-test('daily cap: a count that comes back after midnight is asked again for the new day', async () => {
+for (const [name, route] of [
+  ['GitHub answers 502', () => [502, { message: 'Bad Gateway' }]],
+  ['GitHub answers 504', () => [504, { message: 'Gateway Timeout' }]],
+  ['the connection drops', () => {
+    throw new TypeError('socket hang up');
+  }],
+]) {
+  test(`when ${name} on creation: 502, no retry, nothing raised; the next report is judged by GitHub's count`, async () => {
+    const repo = fakeRepo(Array.from({ length: 49 }, (_, i) => relayIssue(todayAt(1) + i)));
+    const clock = makeClock();
+    let first = true;
+    const routes = {
+      'GET /issues': repo.list,
+      'POST /issues': (body) => {
+        if (first) {
+          first = false;
+          return route();
+        }
+        return repo.create(clock)(body);
+      },
+    };
+    const s = setup({ repo, routes, clock, cap: 50 });
+    assert.equal((await s.run(from(1))).status, 502);
+    assert.equal(s.github.count('POST', '/issues'), 1);
+    assert.equal((await s.run(from(2))).status, 201);
+    assert.equal((await s.run(from(3))).status, 429);
+  });
+}
+
+test('a count that comes back after midnight full is refused only until that day has ended', async () => {
   const clock = makeClock(Date.UTC(2026, 11, 14, 23, 59, 59, 900));
-  const yesterday = Date.UTC(2026, 11, 14, 12, 0, 0);
-  const repo = fakeRepo(Array.from({ length: 50 }, (_, i) => relayIssue(yesterday + i)));
-  let first = true;
+  const repo = fakeRepo(Array.from({ length: 50 }, (_, i) => relayIssue(Date.UTC(2026, 11, 14, 12) + i)));
   const routes = {
-    'GET /issues': async (body, call) => {
-      const out = repo.list(body, call);
-      if (first) {
-        first = false;
-        clock.set(Date.UTC(2026, 11, 15, 0, 0, 0, 100));
-      }
-      return out;
+    'GET /issues': (body, call) => {
+      clock.set(Date.UTC(2026, 11, 15, 0, 0, 0, 100));
+      return repo.list(body, call);
     },
     'POST /issues': repo.create(clock),
   };
   const s = setup({ repo, routes, clock, cap: 50 });
   const res = await read(await s.run(from(1)));
-  assert.equal(res.status, 201);
-  // Yesterday's 50 did not carry over into the new day.
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get('retry-after'), '1');
+  // The next report counts the new day.
   assert.equal((await s.run(from(2))).status, 201);
-});
-
-test('daily cap: two requests at once at 49 of 50 give exactly one issue', async () => {
-  const repo = fakeRepo(Array.from({ length: 49 }, (_, i) => relayIssue(todayAt(1) + i)));
-  const clock = makeClock();
-  const routes = {
-    'GET /issues': async (body, call) => {
-      await sleep(20);
-      return repo.list(body, call);
-    },
-    'POST /issues': async (body) => {
-      await sleep(20);
-      return repo.create(clock)(body);
-    },
-  };
-  const s = setup({ repo, routes, clock, cap: 50 });
-  const statuses = (await Promise.all([s.run(from(1)), s.run(from(2)), s.run(from(3))])).map((r) => r.status);
-  assert.deepEqual(statuses.sort(), [201, 429, 429]);
-  assert.equal(s.github.count('POST', '/issues'), 1);
 });
 
 // ---------------------------------------------------------------- creating the issue
@@ -449,74 +494,49 @@ test('502 when GitHub refuses, without leaking its error or the token', async ()
 
 // ---------------------------------------------------------------- one deadline
 
-function slowly(ms, out) {
-  return async () => {
-    await sleep(ms);
-    return out;
-  };
+// Runs a request with a deadline the test fires itself once GitHub has been
+// reached (when: a check on the mock's calls).
+async function abortedWhen(s, req, when) {
+  const deadline = new AbortController();
+  const pending = s.run(req, { signal: deadline.signal });
+  await until(when, 'GitHub to be reached');
+  deadline.abort();
+  return read(await pending);
 }
 
-async function timed(promise) {
-  const start = Date.now();
-  const res = await read(await promise);
-  return { ...res, ms: Date.now() - start };
-}
-
-test('deadline: a slow count is a JSON 502 in time, and nothing is created', LIMIT, async () => {
-  const { run, github, logs } = setup({
-    deadlineMs: 100,
-    routes: { 'GET /issues': slowly(1500, [200, []]), 'POST /issues': () => [201, issueResponse(1)] },
-  });
-  const res = await timed(run(post(valid)));
+test('deadline: a count that never answers is a JSON 502, and nothing is created', async () => {
+  const s = setup({ routes: { 'GET /issues': never, 'POST /issues': () => [201, issueResponse(1)] } });
+  const res = await abortedWhen(s, post(valid), () => s.github.count('GET', '/issues') === 1);
   assert.equal(res.status, 502);
-  assert.equal(res.body.ok, false);
-  assert.ok(res.ms < 1000, `took ${res.ms} ms`);
-  assert.equal(github.count('POST', '/issues'), 0);
-  assert.equal(JSON.parse(logs[0]).outcome, 'timeout');
+  assert.deepEqual(res.body, { ok: false, error: 'The report could not be sent in time. Please try again later.' });
+  assert.equal(s.github.count('POST', '/issues'), 0);
+  assert.equal(JSON.parse(s.logs[0]).outcome, 'timeout');
+  assert.equal(JSON.parse(s.logs[0]).step, 'count');
 });
 
-test('deadline: a slow creation is a 502 in time and is not repeated', LIMIT, async () => {
-  const { run, github } = setup({
-    deadlineMs: 100,
-    routes: { 'GET /issues': () => [200, []], 'POST /issues': slowly(1500, [201, issueResponse(1)]) },
-  });
-  const res = await timed(run(post(valid)));
+test('deadline: a creation that never answers is a 502 and is not repeated', async () => {
+  const s = setup({ routes: { 'GET /issues': () => [200, []], 'POST /issues': never } });
+  const res = await abortedWhen(s, post(valid), () => s.github.count('POST', '/issues') === 1);
   assert.equal(res.status, 502);
-  assert.ok(res.ms < 1000, `took ${res.ms} ms`);
-  assert.equal(github.count('POST', '/issues'), 1);
+  assert.equal(s.github.count('POST', '/issues'), 1);
+  assert.equal(JSON.parse(s.logs[0]).step, 'create');
 });
 
-test('deadline: the whole request shares one budget across several GitHub calls', LIMIT, async () => {
-  // Each call alone is well inside the budget; together they are not.
-  const { run } = setup({
-    deadlineMs: 150,
-    routes: {
-      'GET /issues': slowly(60, [200, []]),
-      'POST /labels': slowly(60, [201, {}]),
-      'POST /issues': async (body) => {
-        await sleep(60);
-        return body.labels ? [422, LABEL_422] : [201, issueResponse(3)];
-      },
-    },
-  });
-  const res = await timed(run(post(valid)));
-  assert.equal(res.status, 502);
-  assert.ok(res.ms < 400, `took ${res.ms} ms`);
-});
-
-test('deadline: GitHub answering its headers but never finishing its body', LIMIT, async () => {
+test('deadline: GitHub answering its headers but never finishing its body', async () => {
   const stalled = () => new Response(new ReadableStream({ start() {} }), { status: 200 });
-  const { run } = setup({ deadlineMs: 100, routes: { 'GET /issues': stalled } });
-  const res = await timed(run(post(valid)));
+  const s = setup({ routes: { 'GET /issues': stalled } });
+  const res = await abortedWhen(s, post(valid), () => s.github.count('GET', '/issues') === 1);
   assert.equal(res.status, 502);
-  assert.ok(res.ms < 1000, `took ${res.ms} ms`);
 });
 
-test('deadline: a request body that never finishes is a JSON 502 in time', LIMIT, async () => {
-  const { run, github } = setup({ deadlineMs: 100 });
+test('deadline: a request body that never finishes is a JSON 502', async () => {
+  const s = setup();
+  let pulled = false;
   const body = new ReadableStream({
-    start(controller) {
-      controller.enqueue(new TextEncoder().encode('{"kind":"bug",'));
+    pull(controller) {
+      if (!pulled) controller.enqueue(new TextEncoder().encode('{"kind":"bug",'));
+      pulled = true;
+      return never();
     },
   });
   const req = new Request('https://relay.test/api/feedback', {
@@ -525,35 +545,41 @@ test('deadline: a request body that never finishes is a JSON 502 in time', LIMIT
     body,
     duplex: 'half',
   });
-  const res = await timed(run(req));
+  const res = await abortedWhen(s, req, () => pulled);
   assert.equal(res.status, 502);
   assert.equal(res.body.ok, false);
-  assert.ok(res.ms < 1000, `took ${res.ms} ms`);
-  assert.equal(github.calls.length, 0);
+  assert.equal(s.github.calls.length, 0);
 });
 
-test('deadline: requests waiting their turn time out too, and the queue keeps moving afterwards', LIMIT, async () => {
-  // GitHub stalls for the first 300 ms, longer than the 100 ms budget.
-  const stallUntil = Date.now() + 300;
+test('deadline: a report waiting its turn times out without blocking the queue', async () => {
   const repo = fakeRepo();
   const clock = makeClock();
+  let stall = true;
   const routes = {
-    'GET /issues': async (body, call) => {
-      if (Date.now() < stallUntil) await sleep(1500);
-      return repo.list(body, call);
-    },
+    'GET /issues': (body, call) => (stall ? never() : repo.list(body, call)),
     'POST /issues': repo.create(clock),
   };
-  const s = setup({ repo, routes, clock, deadlineMs: 100 });
-  const [a, b] = await Promise.all([timed(s.run(from(1))), timed(s.run(from(2)))]);
-  assert.equal(a.status, 502);
-  assert.equal(b.status, 502);
-  assert.ok(a.ms < 1000 && b.ms < 1000, `took ${a.ms} and ${b.ms} ms`);
-  // The stalled calls are still running in the background, but they no
-  // longer hold the queue: the next request goes through.
-  await sleep(400);
-  const c = await timed(s.run(from(3)));
-  assert.equal(c.status, 201);
+  const s = setup({ repo, routes, clock });
+  const deadlineA = new AbortController();
+  const deadlineB = new AbortController();
+  const a = s.run(from(1), { signal: deadlineA.signal });
+  const b = s.run(from(2), { signal: deadlineB.signal });
+  await until(() => s.github.count('GET', '/issues') === 1, 'the first count');
+  deadlineB.abort();
+  assert.equal((await b).status, 502);
+  // B left while waiting: it never asked GitHub.
+  assert.equal(s.github.count('GET', '/issues'), 1);
+  deadlineA.abort();
+  assert.equal((await a).status, 502);
+  stall = false;
+  assert.equal((await s.run(from(3))).status, 201);
+});
+
+test('deadline: a real short timeout ends a request whose GitHub never answers', LIMIT, async () => {
+  const s = setup({ routes: { 'GET /issues': never } });
+  const res = await read(await s.run(post(valid), { signal: AbortSignal.timeout(50) }));
+  assert.equal(res.status, 502);
+  assert.equal(JSON.parse(s.logs[0]).outcome, 'timeout');
 });
 
 // ---------------------------------------------------------------- errors and logs

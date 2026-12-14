@@ -22,8 +22,27 @@ export function makeClock(start = NOON) {
   return now;
 }
 
-export function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// A promise the test settles by hand.
+export function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+// A promise that never settles: a GitHub that never answers.
+export const never = () => new Promise(() => {});
+
+// Lets pending work run until check() is true (no timers involved).
+export async function until(check, what = 'the condition') {
+  for (let i = 0; i < 1000; i++) {
+    if (check()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error(`Gave up waiting for ${what}.`);
 }
 
 // A fake GitHub. routes: { 'POST /issues': (body, call, calls) => [status, data], ... }

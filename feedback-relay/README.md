@@ -17,7 +17,7 @@ lib/relay.js        request handling, in order: method, type, size, JSON, valida
 lib/validate.js     body validation
 lib/format.js       cleaning, title, body, labels, the body marker
 lib/ratelimit.js    per-caller limit, IP handling
-lib/daily.js        daily cap, UTC days
+lib/daily.js        daily cap: one report at a time, the floor, UTC days
 lib/deadline.js     the one deadline per request
 lib/github.js       the GitHub REST calls, including the daily count
 test/               unit tests (node:test, GitHub mocked)
@@ -180,16 +180,26 @@ Three layers, each with honest limits:
    - **Fail closed:** if the count cannot be taken (GitHub errors, rate
      limits, unreachable, out of time), the relay answers 502 and creates
      nothing.
-   - **Reservations:** a request that passes the count holds a place until
-     its issue exists. A definite failure gives the place back at once; an
-     uncertain one (timeout, dropped connection) keeps it for a minute in
-     case the issue exists after all.
-   - **One at a time:** within an instance, count-and-reserve runs for one
-     request at a time, so two requests at 49 of 50 cannot both pass.
-     **Across instances the cap is best effort:** two instances counting at
-     the same moment can both see room.
-   - **Day boundary:** each count belongs to the day it asked about; if
-     midnight passes while it runs, it is asked again for the new day.
+   - **One report at a time per instance, start to finish:** a report
+     counts, and if there is room creates its issue, before the next report
+     in that instance may count. Two reports in one instance can never both
+     take the last place.
+   - **A floor for GitHub's lag:** after a confirmed creation the instance
+     remembers that the day has at least (the count it saw + 1) issues and
+     uses the larger of that and GitHub's count, for the same UTC day only.
+     An uncertain creation (timeout, dropped connection, GitHub 502 or 504)
+     raises nothing and is never retried; the next count finds the issue or
+     does not.
+   - A full day is refused with `Retry-After` set to the time left until the
+     counted day ends at 00:00 UTC.
+   - **Best effort across instances:** each instance runs its own queue and
+     floor, so two instances can each create at 49 of 50, and an instance
+     does not see another's issues until GitHub's list shows them. A creation
+     that straddles midnight can land on either day. The realistic overshoot
+     is a few issues: about one per instance that is busy at the moment the
+     cap is reached, plus whatever other instances create in the seconds
+     before GitHub's list shows the new issues. On a quiet endpoint, served
+     by one instance, there is none.
    - Anyone can open an issue on the public repository whose body starts
      with the marker. Such issues count against the cap; they can only make
      the relay stop earlier, never let more through. The relay does not also

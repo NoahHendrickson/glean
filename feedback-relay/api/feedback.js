@@ -1,6 +1,6 @@
 // Vercel Function: POST /api/feedback. The logic is in lib/relay.js.
 
-import { handleRequest, readConfig } from '../lib/relay.js';
+import { handleRequest, readConfig, REQUEST_DEADLINE_MS } from '../lib/relay.js';
 import { RateLimiter } from '../lib/ratelimit.js';
 import { DailyGate } from '../lib/daily.js';
 
@@ -18,6 +18,7 @@ function handle(request) {
     daily,
     now: Date.now,
     log: (line) => console.log(line),
+    signal: AbortSignal.timeout(REQUEST_DEADLINE_MS),
   });
 }
 

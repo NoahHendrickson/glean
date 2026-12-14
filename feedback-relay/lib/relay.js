@@ -11,8 +11,8 @@ import { createGitHubClient, isValidRepo } from './github.js';
 const DEFAULT_REPO = 'NoahHendrickson/glean';
 const MAX_DAILY_CAP = 100;
 // The whole request must finish within this, comfortably under the function's
-// maxDuration in vercel.json.
-const REQUEST_DEADLINE_MS = 10_000;
+// maxDuration in vercel.json. api/feedback.js turns it into each request's signal.
+export const REQUEST_DEADLINE_MS = 10_000;
 
 function intFromEnv(value, fallback, min, max) {
   const n = Number.parseInt(value ?? '', 10);
@@ -73,10 +73,11 @@ async function readLimited(request, limit, signal) {
 const TOO_LARGE = `The body is larger than ${MAX_BODY_BYTES / 1024} KB.`;
 const TIMED_OUT = 'The report could not be sent in time. Please try again later.';
 
-// deps: { config (from readConfig), fetch, limiter, daily, now, log, deadlineMs? }
+// deps: { config (from readConfig), fetch, limiter, daily, now, log, signal }
+// signal is the request's deadline: when it aborts, the relay answers the 502.
 export async function handleRequest(request, deps) {
   const started = deps.now();
-  const signal = AbortSignal.timeout(deps.deadlineMs ?? REQUEST_DEADLINE_MS);
+  const { signal } = deps;
   const ip = clientIp(request.headers);
   const entry = { method: request.method, ip: logIp(ip) };
 
@@ -158,44 +159,46 @@ export async function handleRequest(request, deps) {
 
     const github = createGitHubClient({ token: config.token, repo: config.repo, fetch: deps.fetch, signal });
 
-    // Count today's relay issues on GitHub and reserve a place, one request
-    // at a time. If the count cannot be taken, nothing is created.
-    let place;
+    // One report at a time per instance: count today's relay issues on
+    // GitHub, and if there is room create this one. If the count cannot be
+    // taken, nothing is created. A creation whose outcome is unknown is never
+    // repeated.
+    let step = 'count';
+    let turn;
     try {
-      place = await deps.daily.reserve((dayStart, atLeast) => github.countRelayIssuesSince(dayStart, atLeast), signal);
+      turn = await deps.daily.run(
+        {
+          count: (dayStart, atLeast) => github.countRelayIssuesSince(dayStart, atLeast),
+          create: () => {
+            step = 'create';
+            return github.createIssue({
+              title: buildTitle(report.kind, report.text),
+              body: buildBody(report),
+              labels: buildLabels(report.kind),
+            });
+          },
+        },
+        signal,
+      );
     } catch (err) {
-      return lost(err, 'count', 'count_failed');
+      return lost(err, step, step === 'count' ? 'count_failed' : 'github_unreachable');
     }
-    if (!place.ok) {
+    if (!turn.ok) {
       return finish(
         error(429, 'The relay has taken as many reports as it can today. Please try again tomorrow.', {
-          'Retry-After': String(place.retryAfter),
+          'Retry-After': String(turn.retryAfter),
         }),
         { outcome: 'limited_daily' },
       );
     }
 
-    let created;
-    try {
-      created = await github.createIssue({
-        title: buildTitle(report.kind, report.text),
-        body: buildBody(report),
-        labels: buildLabels(report.kind),
-      });
-    } catch (err) {
-      // The issue may or may not exist: keep the place for a while, never retry.
-      place.release('uncertain');
-      return lost(err, 'create', 'github_unreachable');
-    }
-
+    const { created } = turn;
     if (!created.ok) {
-      place.release(created.uncertain ? 'uncertain' : 'done');
       return finish(error(502, 'GitHub did not accept the report. Please try again later.'), {
         outcome: 'github_refused',
         githubStatus: created.status,
       });
     }
-    place.release('done');
     return finish(json(201, { ok: true, number: created.number, url: created.url }), {
       outcome: 'created',
       issue: created.number,
