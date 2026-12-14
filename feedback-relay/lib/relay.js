@@ -73,7 +73,8 @@ async function readLimited(request, limit, signal) {
 const TOO_LARGE = `The body is larger than ${MAX_BODY_BYTES / 1024} KB.`;
 const TIMED_OUT = 'The report could not be sent in time. Please try again later.';
 
-// deps: { config (from readConfig), fetch, limiter, daily, now, log, signal }
+// deps: { config (from readConfig), fetch, limiter, daily, logins, now, log, signal }
+// logins: a per-instance Map from token to the login of its account.
 // signal is the request's deadline: when it aborts, the relay answers the 502.
 export async function handleRequest(request, deps) {
   const started = deps.now();
@@ -93,12 +94,6 @@ export async function handleRequest(request, deps) {
     );
     return response;
   };
-
-  // A GitHub step that got no usable answer: out of time, or unreachable.
-  const lost = (err, step, outcome) =>
-    err instanceof DeadlineExceeded
-      ? finish(error(502, TIMED_OUT), { outcome: 'timeout', step })
-      : finish(error(502, 'GitHub could not be reached. Please try again later.'), { outcome });
 
   try {
     if (request.method === 'OPTIONS') {
@@ -157,7 +152,13 @@ export async function handleRequest(request, deps) {
       );
     }
 
-    const github = createGitHubClient({ token: config.token, repo: config.repo, fetch: deps.fetch, signal });
+    const github = createGitHubClient({
+      token: config.token,
+      repo: config.repo,
+      fetch: deps.fetch,
+      signal,
+      logins: deps.logins,
+    });
 
     // One report at a time per instance: count today's relay issues on
     // GitHub, and if there is room create this one. If the count cannot be
@@ -181,7 +182,11 @@ export async function handleRequest(request, deps) {
         signal,
       );
     } catch (err) {
-      return lost(err, step, step === 'count' ? 'count_failed' : 'github_unreachable');
+      // No usable answer from GitHub: out of time, or unreachable.
+      if (err instanceof DeadlineExceeded) return finish(error(502, TIMED_OUT), { outcome: 'timeout', step });
+      return finish(error(502, 'GitHub could not be reached. Please try again later.'), {
+        outcome: step === 'count' ? 'count_failed' : 'github_unreachable',
+      });
     }
     if (!turn.ok) {
       return finish(

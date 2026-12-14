@@ -1,4 +1,4 @@
-import { mockGitHub, fakeRepo, relayIssue, otherIssue, issueResponse, post, deferred, never, until, makeClock, NOON as NOW, MARKER } from './helpers.js';
+import { mockGitHub, fakeRepo, relayIssue, otherIssue, issueResponse, post, deferred, never, until, makeClock, NOON as NOW, MARKER, OWNER } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { handleRequest, readConfig } from '../lib/relay.js';
@@ -25,6 +25,7 @@ function setup({ env, routes, repo, perIp = 5, cap = 50, clock = makeClock(), si
     fetch: github.fetch,
     limiter: new RateLimiter({ perIpLimit: perIp, now: clock }),
     daily: new DailyGate({ cap, now: clock }),
+    logins: new Map(),
     now: clock,
     log: (line) => logs.push(line),
     signal: signal ?? new AbortController().signal,
@@ -63,12 +64,13 @@ test('creates an issue and answers 201 with its number and URL', async () => {
 test('uses GITHUB_REPO when set and the default otherwise', async () => {
   const b = setup({ env: { GITHUB_TOKEN: TOKEN, GITHUB_REPO: 'someone/reverie' } });
   await b.run(post(valid));
-  assert.ok(b.github.calls.length > 0);
-  assert.ok(b.github.calls.every((c) => c.url.startsWith('https://api.github.com/repos/someone/reverie/')));
+  const repoCalls = (s) => s.github.calls.filter((c) => c.path !== '/user');
+  assert.ok(repoCalls(b).length > 0);
+  assert.ok(repoCalls(b).every((c) => c.url.startsWith('https://api.github.com/repos/someone/reverie/')));
 
   const c = setup();
   await c.run(post(valid));
-  assert.ok(c.github.calls.every((call) => call.url.startsWith('https://api.github.com/repos/NoahHendrickson/glean/')));
+  assert.ok(repoCalls(c).every((call) => call.url.startsWith('https://api.github.com/repos/NoahHendrickson/glean/')));
 });
 
 test('answers 503 without a token and never calls GitHub', async () => {
@@ -175,6 +177,66 @@ test('daily cap: counts the relay issues created today by their marker, labelled
   assert.equal((await four.run(from(2))).status, 429);
 });
 
+test('daily cap: issues opened by other accounts with the marker do not count', async () => {
+  const forged = Array.from({ length: 5 }, (_, i) => relayIssue(todayAt(2) + i, { user: { login: 'stranger' } }));
+  const repo = fakeRepo([relayIssue(todayAt(1)), ...forged]);
+  const s = setup({ repo, cap: 2 });
+  assert.equal((await s.run(post(valid))).status, 201);
+  // The list was asked for the token's own issues only.
+  assert.ok(s.github.calls.some((c) => c.path === '/issues' && c.query.get('creator') === OWNER));
+  assert.equal((await s.run(from(2))).status, 429);
+});
+
+test('daily cap: entries from another account are skipped even if the list ignored the creator filter', async () => {
+  const forged = Array.from({ length: 5 }, (_, i) => relayIssue(todayAt(2) + i, { user: { login: 'stranger' } }));
+  const repo = fakeRepo([relayIssue(todayAt(1)), ...forged]);
+  const routes = {
+    'GET /issues': (body, call) => {
+      call.query.delete('creator');
+      return repo.list(body, call);
+    },
+    'POST /issues': () => [201, issueResponse(77)],
+  };
+  assert.equal((await setup({ routes, cap: 2 }).run(post(valid))).status, 201);
+});
+
+for (const [name, route] of [
+  ['GitHub refuses it', () => [401, { message: 'Bad credentials' }]],
+  ['the answer has no login', () => [200, { id: 1 }]],
+  ['GitHub cannot be reached', () => {
+    throw new TypeError('fetch failed');
+  }],
+]) {
+  test(`daily cap fails closed when the token's account cannot be read: ${name}`, async () => {
+    const s = setup({ routes: { 'GET /user': route, 'GET /issues': () => [200, []], 'POST /issues': () => [201, issueResponse(1)] } });
+    const res = await read(await s.run(post(valid)));
+    assert.equal(res.status, 502);
+    assert.equal(s.github.count('GET', '/issues'), 0);
+    assert.equal(s.github.count('POST', '/issues'), 0);
+  });
+}
+
+test("the token's login is asked once per instance", async () => {
+  const s = setup();
+  await s.run(from(1));
+  await s.run(from(2));
+  assert.equal(s.github.count('GET', '/user'), 1);
+  assert.equal(s.deps.logins.get(TOKEN), OWNER);
+});
+
+test('daily cap: an issue created exactly at midnight counts (GitHub\'s since is exclusive)', async () => {
+  const midnight = NOW - 12 * 3600 * 1000;
+  const repo = fakeRepo([
+    relayIssue(midnight),
+    relayIssue(midnight + 1),
+    relayIssue(midnight - 1), // yesterday, a millisecond before midnight
+  ]);
+  const s = setup({ repo, cap: 2 });
+  assert.equal((await s.run(post(valid))).status, 429);
+  const list = s.github.calls.find((c) => c.path === '/issues');
+  assert.equal(list.query.get('since'), new Date(midnight - 1000).toISOString());
+});
+
 test('daily cap: issues created by the unlabelled fallback still count', async () => {
   const repo = fakeRepo();
   const clock = makeClock();
@@ -269,7 +331,8 @@ test('one report at a time: the second does not start counting until the first h
   assert.equal((await b).status, 201);
   assert.deepEqual(
     s.github.calls.map((c) => `${c.method} ${c.path}`),
-    ['GET /issues', 'POST /issues', 'GET /issues', 'POST /issues'],
+    // The login is asked once and kept for the instance.
+    ['GET /user', 'GET /issues', 'POST /issues', 'GET /issues', 'POST /issues'],
   );
 });
 
@@ -423,6 +486,44 @@ for (const [name, data] of [
   });
 }
 
+test('a label that already exists counts as created; the labelled retry follows', async () => {
+  const exists = { message: 'Validation Failed', errors: [{ resource: 'Label', code: 'already_exists', field: 'name' }] };
+  const bodies = [];
+  const { run } = setup({
+    routes: {
+      'GET /issues': () => [200, []],
+      'POST /labels': (body) => (body.name === 'bug' ? [422, exists] : [201, {}]),
+      'POST /issues': (body) => {
+        bodies.push(body);
+        return bodies.length === 1 ? [422, LABEL_422] : [201, issueResponse(12, body.labels)];
+      },
+    },
+  });
+  assert.equal((await run(post(valid))).status, 201);
+  assert.deepEqual(bodies.map((b) => Boolean(b.labels)), [true, true]);
+});
+
+test('any other 422 from label creation means labels are unavailable: straight to the unlabelled creation', async () => {
+  const invalid = { message: 'Validation Failed', errors: [{ resource: 'Label', code: 'invalid', field: 'color' }] };
+  const bodies = [];
+  const { run } = setup({
+    routes: {
+      'GET /issues': () => [200, []],
+      'POST /labels': () => [422, invalid],
+      'POST /issues': (body) => {
+        bodies.push(body);
+        if (bodies.length === 1) return [422, LABEL_422];
+        // A labelled retry would be refused; it must not be what decides.
+        return body.labels ? [403, { message: 'Forbidden' }] : [201, issueResponse(13)];
+      },
+    },
+  });
+  const res = await read(await run(post(valid)));
+  assert.equal(res.status, 201);
+  assert.equal(res.body.number, 13);
+  assert.deepEqual(bodies.map((b) => Boolean(b.labels)), [true, false]);
+});
+
 test('a network failure while creating labels still reaches the unlabelled creation', async () => {
   const bodies = [];
   const { run } = setup({
@@ -549,6 +650,21 @@ test('deadline: a request body that never finishes is a JSON 502', async () => {
   assert.equal(res.status, 502);
   assert.equal(res.body.ok, false);
   assert.equal(s.github.calls.length, 0);
+});
+
+test('deadline: running out during label recovery is the timeout 502, with no unlabelled attempt', async () => {
+  const s = setup({
+    routes: {
+      'GET /issues': () => [200, []],
+      'POST /labels': never,
+      'POST /issues': () => [422, LABEL_422],
+    },
+  });
+  const res = await abortedWhen(s, post(valid), () => s.github.count('POST', '/labels') === 1);
+  assert.equal(res.status, 502);
+  assert.equal(res.body.error, 'The report could not be sent in time. Please try again later.');
+  assert.equal(s.github.count('POST', '/issues'), 1);
+  assert.equal(s.github.count('POST', '/labels'), 1);
 });
 
 test('deadline: a report waiting its turn times out without blocking the queue', async () => {

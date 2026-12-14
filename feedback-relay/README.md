@@ -93,19 +93,23 @@ minutes when it is not.
   person's text in a code block, then a "Sent from the app" section with the
   `app` fields that were given (also in a code block), then a one-line note
   that it came from the in-app button. The daily cap counts issues by the
-  marker, so do not remove it from an issue's body (an issue edited that way
-  stops counting).
+  marker and by the account that created them, so do not remove the marker
+  from an issue's body (an issue edited that way stops counting).
 - Labels: `from-app` plus `bug` or `feedback`. If GitHub answers 422 and its
   error is clearly about labels (an entry in `errors` with `resource: Label`
-  or `field: labels`), the relay creates the labels and tries again; if
-  creating them fails in any way, or GitHub still rejects them, it creates
-  the issue without labels. Any other 422 (a bad field, or GitHub refusing
+  or `field: labels`), the relay creates the labels and tries again. A label
+  counts as available only when GitHub answers 201, or 422 with an error
+  whose `code` is `already_exists`; any other answer or failure means
+  "labels unavailable", and the relay goes straight to creating the issue
+  without labels. If GitHub still rejects the labels on the retry, it also
+  creates the issue without labels. Once the request's deadline has passed,
+  no further attempt is made and the answer is the timeout 502. Any other 422 (a bad field, or GitHub refusing
   the issue as spam) is a 502 straight away. Each retry follows a definite
   refusal; a creation whose outcome is unknown (timeout, dropped connection)
   is never repeated. The log line has `"labelled": false` when labels were
   not applied. Today the repository has `bug` but not `from-app` or
-  `feedback`. The exact shape of GitHub's 422 for missing labels has not been
-  checked against the real API.
+  `feedback`. The exact shapes of GitHub's 422 answers (for missing labels
+  and for a label that exists) have not been checked against the real API.
 - A 201 from GitHub must carry a positive whole issue number, or the relay
   answers 502 without writing again. If its `html_url` is missing or not a
   `https://github.com/` address, the URL is built from `GITHUB_REPO` and the
@@ -134,19 +138,22 @@ tracker, so the relay assumes the worst of every field.
    otherwise a hard cut that never splits a character), and runs of more than
    two blank lines are shortened, so the block does not scroll far sideways.
    The app fields are single lines of at most 200 characters.
-5. **The title is plain text, and the relay treats it conservatively.**
-   Newlines, control characters and runs of spaces are removed. Then
-   zero-width spaces (invisible) break up everything GitHub could link:
-   after every `@` (mentions, team mentions, e-mail addresses) and every `#`
-   (issue references, including `owner/repo#12`), inside `GH-12`, between a
-   URL scheme's `:` and `//`, after `www`, and after every 6 hex digits in a
-   longer run (so nothing reads as a commit hash). Backticks become straight
-   quotes, so nothing becomes inline code. The title reads the same.
+5. **The title is plain text, and the relay changes these things in it.**
+   Newlines, control characters and runs of spaces are removed. Then a
+   zero-width space (invisible) goes after every `@` and every `#`, inside
+   `GH-12`, between `:` and `//` (any scheme, any case), after `www` (any
+   case) before a dot, and after every 6 hex digits in a run of 7 or more.
+   Backticks become straight quotes. The title reads the same.
 
-   **Not verified:** how GitHub renders issue titles has not been checked
-   against the real site (it needs a token and a real issue). The tests only
-   check that the patterns above no longer appear in the title. See "Check
-   with the first real report" below.
+   Not changed: bare domains such as `example.com`, schemes without `//`
+   such as `mailto:`, and full-width look-alikes such as U+FF20 for `@`.
+   Ordinary words that contain a 7-letter hex run, such as "feedback", get
+   an invisible separator too; that is accepted.
+
+   **Not verified:** how GitHub renders issue titles, and whether it links
+   any of what is left, has not been checked against the real site (it needs
+   a token and a real issue). The tests only check that the patterns above
+   are broken up. See "Check with the first real report" below.
 
 The tests in `test/format.test.js` feed a body full of mentions, references,
 issue URLs, fences, HTML, images and very long lines through `buildBody` and
@@ -171,9 +178,13 @@ Three layers, each with honest limits:
    text with no `Retry-After`. Counters are per Vercel region.
 3. **Per day, for everyone: 50 issues** (`DAILY_CAP`, at most 100), reset at
    00:00 UTC. GitHub is the record. Before each issue the relay lists the
-   issues updated since 00:00 UTC, newest created first, page by page, and
-   counts those created today whose body starts with the relay's marker,
-   leaving out pull requests. It does not depend on labels, so issues whose
+   issues created by the token's own account and updated after 23:59:59 the
+   evening before (GitHub's `since` means "after", so it asks from a second
+   early), newest created first, page by page, and counts those created at
+   or after 00:00 UTC whose body starts with the relay's marker, leaving out
+   pull requests. The token's account is read once per instance with
+   `GET /user`; if it cannot be read, the relay fails closed like any other
+   failed count. It does not depend on labels, so issues whose
    labels were dropped or that were created by the unlabelled fallback still
    count. It reads at most 5 pages (500 issues of any kind created today);
    a busier day than that is not counted and the relay refuses.
@@ -200,11 +211,11 @@ Three layers, each with honest limits:
      cap is reached, plus whatever other instances create in the seconds
      before GitHub's list shows the new issues. On a quiet endpoint, served
      by one instance, there is none.
-   - Anyone can open an issue on the public repository whose body starts
-     with the marker. Such issues count against the cap; they can only make
-     the relay stop earlier, never let more through. The relay does not also
-     filter by the token's account, since the owner's own hand-written issues
-     come from the same account.
+   - Only issues created by the token's own account count (the list is
+     asked with `creator`, and each entry's `user.login` is checked too), so
+     other people cannot use up the day by opening issues with the marker.
+     The owner's own hand-written issues come from the same account but do
+     not count, because they lack the marker.
 
 There is no durable store of its own. Vercel's first-party stores on the
 Hobby plan (Edge Config, Blob) are not built for counters that change on
@@ -272,7 +283,9 @@ short-lived Vercel token; both are ignored by Git and by deploys.
    - Repository access: Only select repositories, and pick only the app's
      repository.
    - Permissions: Repository permissions, Issues: Read and write. (Metadata:
-     Read-only is added automatically.) Nothing else.
+     Read-only is added automatically.) Nothing else. The relay also reads
+     the token's own account (`GET /user`), which GitHub documents as needing
+     no permission.
    - Expiration: your choice; note the date, the relay stops (502) when it
      expires.
 2. On Vercel: project `reverie-feedback`, Settings, Environment Variables, add
@@ -298,8 +311,11 @@ These could not be checked without a token and a real issue:
    and that the log line says `"labelled": true`. If GitHub creates missing
    labels by itself, the relay's own label creation is simply never used.
 4. **The daily count.** The log line for the next report should be
-   `created`, not `count_failed`; a `count_failed` means the token cannot
-   list the repository's issues.
+   `created`, not `count_failed`. A `count_failed` means the token cannot
+   read its own account (`GET /user`) or list the repository's issues.
+   GitHub's REST docs say `GET /user` works with fine-grained tokens and
+   needs no permissions, and the login is in the public answer; this has not
+   been checked with a real token.
 
 ## Rotate the token
 

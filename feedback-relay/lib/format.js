@@ -10,10 +10,9 @@
 // - Long lines are wrapped before they go in the block, so nothing scrolls
 //   far sideways; runs of blank lines are shortened.
 // - The title is plain text, but GitHub may still link or format parts of it,
-//   so anything that could be (@name, #123, GH-123, URLs, www., commit-like
-//   hex runs) is broken up with zero-width spaces and backticks become
-//   straight quotes. How GitHub renders titles has not been checked against
-//   the real site.
+//   so a fixed list of patterns is broken up with zero-width spaces and
+//   backticks become straight quotes (see defuse). How GitHub renders titles
+//   has not been checked against the real site.
 
 const ZWSP = '\u200B';
 
@@ -68,15 +67,16 @@ export function cleanLine(s) {
   return cleanText(s).replace(/\s+/g, ' ').trim();
 }
 
-// Makes plain text (the title) inert: nothing in it can mention, reference,
-// link or format. Zero-width spaces break the patterns GitHub looks for, so
-// the text reads the same:
-// - after every @ (mentions, team mentions, e-mail addresses) and # (issue
-//   references, including owner/repo#1), and inside GH-123;
-// - between a URL scheme's colon and its slashes, and after www;
-// - after every 6 hex digits in a longer run, so nothing reads as a commit
-//   hash (GitHub links 7 to 40).
-// Backticks become straight quotes, so nothing becomes inline code.
+// Breaks up, in plain text (the title), the patterns GitHub is known to link
+// or format. A zero-width space goes:
+// - after every @ (mentions, team mentions, e-mail addresses) and every #
+//   (issue references, including owner/repo#1), and inside GH-123;
+// - between ":" and "//" (any scheme, any case) and after "www" before a dot
+//   (any case);
+// - after every 6 hex digits in a run of 7 or more (commit hashes; ordinary
+//   words such as "feedback" get one too, which is accepted).
+// Backticks become straight quotes. Not handled: bare domains, schemes
+// without "//", full-width look-alikes.
 function defuse(s) {
   return s
     .replace(/`/g, "'")

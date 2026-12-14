@@ -152,7 +152,7 @@ test('every label the relay can apply has an entry in the label table', () => {
 
 // The title is plain text, but GitHub may still link parts of it. What the
 // relay breaks up or replaces is checked here; the title still reads the same.
-test('title: URLs, www. addresses and e-mail addresses cannot be autolinked', () => {
+test('title: "://" and "www." (any case) and the @ of e-mail addresses are broken up', () => {
   const title = buildTitle('bug', 'Crash at https://example.com/x, see www.example.org or ftp://h and mail a@b.co');
   assert.ok(!/[a-z][a-z0-9+.-]*:\/\//i.test(title), title);
   assert.ok(!/www\./i.test(title), title);
@@ -166,7 +166,7 @@ test('title: backticks cannot start inline code', () => {
   assert.equal(title, "Bug: Typing 'rm -rf' in '''the''' name box");
 });
 
-test('title: runs of 7 or more hex digits cannot read as a commit hash', () => {
+test('title: runs of 7 or more hex digits are broken up', () => {
   const title = buildTitle('bug', 'Broke in a1b2c3d4e5f60718293a4b5c6d7e8f901234 and deadbeef, build 1234567');
   assert.ok(!/[0-9a-f]{7,}/i.test(title), title);
   assert.equal(title.replaceAll(ZWSP, ''), 'Bug: Broke in a1b2c3d4e5f60718293a4b5c6d7e8f901234 and deadbeef, build 1234567');
@@ -181,4 +181,19 @@ test('title: everything at once still reads the same', () => {
   // The prefix is the relay's own ("Feedbac" is a hex run, inside a word).
   const summary = title.slice('Feedback: '.length);
   for (const re of [/@\w/, /#\d/, /GH-\d/, /`/, /:\/\//, /www\./, /[0-9a-f]{7,}/i]) assert.ok(!re.test(summary), `${re} in ${summary}`);
+});
+
+test('title: mixed-case schemes and www are broken up too', () => {
+  const title = buildTitle('bug', 'See HTTPS://Example.com and WwW.example.org');
+  assert.ok(!/:\/\//.test(title), title);
+  assert.ok(!/www\./i.test(title), title);
+});
+
+test('title: what is deliberately left alone', () => {
+  // Bare domains, schemes without //, and full-width look-alikes pass through
+  // unchanged; ordinary words with a 7-letter hex run get an invisible
+  // separator, which is accepted.
+  assert.equal(buildTitle('bug', 'example.com mailto:x'), 'Bug: example.com mailto:x');
+  assert.equal(buildTitle('bug', '\uFF20name \uFF03123'), 'Bug: \uFF20name \uFF03123');
+  assert.equal(buildTitle('feedback', 'feedback works'), 'Feedback: feedba' + ZWSP + 'ck works');
 });

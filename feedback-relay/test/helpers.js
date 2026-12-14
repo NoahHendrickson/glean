@@ -7,6 +7,9 @@ globalThis.fetch = () => {
 
 export const MARKER = '<!-- reverie-feedback-relay -->';
 
+// The login of the account the test token belongs to.
+export const OWNER = 'relay-owner';
+
 export const NOON = Date.UTC(2026, 11, 14, 12, 0, 0);
 
 // A clock for tests: call it for the time, set() or advance() it.
@@ -48,7 +51,9 @@ export async function until(check, what = 'the condition') {
 // A fake GitHub. routes: { 'POST /issues': (body, call, calls) => [status, data], ... }
 // A route may also return a Response, or throw to simulate a network error.
 // Paths are matched without the /repos/<owner>/<name> prefix and query string.
-export function mockGitHub(routes = {}) {
+// GET /user answers with OWNER unless a test gives its own route.
+export function mockGitHub(givenRoutes = {}) {
+  const routes = { 'GET /user': () => [200, { login: OWNER }], ...givenRoutes };
   const calls = [];
   const fetch = async (url, init = {}) => {
     const u = new URL(url);
@@ -70,24 +75,34 @@ export function mockGitHub(routes = {}) {
 }
 
 // A small model of a repository's issue list, as GET /issues serves it:
-// filtered by `since` (updated time), sorted by creation time, newest first,
-// paged with per_page and page. POST /issues adds to it.
+// filtered by `creator` and by `since` (updated strictly after it, as GitHub
+// documents), sorted by creation time, newest first, paged with per_page and
+// page. POST /issues adds to it, created by OWNER.
 export function fakeRepo(initial = []) {
   const items = [...initial];
   let next = 1000;
   const list = (_body, call) => {
     const since = call.query.get('since');
+    const creator = call.query.get('creator');
     const perPage = Number(call.query.get('per_page') ?? 30);
     const page = Number(call.query.get('page') ?? 1);
     const visible = items
-      .filter((i) => !since || Date.parse(i.updated_at ?? i.created_at) >= Date.parse(since))
+      .filter((i) => !since || Date.parse(i.updated_at ?? i.created_at) > Date.parse(since))
+      .filter((i) => !creator || i.user?.login === creator)
       .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
     return [200, visible.slice((page - 1) * perPage, page * perPage)];
   };
   const create = (now) => (body) => {
     const number = next++;
     const created_at = new Date(now()).toISOString();
-    items.push({ number, created_at, updated_at: created_at, body: body.body, labels: (body.labels ?? []).map((name) => ({ name })) });
+    items.push({
+      number,
+      created_at,
+      updated_at: created_at,
+      user: { login: OWNER },
+      body: body.body,
+      labels: (body.labels ?? []).map((name) => ({ name })),
+    });
     return [201, issueResponse(number, body.labels ?? [])];
   };
   return { items, list, create };
@@ -95,12 +110,12 @@ export function fakeRepo(initial = []) {
 
 export function relayIssue(createdMs, extra = {}) {
   const at = new Date(createdMs).toISOString();
-  return { created_at: at, updated_at: at, body: `${MARKER}\n\`\`\`text\nreport\n\`\`\``, ...extra };
+  return { created_at: at, updated_at: at, user: { login: OWNER }, body: `${MARKER}\n\`\`\`text\nreport\n\`\`\``, ...extra };
 }
 
 export function otherIssue(createdMs, extra = {}) {
   const at = new Date(createdMs).toISOString();
-  return { created_at: at, updated_at: at, body: 'Written by hand.', ...extra };
+  return { created_at: at, updated_at: at, user: { login: OWNER }, body: 'Written by hand.', ...extra };
 }
 
 export function issueResponse(number, labels = []) {

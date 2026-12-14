@@ -1,6 +1,6 @@
-// The few GitHub REST calls the relay makes. fetch and the request's deadline
-// signal are passed in so tests can replace them; nothing here reads the
-// environment.
+// The few GitHub REST calls the relay makes. fetch, the request's deadline
+// signal and the per-instance login cache are passed in so tests can replace
+// them; nothing here reads the environment.
 
 import { untilDeadline, DeadlineExceeded } from './deadline.js';
 import { MARKER, LABELS } from './format.js';
@@ -22,16 +22,25 @@ function isLabelError(data) {
   return data.errors.some((e) => e?.resource === 'Label' || e?.field === 'labels' || e?.field === 'label');
 }
 
-export function createGitHubClient({ token, repo, fetch, signal }) {
+// True when a 422 from creating a label says that label exists already.
+function isAlreadyExists(data) {
+  if (!Array.isArray(data?.errors)) return false;
+  return data.errors.some((e) => e?.resource === 'Label' && e?.code === 'already_exists');
+}
+
+// logins: a Map from token to the login of its account, kept per instance.
+export function createGitHubClient({ token, repo, fetch, signal, logins }) {
   const [owner, name] = repo.split('/');
-  const base = `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  const repoApi = `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 
   // Returns { status, data }. Throws DeadlineExceeded when the request's
-  // deadline passes, an Error on any other failure to get an answer.
-  async function call(method, path, body) {
+  // deadline has passed (before or during the call), an Error on any other
+  // failure to get an answer.
+  async function call(method, url, body) {
+    if (signal.aborted) throw new DeadlineExceeded();
     try {
       const response = await untilDeadline(
-        fetch(base + path, {
+        fetch(url, {
           method,
           headers: {
             Accept: 'application/vnd.github+json',
@@ -59,56 +68,82 @@ export function createGitHubClient({ token, repo, fetch, signal }) {
     }
   }
 
-  // How many issues the relay created at or after sinceMs, found by the
-  // marker at the start of their body. Pull requests are left out. Stops
-  // early once atLeast is reached, since the caller only needs to know that.
-  // Throws (DeadlineExceeded, or an Error) when it cannot be sure of the number.
+  // The login of the token's own account, asked once per instance.
+  async function ownLogin() {
+    const known = logins.get(token);
+    if (known) return known;
+    const { status, data } = await call('GET', `${API}/user`);
+    const login = data?.login;
+    if (status !== 200 || typeof login !== 'string' || !/^[A-Za-z0-9-]{1,39}$/.test(login)) {
+      throw new Error("The token's account could not be read.");
+    }
+    logins.set(token, login);
+    return login;
+  }
+
+  // How many issues the relay created at or after sinceMs: created by the
+  // token's own account and with the marker at the start of their body, so
+  // issues that other people open with the marker do not count. Pull requests
+  // are left out. Stops early once atLeast is reached, since the caller only
+  // needs to know that. Throws (DeadlineExceeded, or an Error) when it cannot
+  // be sure of the number.
   async function countRelayIssuesSince(sinceMs, atLeast) {
-    const since = encodeURIComponent(new Date(sinceMs).toISOString());
+    const login = await ownLogin();
+    // GitHub's since means "updated after", so ask from a second earlier and
+    // apply the inclusive cutoff on created_at here.
+    const since = encodeURIComponent(new Date(sinceMs - 1000).toISOString());
+    const creator = encodeURIComponent(login);
     let count = 0;
     for (let page = 1; page <= MAX_PAGES; page++) {
       // since filters by last update, a superset of "created since"; sorting
       // by creation, newest first, means the first older issue ends the search.
       const { status, data } = await call(
         'GET',
-        `/issues?state=all&since=${since}&sort=created&direction=desc&per_page=${PER_PAGE}&page=${page}`,
+        `${repoApi}/issues?state=all&creator=${creator}&since=${since}&sort=created&direction=desc&per_page=${PER_PAGE}&page=${page}`,
       );
-      if (status !== 200 || !Array.isArray(data)) throw new Error('The day\'s issues could not be counted.');
+      if (status !== 200 || !Array.isArray(data)) throw new Error("The day's issues could not be counted.");
       for (const item of data) {
         const created = Date.parse(item?.created_at);
-        if (!Number.isFinite(created)) throw new Error('The day\'s issues could not be counted.');
+        if (!Number.isFinite(created)) throw new Error("The day's issues could not be counted.");
         if (created < sinceMs) return count;
         if (item.pull_request) continue;
+        if (String(item.user?.login).toLowerCase() !== login.toLowerCase()) continue;
         if (typeof item.body === 'string' && item.body.startsWith(MARKER)) count++;
       }
       if (count >= atLeast || data.length < PER_PAGE) return count;
     }
-    throw new Error('The day\'s issues could not be counted.');
+    throw new Error("The day's issues could not be counted.");
   }
 
-  // Labels are optional: true only if every label now exists.
+  // Labels are optional: true only if every label was created or is reported
+  // as already existing. Anything else means "labels unavailable".
   async function ensureLabels(labels) {
-    try {
-      for (const label of labels) {
-        const { status } = await call('POST', '/labels', { name: label, ...LABELS[label] });
-        if (status !== 201 && status !== 422) return false; // 422: it exists already
+    for (const label of labels) {
+      let result;
+      try {
+        result = await call('POST', `${repoApi}/labels`, { name: label, ...LABELS[label] });
+      } catch (err) {
+        if (err instanceof DeadlineExceeded) throw err;
+        return false;
       }
-      return true;
-    } catch {
-      return false;
+      const ok = result.status === 201 || (result.status === 422 && isAlreadyExists(result.data));
+      if (!ok) return false;
     }
+    return true;
   }
 
   // Creates the issue.
   // - A 422 that is clearly about labels: create the labels and try again
-  //   with them; if creating them fails or GitHub still rejects them, create
-  //   the issue without labels. Each retry follows a definite refusal.
+  //   with them; if the labels are unavailable or GitHub still rejects them,
+  //   create the issue without labels. Each retry follows a definite refusal,
+  //   and none is attempted once the deadline has passed.
   // - Any other refusal, or a 201 without a usable issue number: { ok: false, status }.
   // - Success: { ok: true, number, url, labelled }.
   // Throws (DeadlineExceeded, or an Error) when a creation's outcome is
   // unknown; such a creation is never repeated.
   async function createIssue({ title, body, labels }) {
-    const attempt = (withLabels) => call('POST', '/issues', withLabels ? { title, body, labels } : { title, body });
+    const attempt = (withLabels) =>
+      call('POST', `${repoApi}/issues`, withLabels ? { title, body, labels } : { title, body });
 
     let result = await attempt(true);
     let usedLabels = true;
