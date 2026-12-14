@@ -21,6 +21,13 @@
 //!   that is routine and says little; on one at the recording rate it is a
 //!   repeat-then-skip, the tick landing on the frame arrivals.
 //!
+//! A tick that finds nothing may wait a little for a frame (`crate::frame_wait`).
+//! One that got its frame that way is not a hold, and the read time it reports
+//! is when it last read the pool; the counts say how many ticks waited and how
+//! many of those got a frame, and a hold whose ticks waited in vain is marked.
+//! Such a tick read late on purpose, so how late it read and what it took by
+//! then is not held against the video loop when the next tick holds.
+//!
 //! A hold where the video loop itself ran late is counted on its own:
 //! overdue ticks run back to back, the first takes every queued frame and the
 //! next find nothing, which says nothing about phase or delivery. That is a
@@ -48,6 +55,7 @@ pub use report::minute_line;
 pub use stats::Stats;
 use stats::{age_bucket, TickFacts};
 
+use crate::busy::BusyWindow;
 use crate::media::HNS_PER_SECOND;
 
 /// Holds kept for listing, newest last.
@@ -58,8 +66,6 @@ const SLOTS: usize = 2048;
 /// The longest run of ticks without a new frame that counts as a hold.
 /// Longer runs are the picture stopping, not a missed frame.
 const MAX_HOLD_TICKS: u32 = 2;
-/// The busy window never exceeds this many ticks.
-const WINDOW_MAX: usize = 512;
 
 /// What one tick took from the capture pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,10 +77,14 @@ pub struct Drain {
     pub oldest: Option<i64>,
     /// Compositor time of the newest frame taken (the one encoded).
     pub newest: Option<i64>,
+    /// The tick found nothing at first and waited for a frame
+    /// (`crate::frame_wait`); `frames` is what it had in the end. Set by the
+    /// video loop, never by `Capture::latest`.
+    pub waited: bool,
 }
 
 impl Drain {
-    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None };
+    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None, waited: false };
 }
 
 /// One hold during busy picture.
@@ -92,6 +102,8 @@ struct Hold {
     gap: Option<i32>,
     /// A tick either side took more than one frame.
     near_thrown: bool,
+    /// A held tick waited for the frame (`crate::frame_wait`) in vain.
+    waited: bool,
     cause: Cause,
 }
 
@@ -129,6 +141,10 @@ struct Before {
     /// Its newest frame was composed half a frame or more after its
     /// scheduled time, nearer the next tick: None without a compositor time.
     took_next: Option<bool>,
+    /// It found nothing at first and waited for its frame
+    /// (`crate::frame_wait`): it read late on purpose, so `half_late` and
+    /// `took_next` say nothing about the video loop.
+    waited: bool,
 }
 
 /// Counts held frames and why they happened. See the module docs.
@@ -136,12 +152,9 @@ struct Before {
 pub struct HoldTracker {
     /// The recording frame interval, 100 ns units.
     frame: i64,
-    // Busy window: whether each of the last `window` ticks had a new frame.
-    window: usize,
-    bits: [u64; WINDOW_MAX / 64],
-    pos: usize,
-    filled: usize,
-    new_in_window: usize,
+    /// The last second of this run's ticks, for whether the picture is busy.
+    /// It starts over when the run does.
+    window: BusyWindow,
     // The run of ticks without a new frame.
     last_tick: Option<i64>,
     before: Option<Before>,
@@ -150,6 +163,8 @@ pub struct HoldTracker {
     last_empty_read: i64,
     /// A tick in the current run read the pool more than a frame late.
     run_late: bool,
+    /// A tick in the current run waited for a frame.
+    run_waited: bool,
     // What has been counted.
     totals: Stats,
     origin: Option<i64>,
@@ -169,17 +184,14 @@ impl HoldTracker {
         let fps = fps.max(1);
         Self {
             frame: HNS_PER_SECOND / i64::from(fps),
-            window: (fps as usize).clamp(1, WINDOW_MAX),
-            bits: [0; WINDOW_MAX / 64],
-            pos: 0,
-            filled: 0,
-            new_in_window: 0,
+            window: BusyWindow::new(fps),
             last_tick: None,
             before: None,
             empty_run: 0,
             first_empty: 0,
             last_empty_read: 0,
             run_late: false,
+            run_waited: false,
             totals: Stats::EMPTY,
             origin: None,
             slots: vec![Slot::EMPTY; SLOTS].into_boxed_slice(),
@@ -204,17 +216,15 @@ impl HoldTracker {
 
     /// Starts a new run: the next tick has no neighbour before it.
     fn reset_run(&mut self) {
-        self.bits = [0; WINDOW_MAX / 64];
-        self.pos = 0;
-        self.filled = 0;
-        self.new_in_window = 0;
+        self.window.reset();
         self.last_tick = None;
         self.before = None;
         self.empty_run = 0;
     }
 
     /// Records one tick. `tick` is the encoded frame's scheduled time,
-    /// `read_at` when the pool was read, `drain` what it held. A tick read
+    /// `read_at` when the pool was last read (or, for a wait that woke too
+    /// late to read it again, when it woke), `drain` what it held. A tick read
     /// a frame or more after `tick` means the video loop was running late.
     fn tick(&mut self, tick: i64, read_at: i64, drain: Drain) {
         // A stall that skipped ticks, or a restart: the ticks either side
@@ -227,10 +237,13 @@ impl HoldTracker {
         self.last_tick = Some(tick);
         let late = read_at - tick >= self.frame;
         let new = drain.frames > 0;
-        let busy = self.push_window(new);
+        self.window.push(drain.frames);
+        let busy = self.window.busy();
         let facts = TickFacts {
             busy,
             thrown: drain.frames.saturating_sub(1),
+            waited: drain.waited,
+            waited_got: drain.waited && new,
             age_bucket: if new && busy { drain.newest.map(|t| age_bucket(read_at - t)) } else { None },
         };
         self.totals.ticks.add(&facts);
@@ -241,8 +254,10 @@ impl HoldTracker {
             if self.empty_run == 1 {
                 self.first_empty = tick;
                 self.run_late = false;
+                self.run_waited = false;
             }
             self.run_late |= late;
+            self.run_waited |= drain.waited;
             self.last_empty_read = read_at;
             return;
         }
@@ -257,11 +272,16 @@ impl HoldTracker {
                 lateness: after.map(|a| clamp_i32(a - self.last_empty_read)),
                 gap: before.newest.zip(after).map(|(b, a)| clamp_i32(a - b)),
                 near_thrown: before.frames > 1 || drain.frames > 1,
-                cause: if before.late || self.run_late || (before.frames > 1 && before.took_next == Some(true)) {
+                waited: self.run_waited,
+                cause: if before.late
+                    || self.run_late
+                    || (!before.waited && before.frames > 1 && before.took_next == Some(true))
+                {
                     // The tick before read late and took this tick's frame too.
                     Cause::LoopLate
-                } else if before.took_next == Some(true)
-                    || (before.frames > 1 && before.took_next.is_none() && before.half_late)
+                } else if !before.waited
+                    && (before.took_next == Some(true)
+                        || (before.frames > 1 && before.took_next.is_none() && before.half_late))
                 {
                     // It took only the next tick's frame (its own was never
                     // captured), or its frames have no time to tell.
@@ -278,23 +298,9 @@ impl HoldTracker {
             late,
             half_late: read_at - tick >= self.frame / 2,
             took_next: drain.newest.map(|n| n - tick >= self.frame / 2),
+            waited: drain.waited,
         });
         self.empty_run = 0;
-    }
-
-    /// Adds a tick to the busy window; returns whether the picture is busy:
-    /// the last second's ticks (a sliding window, full) had at least 85% new
-    /// frames.
-    fn push_window(&mut self, new: bool) -> bool {
-        let (word, bit) = (self.pos / 64, 1u64 << (self.pos % 64));
-        let old = self.bits[word] & bit != 0;
-        if old != new {
-            self.bits[word] ^= bit;
-        }
-        self.new_in_window = self.new_in_window + usize::from(new) - usize::from(old);
-        self.filled = (self.filled + 1).min(self.window);
-        self.pos = (self.pos + 1) % self.window;
-        self.filled == self.window && self.new_in_window * 100 >= self.window * 85
     }
 
     fn push_hold(&mut self, hold: Hold) {
@@ -571,5 +577,66 @@ mod tests {
         assert!(s.describe().contains("and 1 with an unclear cause"));
         let lines = t.span_report("the saved clip", TickSpan { start: 0, end: 1000 * FRAME });
         assert!(lines[1].ends_with(" L?"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn a_tick_that_waited_for_its_frame_is_not_a_hold() {
+        // Frame 300 reached the pool 2 ms after its tick, which waited and
+        // took it at 2.5 ms. Frame 600 never came: tick 600 waited in vain
+        // until half a frame interval and held.
+        let mut frames: Vec<F> =
+            steady(1000, 10_000).into_iter().enumerate().filter(|(k, _)| *k != 600).map(|(_, f)| f).collect();
+        frames[300].arrival = 300 * FRAME + 20_000;
+        let waited = |tick: i64| tick == 300 * FRAME || tick == 600 * FRAME;
+        let read = |tick: i64| match tick {
+            t if t == 300 * FRAME => t + 25_000,
+            t if t == 600 * FRAME => t + FRAME / 2,
+            t => t + WAKE,
+        };
+        let mut t = HoldTracker::new(FPS);
+        for (tick, read, drain) in samples(0, 1000, &frames, read) {
+            t.tick(tick, read, Drain { waited: waited(tick), ..drain });
+        }
+        let holds = all_holds(&t);
+        assert_eq!(holds.len(), 1);
+        let h = holds[0];
+        assert_eq!((h.tick, h.waited, h.cause), (600 * FRAME, true, Cause::Capture));
+        // Frame 601 came 1 ms before its tick: against the last read, at
+        // half an interval after tick 600.
+        assert_eq!(h.lateness, Some((FRAME - FRAME / 2 - 10_000) as i32));
+        let s = t.totals();
+        assert_eq!((s.ticks.waited, s.ticks.waited_got, s.holds.count), (2, 1, 1));
+        assert!(s.describe().contains("2 ticks found no frame and waited for one (until about half a frame interval after the tick), 1 of them got it"));
+        let lines = t.span_report("the saved clip", TickSpan { start: 0, end: 1000 * FRAME });
+        assert!(lines[1].ends_with(" W"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn a_hold_after_a_tick_that_waited_is_not_the_loops_doing() {
+        // Tick 500 waits and, at its last look just past half an interval,
+        // takes frame 501, composed a moment before; tick 501 finds nothing.
+        // Frame 500 either reached the pool late and was taken with it, or
+        // was never captured. The loop was on time both ways: read without a
+        // wait, the same would be the loop's doing, or unclear.
+        for (frame_500_came, unwaited) in [(true, Cause::LoopLate), (false, Cause::Unclear)] {
+            let mut frames = steady(1000, 10_000);
+            frames[500].arrival = 500 * FRAME + FRAME / 2;
+            frames[501] = on_time(500 * FRAME + FRAME / 2 + 1_000);
+            if !frame_500_came {
+                frames.remove(500);
+            }
+            let read = |tick: i64| tick + if tick == 500 * FRAME { FRAME / 2 + 4_000 } else { WAKE };
+            for (waited, cause) in [(true, Cause::Capture), (false, unwaited)] {
+                let mut t = HoldTracker::new(FPS);
+                for (tick, read, drain) in samples(0, 1000, &frames, read) {
+                    t.tick(tick, read, Drain { waited: waited && tick == 500 * FRAME, ..drain });
+                }
+                let holds = all_holds(&t);
+                assert_eq!(holds.len(), 1);
+                assert_eq!((holds[0].tick, holds[0].cause), (501 * FRAME, cause), "{frame_500_came} {waited}");
+                // The held tick itself did not wait.
+                assert!(!holds[0].waited);
+            }
+        }
     }
 }
