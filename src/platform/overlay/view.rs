@@ -1393,8 +1393,8 @@ fn raised(t: &Target, r: Rect, radius: f32, fill: Color, border: Color, k: f32) 
 }
 
 /// A 16 DIP checkbox: an empty box with a well and a border when off,
-/// accent-filled with a white check when on. Lighter while its row is
-/// highlighted (by the pointer or the keyboard), lighter again while
+/// accent-filled with a white check when on. Darker while its row is
+/// highlighted (by the pointer or the keyboard), darker again while
 /// pressed; faded whole when disabled.
 fn checkbox(t: &Target, r: Rect, on: bool, highlighted: bool, s: State) {
     let k = if s.enabled { 1.0 } else { DISABLED };
