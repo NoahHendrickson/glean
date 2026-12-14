@@ -56,12 +56,7 @@ pub(super) fn report_of(out: Vec<Effect>) -> (u64, Instant, Report) {
 /// yet), as the panel's next model and tick show it.
 pub(super) fn app_replies(p: &mut Panel, id: u64, started: Instant, outcome: Option<Outcome>) {
     let mut m = p.model.clone();
-    if m.feedback.send.as_ref().is_none_or(|s| s.id != id) {
-        m.feedback.begin(id, started);
-    }
-    if let Some(o) = outcome {
-        assert!(m.feedback.finish(id, o));
-    }
+    assert!(super::app_send(&mut m, id, started, outcome));
     p.set_model(m);
     p.feedback_tick(&mut Vec::new());
 }

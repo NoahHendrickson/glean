@@ -157,8 +157,7 @@ fn sent_with(p: &mut Panel, text: &super::render::Text, outcome: Option<Outcome>
     // The app's side: the send began, and finished with `outcome`.
     if let (Some(o), Some((id, started))) = (outcome, started) {
         let mut m = p.model.clone();
-        m.feedback.begin(id, started);
-        m.feedback.finish(id, o);
+        super::app_send(&mut m, id, started, Some(o));
         p.set_model(m);
         p.tick();
     }

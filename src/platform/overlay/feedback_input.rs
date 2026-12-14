@@ -152,7 +152,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::feedback::{MSG_NETWORK, MSG_UNCONFIRMED, Outcome, Phase, SEND_DEADLINE, SystemInfo};
-    use super::super::Model;
+    use super::super::{Model, app_send};
     use super::super::feedback_form::SENT_FOR;
     use super::super::panel::Tab;
     use super::super::feedback_testing::{app_replies, click, open, panel, report_of, type_text};
@@ -335,7 +335,7 @@ mod tests {
         let (second, started, _) = report_of(p.key_down(VK_RETURN, ctrl).unwrap());
         assert!(second > first);
         let mut m = p.model.clone();
-        m.feedback.begin(second, started);
+        app_send(&mut m, second, started, None);
         assert!(!m.feedback.finish(first, Outcome::Sent { number: Some(1) }), "dropped");
         p.set_model(m);
         p.feedback_tick(&mut Vec::new());
@@ -370,10 +370,10 @@ mod tests {
         let out = p.form_key(VK_RETURN, Mods { ctrl: true, ..Mods::default() }, false);
         let (id, started, _) = report_of(out);
         let mut m = p.model.clone();
-        m.feedback.begin(id, started);
+        app_send(&mut m, id, started, None);
         let mut m = kept(&p.on_close(), m);
         // The outcome arrives with no overlay open.
-        assert!(m.feedback.finish(id, Outcome::Sent { number: None }));
+        assert!(app_send(&mut m, id, started, Some(Outcome::Sent { number: None })));
         assert_eq!(m.feedback.draft.text, "");
         let mut next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT));
         next.relayout(&text);

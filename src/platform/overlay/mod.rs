@@ -156,6 +156,17 @@ fn test_model(settings: Config) -> Model {
     }
 }
 
+/// The app's side of a send, as the tray does it: send `id`, pressed at
+/// `started`, began (unless it is already the latest), and ended with
+/// `outcome` if there is one. False if the outcome was dropped.
+#[cfg(test)]
+fn app_send(model: &mut Model, id: u64, started: std::time::Instant, outcome: Option<crate::feedback::Outcome>) -> bool {
+    if model.feedback.send.as_ref().is_none_or(|s| s.id != id) {
+        model.feedback.begin(id, started);
+    }
+    outcome.is_none_or(|o| model.feedback.finish(id, o))
+}
+
 /// A release for tests: only the version is set.
 #[cfg(test)]
 fn test_release(version: &str) -> crate::update::Release {
