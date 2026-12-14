@@ -155,6 +155,7 @@ mod tests {
     use super::super::{Model, app_send};
     use super::super::feedback_form::SENT_FOR;
     use super::super::panel::Tab;
+    use super::super::view::Kind;
     use super::super::feedback_testing::{app_replies, click, open, panel, report_of, type_text};
     use super::super::theme::{PANEL_HEIGHT, PANEL_WIDTH};
 
@@ -325,6 +326,43 @@ mod tests {
     }
 
     #[test]
+    fn a_late_success_keeps_text_typed_since_and_says_it_was_filed() {
+        let (mut p, text) = panel();
+        open(&mut p, &text);
+        type_text(&mut p, "crash on save");
+        let out = p.form_key(VK_RETURN, Mods { ctrl: true, ..Mods::default() }, false);
+        let (id, started, _) = report_of(out);
+        app_replies(&mut p, id, started - SEND_DEADLINE, None);
+        // Unlocked: more is typed, then the first send's success arrives.
+        click(&mut p, &text, Id::Form(Part::Text));
+        type_text(&mut p, ", and on export");
+        app_replies(&mut p, id, started, Some(Outcome::Sent { number: Some(3) }));
+        assert_eq!(p.feedback.text.text(), "crash on save, and on export");
+        assert_eq!(*p.feedback.phase(), Phase::FiledEarlier { number: Some(3) });
+        assert!(p.feedback.can_send(), "still editable");
+        p.relayout(&text);
+        let note = "Your earlier report was filed after all, as report #3. Your edits are kept: send them only if they add \
+                    something new.";
+        let shown: String = p
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                Kind::Label { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(shown.contains(note), "{shown}");
+        // The app keeps the edited draft for the next overlay, which opens
+        // on it without the note: it was shown.
+        let m = kept(&p.on_close(), p.model.clone());
+        assert_eq!(m.feedback.draft.text, "crash on save, and on export");
+        let next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT));
+        assert_eq!(next.feedback.text.text(), "crash on save, and on export");
+        assert_eq!(*next.feedback.phase(), Phase::Editing);
+    }
+
+    #[test]
     fn a_send_after_the_deadline_drops_the_first_ones_outcome() {
         let (mut p, text) = panel();
         open(&mut p, &text);
@@ -332,10 +370,10 @@ mod tests {
         let ctrl = Mods { ctrl: true, ..Mods::default() };
         let (first, started, _) = report_of(p.key_down(VK_RETURN, ctrl).unwrap());
         app_replies(&mut p, first, started - SEND_DEADLINE, None);
-        let (second, started, _) = report_of(p.key_down(VK_RETURN, ctrl).unwrap());
+        let (second, started, report) = report_of(p.key_down(VK_RETURN, ctrl).unwrap());
         assert!(second > first);
         let mut m = p.model.clone();
-        app_send(&mut m, second, started, None);
+        app_send(&mut m, second, started, &report.text, None);
         assert!(!m.feedback.finish(first, Outcome::Sent { number: Some(1) }), "dropped");
         p.set_model(m);
         p.feedback_tick(&mut Vec::new());
@@ -368,12 +406,12 @@ mod tests {
         open(&mut p, &text);
         type_text(&mut p, "x");
         let out = p.form_key(VK_RETURN, Mods { ctrl: true, ..Mods::default() }, false);
-        let (id, started, _) = report_of(out);
+        let (id, started, report) = report_of(out);
         let mut m = p.model.clone();
-        app_send(&mut m, id, started, None);
+        app_send(&mut m, id, started, &report.text, None);
         let mut m = kept(&p.on_close(), m);
         // The outcome arrives with no overlay open.
-        assert!(app_send(&mut m, id, started, Some(Outcome::Sent { number: None })));
+        assert!(app_send(&mut m, id, started, &report.text, Some(Outcome::Sent { number: None })));
         assert_eq!(m.feedback.draft.text, "");
         let mut next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT));
         next.relayout(&text);

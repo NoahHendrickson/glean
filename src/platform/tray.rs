@@ -746,7 +746,7 @@ fn post_boxed<T: Send + 'static>(target: isize, msg: u32, value: T) {
 /// back here. If it can't be posted (the app is quitting), the form's
 /// deadline ends the wait.
 fn send_report(hwnd: HWND, id: u64, started: Instant, report: Report) {
-    with_state(|st| st.app.feedback.begin(id, started));
+    with_state(|st| st.app.feedback.begin(id, started, &report.text));
     let target = hwnd.0 as isize;
     if let Err(e) = super::feedback::spawn(report, move |outcome| post_boxed(target, WM_FEEDBACK_SENT, (id, outcome))) {
         log::error!("feedback: couldn't start the worker thread: {e}");

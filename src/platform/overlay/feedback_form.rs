@@ -67,6 +67,23 @@ fn filed_as(number: u64) -> String {
     format!("Filed as report #{number}.")
 }
 
+/// A send filed after the text was edited (`Phase::FiledEarlier`): the
+/// edits stay, and this says the report went in.
+fn filed_earlier(number: Option<u64>) -> String {
+    let what = number.map(|n| format!(", as report #{n}")).unwrap_or_default();
+    format!("Your earlier report was filed after all{what}. Your edits are kept: send them only if they add something new.")
+}
+
+/// The line under the body's note: a failure in red, or the note that an
+/// earlier send was filed.
+fn phase_note(phase: &Phase) -> Option<(String, Color)> {
+    match phase {
+        Phase::Failed(m) => Some((m.clone(), RED)),
+        Phase::FiledEarlier { number } => Some((filed_earlier(*number), TEXT)),
+        Phase::Editing | Phase::Sending | Phase::Sent { .. } => None,
+    }
+}
+
 /// "3,712 of 4,000 characters".
 fn count_line(units: usize) -> String {
     format!("{} of {} characters", thousands(units), thousands(MAX_TEXT))
@@ -180,8 +197,8 @@ impl Panel {
             f.app = Some(AppInfo::new(&sys, &self.model.settings, self.model.capture_size));
         }
         f.sends.show(Instant::now());
-        // A failure from before is at the end of the body: in view.
-        f.body_scroll = if matches!(f.phase(), Phase::Failed(_)) { f32::MAX } else { 0.0 };
+        // A failure or note from before is at the end of the body: in view.
+        f.body_scroll = if phase_note(f.phase()).is_some() { f32::MAX } else { 0.0 };
         let part = if f.locked() { Part::Cancel } else { Part::Text };
         self.focus = Some(Id::Form(part));
         self.focus_visible = false;
@@ -218,11 +235,18 @@ impl Panel {
     pub(super) fn feedback_tick(&mut self, out: &mut Vec<Effect>) {
         let now = Instant::now();
         let f = &mut self.feedback;
-        match f.sends.update(self.model.feedback.send.as_ref(), now) {
+        match f.sends.update(self.model.feedback.send.as_ref(), f.text.text(), now) {
             Change::None => {}
             Change::Sent => {
                 f.text.clear();
                 f.app = None;
+                if f.open {
+                    f.sends.show(now);
+                }
+            }
+            // The edits stay, with their snapshot; the note is in view.
+            Change::FiledEarlier => {
+                f.body_scroll = f32::MAX;
                 if f.open {
                     f.sends.show(now);
                 }
@@ -315,8 +339,8 @@ impl Panel {
                 body += lines(value, inner_w - DETAIL_LABEL_W);
             }
         }
-        if let Phase::Failed(m) = f.phase() {
-            body += MSG_GAP + lines(m, inner_w);
+        if let Some((m, _)) = phase_note(f.phase()) {
+            body += MSG_GAP + lines(&m, inner_w);
         }
         (fixed + BOX_GAP + BUTTONS_GAP, body)
     }
@@ -396,10 +420,10 @@ impl Panel {
                     }
                 }
             }
-            if let Phase::Failed(m) = f.phase() {
+            if let Some((m, color)) = phase_note(f.phase()) {
                 y += MSG_GAP;
-                for line in wrapped(text, m, Font::Caption, inner_w) {
-                    b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, RED);
+                for line in wrapped(text, &m, Font::Caption, inner_w) {
+                    b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, color);
                     y += LINE;
                 }
             }

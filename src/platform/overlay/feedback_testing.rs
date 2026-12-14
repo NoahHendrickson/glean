@@ -53,10 +53,13 @@ pub(super) fn report_of(out: Vec<Effect>) -> (u64, Instant, Report) {
 }
 
 /// The app began send `id` at `started` and has its outcome (None: not
-/// yet), as the panel's next model and tick show it.
+/// yet), as the panel's next model and tick show it. The send began with
+/// the form's text, trimmed as the report carries it: a test that edits
+/// the text after the deadline replies once before it.
 pub(super) fn app_replies(p: &mut Panel, id: u64, started: Instant, outcome: Option<Outcome>) {
     let mut m = p.model.clone();
-    assert!(super::app_send(&mut m, id, started, outcome));
+    let sent = p.feedback.text.text().trim().to_string();
+    assert!(super::app_send(&mut m, id, started, &sent, outcome));
     p.set_model(m);
     p.feedback_tick(&mut Vec::new());
 }

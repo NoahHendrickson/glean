@@ -151,13 +151,13 @@ fn sent_with(p: &mut Panel, text: &super::render::Text, outcome: Option<Outcome>
     type_in(p, text, BUG);
     let effects = p.key_down(VK_RETURN, super::format::Mods { ctrl: true, ..Default::default() }).unwrap_or_default();
     let started = effects.into_iter().find_map(|e| match e {
-        Effect::Send(Action::SendReport { id, started, .. }) => Some((id, started)),
+        Effect::Send(Action::SendReport { id, started, report }) => Some((id, started, report.text)),
         _ => None,
     });
     // The app's side: the send began, and finished with `outcome`.
-    if let (Some(o), Some((id, started))) = (outcome, started) {
+    if let (Some(o), Some((id, started, sent))) = (outcome, started) {
         let mut m = p.model.clone();
-        super::app_send(&mut m, id, started, Some(o));
+        super::app_send(&mut m, id, started, &sent, Some(o));
         p.set_model(m);
         p.tick();
     }
