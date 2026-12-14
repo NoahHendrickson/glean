@@ -176,6 +176,24 @@ async function assertQuiet(ctx, options) {
 // Frees the display and the encoder. Adds to `undo` what to put back
 // afterwards, which the caller does whether this succeeds or not.
 async function takeOver(ctx, options, log, undo) {
+    // Asked before anything is changed: the NVIDIA app says here if its
+    // overlay is off, and Instant Replay can't run without it.
+    let replayOn = false;
+    if (options.recorder === 'nvidia') {
+        try {
+            replayOn = await nvidia.instantReplayEnabled();
+        } catch (error) {
+            throw new Refusal(error.message);
+        }
+    }
+    const pauseReplay = async () => {
+        log('switching NVIDIA Instant Replay off for the run');
+        await nvidia.setInstantReplay(false);
+        undo.push(async () => {
+            await nvidia.setInstantReplay(true);
+            log('switched NVIDIA Instant Replay back on');
+        });
+    };
     const gleans = recorders.runningGleans();
     if (gleans.length && recorders.ownerRecording()) throw new Refusal('glean is recording right now. Stop the recording first.');
     for (const glean of gleans) {
@@ -205,13 +223,13 @@ async function takeOver(ctx, options, log, undo) {
             throw new Refusal('NVIDIA Instant Replay is on and would be measured along with the recorder. ' +
                 'Turn it off, or pass --pause-nvidia to switch it off for the run and back on afterwards (its unsaved replay is discarded).');
         }
-        log('switching NVIDIA Instant Replay off for the run');
-        await nvidia.setInstantReplay(false);
-        undo.push(async () => {
-            await nvidia.setInstantReplay(true);
-            log('switched NVIDIA Instant Replay back on');
-        });
+        await pauseReplay();
         if (!(await idle())) throw new Refusal('A video encoder session stayed open after Instant Replay was switched off.');
+    } else if (replayOn) {
+        // On, but not encoding: nothing it records is on screen. Switching on
+        // what is already on starts nothing, so the run starts it from off,
+        // and it is put back the way it was afterwards.
+        await pauseReplay();
     }
 }
 

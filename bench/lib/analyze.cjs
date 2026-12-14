@@ -102,7 +102,10 @@ async function analyzeRun(runDir, sceneData) {
             problems.push(`the replay is ${replay.info.video.width}x${replay.info.video.height}, not the scene's size`);
         }
     }
-    const recording = scenario.record ? await read('recording', run.clips.recording, { ...base, withQuality: false }) : null;
+    // A recording is judged when the run asked for one. Instant Replay is
+    // not sent a start and a stop, so its runs have none to judge.
+    const recordAsked = scenario.record && Boolean(player.events['record-start']);
+    const recording = recordAsked ? await read('recording', run.clips.recording, { ...base, withQuality: false }) : null;
     if (recording) {
         put('recording', {
             playable: recording.playable, ...recording.sync, ...recording.smooth,
