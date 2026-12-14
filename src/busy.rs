@@ -3,10 +3,7 @@
 //! pool. Busy means the window is full and 85% or more of its ticks took a
 //! frame.
 //!
-//! Two users keep one each, fed differently: the held-frame diagnostics
-//! (`holds`), whose window starts over when its run does, and the frame wait
-//! (`frame_wait`), which sees every tick. The ring is allocated once in
-//! `new`; `push` does no allocation.
+//! The ring is allocated once in `new`; `push` does no allocation.
 
 /// The window never exceeds this many ticks.
 const WINDOW_MAX: usize = 512;

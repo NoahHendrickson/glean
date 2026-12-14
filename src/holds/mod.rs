@@ -147,6 +147,7 @@ pub struct HoldTracker {
     /// The recording frame interval, 100 ns units.
     frame: i64,
     /// The last second of this run's ticks, for whether the picture is busy.
+    /// It starts over when the run does.
     window: BusyWindow,
     // The run of ticks without a new frame.
     last_tick: Option<i64>,
