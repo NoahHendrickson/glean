@@ -1,17 +1,17 @@
-//! Installing an update: download and verify the new `glean.exe`, swap it
+//! Installing an update: download and verify the new `reverie.exe`, swap it
 //! in for the running one, start it, and exit.
 //!
-//! Everything here touches only glean's own files, in the folder the
+//! Everything here touches only Reverie's own files, in the folder the
 //! running exe is in, as the current user. Nothing is elevated: if that
 //! folder isn't writable, the update stops with a message saying so.
 //!
 //! The swap, run on the UI thread after the app has stopped capture:
-//! 1. `glean.exe` is renamed to `glean.exe.old` (Windows lets a running
+//! 1. `reverie.exe` is renamed to `reverie.exe.old` (Windows lets a running
 //!    exe be renamed, though not deleted or overwritten);
-//! 2. the verified `glean.exe.new` is renamed to `glean.exe`;
+//! 2. the verified `reverie.exe.new` is renamed to `reverie.exe`;
 //! 3. the new exe is started with `--after-update`, which makes it wait for
 //!    this process to exit instead of quitting as a second instance;
-//! 4. this process exits. The new one deletes `glean.exe.old` on startup.
+//! 4. this process exits. The new one deletes `reverie.exe.old` on startup.
 //!
 //! If a step fails, the renames are undone and the old version keeps
 //! running.
@@ -42,26 +42,26 @@ const LAUNCH_WATCH: Duration = Duration::from_millis(1500);
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub dir: PathBuf,
-    /// The running exe, normally `glean.exe`.
+    /// The running exe, normally `reverie.exe`.
     pub exe: PathBuf,
-    /// The verified download, `glean.exe.new`.
+    /// The verified download, `reverie.exe.new`.
     pub new: PathBuf,
-    /// The previous version, `glean.exe.old`, during and after the swap.
+    /// The previous version, `reverie.exe.old`, during and after the swap.
     pub old: PathBuf,
 }
 
 impl Paths {
     pub fn current() -> Result<Self> {
-        let exe = std::env::current_exe().context("finding glean.exe")?;
-        let dir = exe.parent().context("finding glean's folder")?.to_path_buf();
-        let name = exe.file_name().context("finding glean.exe's name")?.to_string_lossy().into_owned();
+        let exe = std::env::current_exe().context("finding reverie.exe")?;
+        let dir = exe.parent().context("finding Reverie's folder")?.to_path_buf();
+        let name = exe.file_name().context("finding reverie.exe's name")?.to_string_lossy().into_owned();
         Ok(Self { new: dir.join(format!("{name}.new")), old: dir.join(format!("{name}.old")), exe, dir })
     }
 
-    /// Whether this account can create and rename files in glean's folder.
-    /// The message says what to do instead, since glean never elevates.
+    /// Whether this account can create and rename files in Reverie's folder.
+    /// The message says what to do instead, since Reverie never elevates.
     pub fn check_writable(&self) -> Result<()> {
-        let probe = self.dir.join("glean.update-probe.tmp");
+        let probe = self.dir.join("reverie.update-probe.tmp");
         let result = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe);
         match result {
             Ok(f) => {
@@ -73,7 +73,7 @@ impl Paths {
                 log::warn!("update: {} is not writable: {e}", self.dir.display());
                 // Lines after the first are shown under the status line.
                 Err(anyhow!(
-                    "glean's folder isn't writable by your account\nglean.exe is in {}, which your account can't change, and glean never asks for admin rights.\nMove glean.exe to a folder you own, such as C:\\Tools\\glean, or download the new version from GitHub.",
+                    "Reverie's folder isn't writable by your account\nreverie.exe is in {}, which your account can't change, and Reverie never asks for admin rights.\nMove reverie.exe to a folder you own, such as C:\\Tools\\Reverie, or download the new version from GitHub.",
                     self.dir.display()
                 ))
             }
@@ -233,14 +233,9 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// The exe's name before the rename to glean.
-const LEGACY_EXE: &str = "rewind.exe";
-
 /// Deletes what an update leaves behind: the previous version and any
-/// unfinished download, under this exe's name or rewind's (the update to
-/// the first glean was installed as `rewind.exe`). Call once this process
-/// holds the single-instance lock, so no other glean is using them. Errors
-/// are ignored.
+/// unfinished download. Call once this process holds the single-instance
+/// lock, so no other Reverie is using them. Errors are ignored.
 ///
 /// Right after an update the previous version may take a moment to fully
 /// exit (its exe can't be deleted while it runs), so then it keeps trying
@@ -248,9 +243,7 @@ const LEGACY_EXE: &str = "rewind.exe";
 pub fn clean_up(after_update: bool) {
     let Ok(paths) = Paths::current() else { return };
     let _ = fs::remove_file(&paths.new);
-    let _ = fs::remove_file(paths.dir.join(format!("{LEGACY_EXE}.new")));
-    let mut olds: Vec<PathBuf> = vec![paths.old.clone(), paths.dir.join(format!("{LEGACY_EXE}.old"))];
-    olds.dedup();
+    let mut olds: Vec<PathBuf> = vec![paths.old.clone()];
     olds.retain(|old| match fs::remove_file(old) {
         Ok(()) => {
             log::info!("update: removed {}", old.display());
