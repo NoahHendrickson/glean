@@ -237,6 +237,17 @@ pub struct NoticeConfig {
     pub corner: String,
     /// A short chime once a clip or a recording is saved (`crate::chime`).
     pub sound: bool,
+    /// The chime's volume, a percent: 0 is silent, the default 67 plays
+    /// it as designed, 100 is 12 dB louder (`crate::chime_volume`). A
+    /// number outside 0-100 reads as the nearest end.
+    #[serde(deserialize_with = "clamped_percent")]
+    pub volume: u8,
+}
+
+/// A whole number clamped to 0-100, for a percent that is never an error
+/// for being out of range.
+fn clamped_percent<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u8, D::Error> {
+    Ok(i64::deserialize(d)?.clamp(0, 100) as u8)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -355,7 +366,7 @@ impl Default for OutputConfig {
 
 impl Default for NoticeConfig {
     fn default() -> Self {
-        Self { corner: NoticeCorner::DEFAULT.as_str().into(), sound: true }
+        Self { corner: NoticeCorner::DEFAULT.as_str().into(), sound: true, volume: crate::chime_volume::DEFAULT }
     }
 }
 
@@ -920,6 +931,29 @@ mod tests {
         assert!(!two.to_toml().contains("system_track"));
         assert_eq!(Config::from_toml(&two.to_toml()).unwrap(), two);
         assert!(Config::from_toml("[audio]\nmix_track = \"yes\"\n").is_err(), "not a bool");
+    }
+
+    #[test]
+    fn chime_volume() {
+        // Missing: the default, the chime as designed.
+        assert_eq!(Config::from_toml("[notice]\nsound = true\n").unwrap().notice.volume, 67);
+        assert_eq!(Config::default().notice.volume, crate::chime_volume::DEFAULT);
+        assert_eq!(Config::from_toml("[notice]\nvolume = 0\n").unwrap().notice.volume, 0);
+        assert_eq!(Config::from_toml("[notice]\nvolume = 100\n").unwrap().notice.volume, 100);
+        // Out of range: the nearest end, not an error.
+        assert_eq!(Config::from_toml("[notice]\nvolume = 250\n").unwrap().notice.volume, 100);
+        assert_eq!(Config::from_toml("[notice]\nvolume = -5\n").unwrap().notice.volume, 0);
+        assert_eq!(Config::from_toml("[notice]\nvolume = 99999999999\n").unwrap().notice.volume, 100);
+        assert!(Config::from_toml("[notice]\nvolume = \"loud\"\n").is_err(), "not a number");
+        assert!(Config::from_toml("[notice]\nvolume = 50.5\n").is_err(), "not a whole number");
+        // Written back like the others, and independent of `sound`.
+        let mut cfg = Config::default();
+        cfg.notice.volume = 30;
+        cfg.notice.sound = false;
+        assert!(cfg.to_toml().contains("volume = 30"));
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        // Changing it never restarts capture.
+        assert!(!Config::default().needs_capture_restart(&cfg, None));
     }
 
     #[test]
