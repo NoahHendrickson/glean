@@ -140,12 +140,13 @@ fn start() -> Result<()> {
     if after_crash {
         app.note("Reverie restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
     }
-    // glean's "Start with Windows" moves only now that Reverie is up, so a
-    // Reverie that can't start leaves glean starting at sign-in.
-    if let Some(notice) = import.finish(rename::take_over_autostart) {
-        app.note(notice.title, notice.text, notice.error);
-    }
-    let result = tray::run(app, after_update);
+    // glean's "Start with Windows" moves only once nothing can stop the
+    // start, so a Reverie that can't start leaves glean starting at sign-in.
+    let result = tray::run(app, after_update, |app| {
+        if let Some(notice) = import.finish(rename::take_over_autostart) {
+            app.note(notice.title, notice.text, notice.error);
+        }
+    });
     log::info!("Reverie stopped");
     result
 }

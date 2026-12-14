@@ -201,8 +201,10 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 /// Runs the tray until Exit. `updated` is true when this process was just
-/// installed by an update, so it says so once.
-pub fn run(app: App, updated: bool) -> Result<()> {
+/// installed by an update, so it says so once. `ready` runs once the
+/// tray's window exists, the last step that can stop the start, before the
+/// first tick shows the notes queued so far.
+pub fn run(app: App, updated: bool, ready: impl FnOnce(&App)) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = w!("reverie_tray");
@@ -224,6 +226,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
             Some(instance.into()),
             None,
         )?;
+        ready(&app);
 
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
