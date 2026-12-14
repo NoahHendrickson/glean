@@ -204,13 +204,20 @@ pub fn device_name(monitor: HMONITOR) -> Option<String> {
 /// The monitor's current refresh rate in Hz, or 0 if Windows doesn't say.
 /// Only for the log.
 fn refresh_hz(monitor: HMONITOR) -> u32 {
-    let Some(info) = monitor_info(monitor) else { return 0 };
+    display_mode(monitor).map_or(0, |(_, _, hz)| hz)
+}
+
+/// The monitor's current mode: width, height, and refresh rate in Hz (0 if
+/// Windows doesn't say). For the log and feedback reports.
+pub(super) fn display_mode(monitor: HMONITOR) -> Option<(u32, u32, u32)> {
+    let info = monitor_info(monitor)?;
     let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
     if !unsafe { EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
-        return 0;
+        return None;
     }
     // 0 and 1 mean "the hardware default".
-    if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 }
+    let hz = if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 };
+    Some((mode.dmPelsWidth, mode.dmPelsHeight, hz))
 }
 
 fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {

@@ -155,6 +155,11 @@ pub enum Kind {
         detail: Option<String>,
         mark: Mark,
     },
+    /// The feedback form's text box, drawn from the panel's state at paint
+    /// time (see `textbox.rs`).
+    TextBox {
+        placeholder: &'static str,
+    },
 }
 
 /// What a dropdown row shows in its 16 DIP column before the label.
@@ -206,7 +211,7 @@ impl Builder {
 
 // Control metrics, from Clipster's stylesheet.
 /// Height of buttons, fields and segmented controls.
-const CONTROL_H: f32 = 32.0;
+pub(super) const CONTROL_H: f32 = 32.0;
 /// Button padding plus its 1px border, each side.
 const BUTTON_INSET: f32 = 11.0;
 /// Gap between a button's dot, icon, label and key hint.
@@ -302,7 +307,7 @@ const CAPTURE_HINT: &str = "Press the new combination. Esc cancels.";
 /// Space kept between a dropdown list and its button, and the panel edge.
 const MENU_GAP: f32 = 4.0;
 
-fn button(text: &Text, label: &str, hint: Option<&str>, style: ButtonStyle, dot: Option<Color>, icon: Option<Icon>) -> (f32, Kind) {
+pub(super) fn button(text: &Text, label: &str, hint: Option<&str>, style: ButtonStyle, dot: Option<Color>, icon: Option<Icon>) -> (f32, Kind) {
     let font = if style == ButtonStyle::Link { Font::ControlMedium } else { Font::Control };
     let label_w = text.measure(label, font);
     let hint = hint.filter(|h| !h.is_empty()).map(|h| (h.to_string(), text.measure(h, Font::SmallMedium)));
@@ -386,6 +391,7 @@ impl Panel {
         };
         // Last, so they draw over everything and the list is hit first.
         self.build_dropdown_list(&mut b, text);
+        b.items.extend(self.feedback_items(text));
         self.build_tooltip(&mut b, text);
         (b.items, scroll_max, b.dropdown_rows)
     }
@@ -396,6 +402,7 @@ impl Panel {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
+            Id::Feedback => Some(vec!["Send feedback or report a bug".into()]),
             Id::UpdateLink => {
                 let mut lines = vec!["Downloads the update and restarts glean.".to_string()];
                 if let Some(first) = self.model.update.install_error_line() {
@@ -417,7 +424,7 @@ impl Panel {
     /// after keyboard navigation: below it, or above when there is no room,
     /// within the panel. None while a dropdown is open.
     fn build_tooltip(&self, b: &mut Builder, text: &Text) {
-        if self.dropdown.is_some() {
+        if self.dropdown.is_some() || self.feedback.open {
             return;
         }
         let keyboard = self.focus.filter(|_| self.focus_visible);
@@ -527,14 +534,17 @@ impl Panel {
             b.dropdown_anchor = Some(gear);
         }
         b.push(gear, Some(Id::Select(Select::Menu)), true, Kind::IconButton { icon: Icon::Settings, framed: false });
+        // Feedback and bug reports (`feedback_form.rs`).
+        let bug = Rect { x: gear.x - 4.0 - CONTROL_H, ..gear };
+        b.push(bug, Some(Id::Feedback), true, Kind::IconButton { icon: Icon::Bug, framed: false });
 
         // Once a new version is known: "Update to X.Y.Z", which installs
         // it. During a recording it is faded, with the reason after it;
         // while the update downloads, the status instead.
-        let mut right = gear.x - 2.0 * GRID;
+        let mut right = bug.x - 2.0 * GRID;
         if let Some(release) = &self.model.update.available {
             let blocked = self.install_blocked();
-            let mut x = gear.x - GRID;
+            let mut x = bug.x - GRID;
             if self.model.update.downloading {
                 let s = blocked.unwrap_or_default();
                 let sw = text.measure(&s, Font::ControlMedium) + 1.0;
@@ -1073,7 +1083,8 @@ impl Panel {
                 enabled: item.enabled,
             };
             self.paint_item(t, text, thumbs, item, state);
-            if state.focus {
+            // The text box shows focus with its own border.
+            if state.focus && !matches!(item.kind, Kind::TextBox { .. }) {
                 // A 1px ring with a 1px gap, like `outline: 1px;
                 // outline-offset: 1px`: the stroke is centred 1.5 out.
                 let (shape, radius) = match item.kind {
@@ -1320,6 +1331,10 @@ impl Panel {
                 let dx = lx + lw + MENU_DETAIL_GAP;
                 t.text(text, detail, Rect { x: dx, w: (end - dx).max(0.0), ..r }, Font::Caption, Align::Trailing, fg_detail);
             }
+            Kind::TextBox { placeholder } => {
+                let focused = self.focus == item.id;
+                self.feedback.text.paint(t, text, r, placeholder, focused, s.enabled, s.hover);
+            }
             Kind::CardButton { card, label, danger } => {
                 if !self.card_active(*card) {
                     return;
@@ -1402,13 +1417,13 @@ fn checkbox(t: &Target, r: Rect, on: bool, highlighted: bool, s: State) {
 }
 
 /// The sunken-looking (but flat) background of an input field.
-fn field_well(t: &Target, r: Rect, hover: bool) {
+pub(super) fn field_well(t: &Target, r: Rect, hover: bool) {
     t.fill_round(r, RADIUS, Color::white(if hover { 0.12 } else { 0.08 }));
 }
 
 /// The focused-field border: 1px of focus colour at 70%, and a soft 2px
 /// ring outside it (`box-shadow: 0 0 0 2px`).
-fn focus_border(t: &Target, r: Rect) {
+pub(super) fn focus_border(t: &Target, r: Rect) {
     t.stroke_round(r.outset(1.0), RADIUS + 1.0, 2.0, FOCUS.with_alpha(0.18));
     t.border(r, RADIUS, FOCUS.with_alpha(0.7));
 }

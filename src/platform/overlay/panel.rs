@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
+use crate::feedback::{Pending, Report};
 use crate::media::VideoCodec;
 use crate::rate_control::{QualityOption, RateControl};
 use crate::update::Tone;
 
+use super::feedback_form::{FeedbackForm, Part};
 use super::format::{self, Mods};
 use super::render::Text;
 use super::view::{Item, Kind};
@@ -342,6 +344,10 @@ pub enum Id {
     /// "Update to X.Y.Z" in the header, once an update is known: installs
     /// it, like the menu's updates row.
     UpdateLink,
+    /// The bug button in the header, which opens the feedback form.
+    Feedback,
+    /// A control in the feedback form (`feedback_form.rs`).
+    Form(Part),
 }
 
 impl Id {
@@ -359,6 +365,11 @@ pub enum Effect {
     Send(Action),
     PickFolder,
     Close,
+    /// Read the clipboard's text into the feedback form (`form_paste`).
+    Paste,
+    Copy(String),
+    /// Send a report on a worker thread; its outcome lands in the slot.
+    SendReport(Box<Report>, Pending),
 }
 
 pub enum Status {
@@ -423,6 +434,8 @@ pub struct Panel {
     /// When an update check last finished while the panel was open. "Up
     /// to date" shows for a few seconds after it, then goes away.
     check_finished: Option<Instant>,
+    /// The feedback form behind the bug button, kept between overlays.
+    pub feedback: FeedbackForm,
 }
 
 impl Panel {
@@ -455,6 +468,7 @@ impl Panel {
             save_at: None,
             sent: None,
             install_armed_at: None,
+            feedback: FeedbackForm::restore(),
         }
     }
 
@@ -910,6 +924,7 @@ impl Panel {
             }
             self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
         }
+        self.feedback_tick(&mut out);
         out
     }
 
@@ -918,6 +933,7 @@ impl Panel {
     /// kept only if it's valid).
     pub fn on_close(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
+        self.keep_feedback();
         self.set_capture(None, &mut out);
         self.dropdown = None;
         self.commit_length(false);
@@ -955,6 +971,7 @@ impl Panel {
     }
 
     pub fn relayout(&mut self, text: &Text) {
+        self.prepare_feedback(text);
         let (mut items, scroll_max, rows) = self.build(text);
         // The open picker's visible rows depend on where its button is; if
         // the highlight ended up outside them, scroll the list and lay out
@@ -998,6 +1015,10 @@ impl Panel {
             .rev()
             .filter(|i| i.enabled && i.rect.contains(x, y) && i.clip.is_none_or(|c| c.contains(x, y)))
             .find_map(|i| i.id);
+        // So is the feedback form, with its button.
+        if self.feedback.open {
+            return id.filter(|i| matches!(i, Id::Form(_) | Id::Feedback));
+        }
         // An open dropdown is modal: only its rows and its own button
         // respond.
         match (self.dropdown, id) {
@@ -1011,6 +1032,9 @@ impl Panel {
     /// Returns true if the hover changed and the panel needs a repaint.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = Some((x, y));
+        if self.feedback.open && self.form_mouse_move(x, y) {
+            return true;
+        }
         let hover = self.hit(x, y);
         let changed = hover != self.hover;
         self.hover = hover;
@@ -1034,6 +1058,9 @@ impl Panel {
         let mut out = Vec::new();
         self.pointer = Some((x, y));
         let id = self.hit(x, y);
+        if self.feedback.open {
+            return self.form_mouse_down(x, y, id);
+        }
         // A click outside an open picker only closes it; one on the list's
         // padding does nothing.
         if self.dropdown.is_some() && id.is_none() {
@@ -1068,6 +1095,7 @@ impl Panel {
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Vec<Effect> {
+        self.feedback.text.end_drag();
         let id = self.hit(x, y);
         let pressed = self.pressed.take();
         match id {
@@ -1078,6 +1106,9 @@ impl Panel {
 
     /// `notches` is positive when the wheel turns away from the user.
     pub fn wheel(&mut self, notches: f32) {
+        if self.feedback.open {
+            return self.feedback.text.wheel(notches);
+        }
         // While a picker is open the wheel scrolls its list, a row a notch.
         if let Some(d) = self.dropdown {
             let count = self.choices(d.select).len();
@@ -1093,6 +1124,9 @@ impl Panel {
 
     /// Returns None when the key isn't used, so `ui.rs` can pass it on.
     pub fn key_down(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.open {
+            return Some(self.form_key(vk, mods, false));
+        }
         let mut out = Vec::new();
         if let Some(field) = self.capture {
             // While listening, every key belongs to the capture: Esc
@@ -1168,6 +1202,9 @@ impl Panel {
     /// held key would otherwise toggle the checkbox over and over, or open
     /// the menu from the header and then install from it.
     pub fn key_repeat(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.open {
+            return Some(self.form_key(vk, mods, true));
+        }
         match vk {
             VK_RETURN | VK_SPACE => Some(Vec::new()),
             _ => self.key_down(vk, mods),
@@ -1188,6 +1225,10 @@ impl Panel {
 
     /// A typed character (WM_CHAR). Returns true if it was used.
     pub fn char_input(&mut self, c: char) -> bool {
+        if self.feedback.open {
+            self.form_char(c);
+            return true;
+        }
         let Some(text) = &mut self.length_edit else { return false };
         // A leading space is dropped: Space opens the field from the
         // keyboard, and its WM_CHAR arrives right after.
@@ -1203,11 +1244,22 @@ impl Panel {
         self.hover.is_some()
     }
 
+    /// The pointer is over the feedback form's text box.
+    pub fn wants_ibeam(&self) -> bool {
+        self.hover == Some(Id::Form(Part::Text))
+    }
+
     /// Start or stop listening for a hotkey, telling the app to suspend or
     /// restore its global hotkeys on the transitions only.
     fn set_capture(&mut self, capture: Option<HotkeyField>, out: &mut Vec<Effect>) {
         self.capture = capture;
-        let want = capture.is_some();
+        self.sync_hotkeys(out);
+    }
+
+    /// Suspended while a hotkey field listens or the feedback form is open,
+    /// so neither typing nor a captured combination fires a global hotkey.
+    pub(super) fn sync_hotkeys(&mut self, out: &mut Vec<Effect>) {
+        let want = self.capture.is_some() || self.feedback.open;
         if want != self.hotkeys_suspended {
             self.hotkeys_suspended = want;
             out.push(Effect::Send(Action::SuspendHotkeys(want)));
@@ -1376,6 +1428,8 @@ impl Panel {
                 self.hotkey_error = duplicate_hotkeys(self.settings());
             }
             Id::UpdateLink => self.install(&mut out),
+            Id::Feedback => self.toggle_feedback(&mut out),
+            Id::Form(part) => self.form_activate(part, &mut out),
         }
         out
     }

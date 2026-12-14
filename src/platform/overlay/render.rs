@@ -132,7 +132,7 @@ impl Text {
     }
 
     /// A one-line layout of `s` in a `w` x `h` box.
-    fn layout(&self, s: &str, font: Font, align: Align, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+    pub(super) fn layout(&self, s: &str, font: Font, align: Align, w: f32, h: f32) -> Option<IDWriteTextLayout> {
         let format = self.formats.get(&(font, align))?;
         let wide: Vec<u16> = s.encode_utf16().collect();
         let layout = unsafe { self.factory.CreateTextLayout(&wide, format, w.max(0.0), h.max(0.0)) }.ok()?;

@@ -15,7 +15,10 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::update::UpdateState;
 
+mod clipboard;
 mod dialogs;
+mod feedback_form;
+mod feedback_input;
 mod format;
 mod notice;
 mod panel;
@@ -23,6 +26,8 @@ mod render;
 mod shadow;
 #[cfg(test)]
 mod shots;
+mod textbox;
+mod textwrap;
 mod theme;
 mod thumbnails;
 mod ui;

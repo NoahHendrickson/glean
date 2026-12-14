@@ -244,14 +244,25 @@ impl Shared {
 /// Find the NVIDIA adapter (vendor 0x10DE) so NVENC is available on the
 /// device we create.
 fn nvidia_adapter() -> Result<IDXGIAdapter1> {
+    let (adapter, name) = find_nvidia()?;
+    log::info!("GPU: {name}");
+    Ok(adapter)
+}
+
+/// The NVIDIA GPU's name, as `nvidia_adapter` finds it, for feedback
+/// reports. Only lists the adapters; nothing is created on the GPU.
+pub(super) fn gpu_name() -> Option<String> {
+    find_nvidia().ok().map(|(_, name)| name)
+}
+
+fn find_nvidia() -> Result<(IDXGIAdapter1, String)> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
     let mut i = 0;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
         let desc = unsafe { adapter.GetDesc1() }?;
         if desc.VendorId == 0x10DE {
             let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
-            log::info!("GPU: {name}");
-            return Ok(adapter);
+            return Ok((adapter, name));
         }
         i += 1;
     }

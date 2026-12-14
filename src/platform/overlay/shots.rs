@@ -23,13 +23,15 @@ use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{GUID, HSTRING, Interface};
 
-use super::panel::{DeviceKind, Id, Panel, Select, Tab, VK_DOWN};
+use super::feedback_form::Part;
+use super::panel::{DeviceKind, Effect, Id, Panel, Select, Tab, VK_DOWN};
 use super::render::Renderer;
 use super::theme::{PANEL_HEIGHT, PANEL_WIDTH, Rect};
 use super::thumbnails::Thumbnails;
 use super::view::Kind;
 use super::{AudioDevices, Model, StorageInfo, test_model, test_release};
 use crate::config::Config;
+use crate::feedback::{MSG_NETWORK, Outcome, SystemInfo};
 use crate::platform::audio::AudioDevice;
 use crate::update::{CheckOutcome, Release, UpdateState};
 
@@ -115,8 +117,108 @@ fn with_update(f: impl FnOnce(&mut UpdateState)) -> Model {
     m
 }
 
+/// Opens the feedback form, with fixed system details.
+fn open_feedback(p: &mut Panel, text: &super::render::Text) {
+    p.feedback.system = Some(SystemInfo {
+        os: "Windows 11 26300.7019".into(),
+        gpu: "NVIDIA GeForce RTX 5090".into(),
+        display: Some((2560, 1440, 240)),
+    });
+    click(p, text, Id::Feedback);
+}
+
+/// Types `s` key by key; new lines with Enter.
+fn type_in(p: &mut Panel, text: &super::render::Text, s: &str) {
+    for c in s.chars() {
+        if c == '\n' {
+            p.key_down(0x0D, Default::default());
+        } else {
+            p.char_input(c);
+        }
+    }
+    p.relayout(text);
+}
+
+const BUG: &str = "Saved a clip with Alt+F10 right after a match ended, and the clip has no sound at all, \
+                   neither the game nor my microphone.\n\nWhat I expected: the last minute with both tracks, \
+                   like every other time. It happened twice tonight, both times right after alt-tabbing back \
+                   into the game.";
+
+/// Types the bug report and sends it, and finishes the send with `outcome`.
+fn sent_with(p: &mut Panel, text: &super::render::Text, outcome: Option<Outcome>) {
+    open_feedback(p, text);
+    type_in(p, text, BUG);
+    let effects = p.key_down(0x0D, super::format::Mods { ctrl: true, ..Default::default() }).unwrap_or_default();
+    if let (Some(o), Some(Effect::SendReport(_, pending))) = (outcome, effects.into_iter().next()) {
+        *pending.lock().unwrap() = Some(o);
+        p.tick();
+    }
+    p.relayout(text);
+}
+
+fn long_text(units: usize) -> String {
+    let para = "The replay buffer dropped frames during a long session, and the saved clip stutters every few seconds. ";
+    para.repeat(units / para.len() + 1)[..units].to_string()
+}
+
 fn scenes() -> Vec<(&'static str, Setup)> {
     vec![
+        ("feedback-tooltip", |p, t| hover(p, t, Id::Feedback)),
+        ("feedback-empty", |p, t| open_feedback(p, t)),
+        ("feedback-typed-bug", |p, t| {
+            open_feedback(p, t);
+            type_in(p, t, BUG);
+        }),
+        ("feedback-kind-feedback", |p, t| {
+            open_feedback(p, t);
+            click(p, t, Id::Form(Part::Feedback));
+        }),
+        ("feedback-details", |p, t| {
+            open_feedback(p, t);
+            type_in(p, t, "The clip had no sound.");
+            click(p, t, Id::Form(Part::Details));
+        }),
+        ("feedback-selection", |p, t| {
+            open_feedback(p, t);
+            type_in(p, t, BUG);
+            let shift = super::format::Mods { shift: true, ..Default::default() };
+            for _ in 0..2 {
+                p.key_down(0x26, shift);
+                p.relayout(t);
+            }
+        }),
+        ("feedback-keyboard-send", |p, t| {
+            open_feedback(p, t);
+            type_in(p, t, "The clip had no sound.");
+            for _ in 0..3 {
+                p.key_down(0x09, Default::default());
+                p.relayout(t);
+            }
+        }),
+        ("feedback-sending", |p, t| sent_with(p, t, None)),
+        ("feedback-sent", |p, t| sent_with(p, t, Some(Outcome::Sent { number: Some(123) }))),
+        ("feedback-failed", |p, t| sent_with(p, t, Some(Outcome::Failed(MSG_NETWORK.into())))),
+        ("feedback-failed-rate", |p, t| {
+            let m = crate::feedback::outcome(429, Some("text/plain"), None, b"Too Many Requests");
+            sent_with(p, t, Some(m));
+        }),
+        ("feedback-long", |p, t| {
+            open_feedback(p, t);
+            p.form_paste(&long_text(3712));
+            p.relayout(t);
+        }),
+        ("feedback-limit", |p, t| {
+            open_feedback(p, t);
+            p.form_paste(&long_text(5000));
+            p.relayout(t);
+            p.char_input('x');
+            p.relayout(t);
+        }),
+        ("feedback-update-header", |p, t| {
+            p.set_model(with_update(|u| u.available = Some(release())));
+            p.relayout(t);
+            open_feedback(p, t);
+        }),
         ("menu-autostart-off", |p, t| open_menu(p, t)),
         ("menu-autostart-on", |p, t| {
             p.model.autostart = true;

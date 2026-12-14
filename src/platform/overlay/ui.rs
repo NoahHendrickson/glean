@@ -42,7 +42,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
-    HTCLIENT, IDC_ARROW, IDC_HAND, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOW,
+    HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -54,9 +54,10 @@ use windows::core::{BOOL, PCWSTR, w};
 use super::format::Mods;
 use super::panel::{Effect, Panel};
 use super::render::{EndResult, Renderer};
+use super::textwrap::Utf16Join;
 use super::theme::{self, PANEL_HEIGHT, PANEL_WIDTH};
 use super::thumbnails::Thumbnails;
-use super::{Action, Model, dialogs};
+use super::{Action, Model, clipboard, dialogs};
 use crate::config::OverlayMonitor;
 
 const CLASS_NAME: PCWSTR = w!("glean_overlay");
@@ -130,6 +131,7 @@ impl Overlay {
                 close_after_modal: Cell::new(false),
                 was_active: Cell::new(false),
                 tracking_mouse: Cell::new(false),
+                utf16: RefCell::new(Utf16Join::default()),
             });
             if window_dpi != dpi {
                 if let Ok(mut r) = shared.renderer.try_borrow_mut() {
@@ -300,6 +302,8 @@ struct Shared {
     /// `SetForegroundWindow` doesn't make the panel vanish.
     was_active: Cell<bool>,
     tracking_mouse: Cell<bool>,
+    /// A character outside the BMP arrives as two `WM_CHAR`s.
+    utf16: RefCell<Utf16Join>,
 }
 
 impl Shared {
@@ -389,6 +393,9 @@ impl Shared {
                 }
                 Effect::PickFolder => self.pick_folder(),
                 Effect::Close => self.close(),
+                Effect::Paste => self.paste(),
+                Effect::Copy(s) => clipboard::set_text(self.hwnd.get(), &s),
+                Effect::SendReport(report, pending) => crate::platform::feedback::spawn(*report, pending),
             }
         }
         // Reflect the action at once (a paused replay, a new recording)
@@ -396,6 +403,19 @@ impl Shared {
         if sent && !self.hwnd.get().is_invalid() {
             self.refresh_model();
         }
+    }
+
+    fn paste(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_invalid() {
+            return;
+        }
+        if let Some(s) = clipboard::get_text(hwnd)
+            && let Ok(mut p) = self.panel.try_borrow_mut()
+        {
+            p.form_paste(&s);
+        }
+        self.relayout();
     }
 
     fn pick_folder(&self) {
@@ -590,9 +610,16 @@ impl Shared {
                 LRESULT(0)
             }
             WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
-                let hand = self.panel.try_borrow().map(|p| p.wants_hand_cursor()).unwrap_or(false);
+                let (hand, ibeam) = self.panel.try_borrow().map(|p| (p.wants_hand_cursor(), p.wants_ibeam())).unwrap_or_default();
+                let shape = if ibeam {
+                    IDC_IBEAM
+                } else if hand {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
                 unsafe {
-                    if let Ok(cursor) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                    if let Ok(cursor) = LoadCursorW(None, shape) {
                         SetCursor(Some(cursor));
                     }
                 }
@@ -627,7 +654,8 @@ impl Shared {
                 LRESULT(0)
             }
             WM_CHAR => {
-                if let Some(c) = char::from_u32(wparam.0 as u32) {
+                let c = self.utf16.try_borrow_mut().ok().and_then(|mut j| j.push(wparam.0 as u16));
+                if let Some(c) = c {
                     let used = self.panel.try_borrow_mut().map(|mut p| p.char_input(c)).unwrap_or(false);
                     if used {
                         self.relayout();
