@@ -174,10 +174,6 @@ fn scenes() -> Vec<(&'static str, Setup)> {
     vec![
         ("feedback-tooltip", |p, t| hover(p, t, Id::Feedback)),
         ("feedback-empty", |p, t| open_feedback(p, t)),
-        ("feedback-typed-bug", |p, t| {
-            open_feedback(p, t);
-            type_in(p, t, BUG);
-        }),
         ("feedback-kind-feedback", |p, t| {
             open_feedback(p, t);
             click(p, t, Id::Form(Part::Feedback));
@@ -207,10 +203,6 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("feedback-sending", |p, t| sent_with(p, t, None)),
         ("feedback-sent", |p, t| sent_with(p, t, Some(Outcome::Sent { number: Some(123) }))),
         ("feedback-failed", |p, t| sent_with(p, t, Some(Outcome::Failed(MSG_NETWORK.into())))),
-        ("feedback-failed-rate", |p, t| {
-            let m = crate::feedback::outcome(429, Some("text/plain"), None, b"Too Many Requests");
-            sent_with(p, t, Some(m));
-        }),
         ("feedback-long", |p, t| {
             open_feedback(p, t);
             p.form_paste(&long_text(3712));

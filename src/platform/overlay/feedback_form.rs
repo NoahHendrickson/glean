@@ -64,7 +64,7 @@ fn count_line(units: usize) -> String {
 }
 
 /// The form's controls. Tab moves through them in the order the form lays
-/// them out (`form_items`), which reads left to right, top to bottom.
+/// them out (`build_feedback`), which reads left to right, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Bug,
