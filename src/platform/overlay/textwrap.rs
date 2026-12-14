@@ -28,6 +28,11 @@ impl Measure for Measured<'_> {
     }
 }
 
+/// `s` wrapped to `w` in `font`, one string a line.
+pub fn lines(text: &Text, s: &str, font: Font, w: f32) -> Vec<String> {
+    wrap(&Measured(text, font), s, w).into_iter().map(|(a, b)| s[a..b].trim_end().to_string()).collect()
+}
+
 /// Wraps one paragraph (no new lines) to `width`: lines break after a run
 /// of spaces, which hang past the edge, and a word longer than a line is
 /// broken where it reaches the edge. Returns byte ranges; an empty

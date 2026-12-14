@@ -168,11 +168,6 @@ impl FeedbackForm {
     }
 }
 
-/// `s` wrapped to `w`, one string a line.
-fn wrapped(text: &Text, s: &str, font: Font, w: f32) -> Vec<String> {
-    textwrap::wrap(&Measured(text, font), s, w).into_iter().map(|(a, b)| s[a..b].trim_end().to_string()).collect()
-}
-
 /// "3,712".
 fn thousands(n: usize) -> String {
     let s = n.to_string();
@@ -332,7 +327,7 @@ impl Panel {
     pub(super) fn form_chrome(&self, text: &Text) -> (f32, f32) {
         let f = &self.feedback;
         let inner_w = self.form_rect_w() - 2.0 * INSET;
-        let lines = |s: &str, w: f32| wrapped(text, s, Font::Caption, w).len() as f32 * LINE;
+        let lines = |s: &str, w: f32| textwrap::lines(text, s, Font::Caption, w).len() as f32 * LINE;
         // The title row, the text box's padding and the buttons.
         let fixed = INSET + CONTROL_H + TITLE_GAP + 2.0 * textbox::INSET_Y + CONTROL_H + INSET;
         if f.sent() {
@@ -405,7 +400,7 @@ impl Panel {
             if clipped {
                 b.scrolled(view, f.body_scroll);
             }
-            for line in wrapped(text, INFO, Font::Caption, inner_w) {
+            for line in textwrap::lines(text, INFO, Font::Caption, inner_w) {
                 b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, TEXT_SECONDARY);
                 y += LINE;
             }
@@ -420,7 +415,7 @@ impl Panel {
                 for (name, value) in app.rows() {
                     b.label(Rect::new(left, y, DETAIL_LABEL_W, LINE), name, Font::Caption, Align::Leading, TEXT_TERTIARY);
                     let vx = left + DETAIL_LABEL_W;
-                    for line in wrapped(text, value, Font::Caption, inner_w - DETAIL_LABEL_W) {
+                    for line in textwrap::lines(text, value, Font::Caption, inner_w - DETAIL_LABEL_W) {
                         b.label(Rect::new(vx, y, inner_w - DETAIL_LABEL_W, LINE), line, Font::Caption, Align::Leading, TEXT);
                         y += LINE;
                     }
@@ -428,7 +423,7 @@ impl Panel {
             }
             if let Some((m, color)) = phase_note(f.phase()) {
                 y += MSG_GAP;
-                for line in wrapped(text, &m, Font::Caption, inner_w) {
+                for line in textwrap::lines(text, &m, Font::Caption, inner_w) {
                     b.label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, color);
                     y += LINE;
                 }

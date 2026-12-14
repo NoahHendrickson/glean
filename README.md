@@ -214,7 +214,7 @@ The panel's icons are from the free [Hugeicons](https://hugeicons.com) set (Stro
 
 The chimes in `assets/chimes/` were made for Reverie and are embedded in the .exe (about 450 KB). `assets/chimes/make_chimes.py` makes them again, byte for byte.
 
-The logo is Reverie's: a mark (`Icon::Logo` in `src/icons.rs`, 95 x 50) and the word "Reverie" as outlines (`Icon::Wordmark`, 297 x 52), both exported from the design as SVG paths. The tray icon uses the mark; the panel's header shows the mark beside the wordmark in white, at the design's proportions. The mark's path also generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/reverie.ico` for Windows, the mark centred at full width in a square. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `reverie.exe`. Both files use the panel's blue accent, `#195EC5`, on a transparent background.
+The logo is Reverie's: a mark (`Icon::Logo` in `src/icons.rs`, 95 x 50) and the word "Reverie" as outlines (`Icon::Wordmark`, 297 x 52), both exported from the design as SVG paths. The tray icon uses the mark; the panel's header shows the mark beside a smaller wordmark, both in white. The mark's path also generates [assets/logo.svg](assets/logo.svg) for the project icon and `assets/reverie.ico` for Windows, the mark centred at full width in a square. The Windows build embeds all six sizes (16, 24, 32, 48, 64 and 256 pixels) in `reverie.exe`. Both files use the panel's blue accent, `#195EC5`, on a transparent background.
 
 After changing the logo, regenerate both files on any OS and commit them with the change. `cargo test` checks that they're up to date.
 
