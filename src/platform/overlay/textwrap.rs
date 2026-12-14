@@ -44,15 +44,17 @@ pub fn wrap(m: &dyn Measure, p: &str, width: f32) -> Vec<(usize, usize)> {
     breaks.push(p.len());
     let mut start = 0;
     while start < p.len() || out.is_empty() {
-        if m.width(&p[start..]) <= width {
-            out.push((start, p.len()));
-            break;
-        }
         let candidates: Vec<usize> = breaks.iter().copied().filter(|&b| b > start).collect();
         // The furthest break whose line fits (widths only grow).
         let fits = |&b: &usize| m.width(p[start..b].trim_end()) <= width;
         let n = candidates.partition_point(fits);
-        let end = if n > 0 {
+        // The rest is the last line if it fits. Measured whole (its trailing
+        // spaces in the layout) only when every break but the end fits:
+        // before that, the rest is wider than a line that already isn't.
+        let rest_fits = n == candidates.len() || (n + 1 == candidates.len() && m.width(&p[start..]) <= width);
+        let end = if rest_fits {
+            p.len()
+        } else if n > 0 {
             candidates[n - 1]
         } else {
             // The first word alone is too wide: as many characters as fit,
@@ -128,6 +130,43 @@ pub(super) mod tests {
         assert_eq!(lines("aaaaaaaaaa     bbb", 100.0), ["aaaaaaaaaa     ", "bbb"]);
         // Narrower than one character still makes progress.
         assert_eq!(lines("abc", 1.0), ["a", "b", "c"]);
+    }
+
+    /// Mono, keeping what it measured; a string ending in spaces measures
+    /// `kern` narrower, as a kerning pair with the space can.
+    struct Logged {
+        kern: f32,
+        seen: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Measure for Logged {
+        fn width(&self, s: &str) -> f32 {
+            self.seen.borrow_mut().push(s.to_string());
+            let kern = if s.ends_with(' ') && !s.trim_end().is_empty() { self.kern } else { 0.0 };
+            Mono.width(s) - kern
+        }
+        fn stops(&self, s: &str) -> Vec<f32> {
+            Mono.stops(s)
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_paragraph_is_measured_whole_only_for_its_last_line() {
+        let m = Logged { kern: 0.0, seen: Default::default() };
+        // About 3,900 characters, each word once.
+        let p: String = (0..800).map(|i| format!("w{i} ")).collect();
+        let lines = wrap(&m, &p, 402.0);
+        assert!(p.len() > 3700 && lines.len() > 90);
+        // Not one layout of the rest of the paragraph per line: none longer
+        // than two lines (40 characters each here) runs to its end.
+        let whole = m.seen.borrow().iter().filter(|s| s.len() > 80 && p.trim_end().ends_with(s.trim_end())).count();
+        assert_eq!(whole, 0);
+        // A last line that fits only with its trailing space in the layout
+        // still fits, as it did when every line measured the whole rest.
+        let m = Logged { kern: 0.25, seen: Default::default() };
+        let p = "aaaaaaaaaa bbbbbbbbbb ";
+        assert_eq!(wrap(&m, p, 209.9), [(0, p.len())]);
+        assert_eq!(wrap(&Mono, p, 209.9), [(0, 11), (11, p.len())]);
     }
 
     #[test]
