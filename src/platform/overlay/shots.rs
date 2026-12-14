@@ -4,7 +4,7 @@
 //! writes PNGs. No window, capture or encoder, and no GPU.
 //!
 //! ```text
-//! GLEAN_UI_SHOTS=C:\some\folder cargo test --lib overlay_screenshots -- --ignored
+//! REVERIE_UI_SHOTS=C:\some\folder cargo test --lib overlay_screenshots -- --ignored
 //! ```
 //!
 //! Each scene is written at 100% and 150% scaling (`<scene>@100.png`,
@@ -267,7 +267,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("menu-install-error", |p, t| {
             p.set_model(with_update(|u| {
                 u.available = Some(release());
-                u.install_error = Some("glean's folder can't be written to".into());
+                u.install_error = Some("Reverie's folder can't be written to".into());
             }));
             p.relayout(t);
             open_menu(p, t);
@@ -321,7 +321,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("header-install-error-hover", |p, t| {
             p.set_model(with_update(|u| {
                 u.available = Some(release());
-                u.install_error = Some("glean's folder can't be written to".into());
+                u.install_error = Some("Reverie's folder can't be written to".into());
             }));
             p.relayout(t);
             hover(p, t, Id::UpdateLink);
@@ -371,7 +371,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.model.settings.video.max_mbps = Some(200);
             p.relayout(t);
         }),
-        // A number set in glean.toml (or kept from 0.4.6) is listed in
+        // A number set in reverie.toml (or kept from 0.4.6) is listed in
         // order while it is the one in use.
         ("settings-max-hand-set-open", |p, t| {
             p.tab = Tab::Settings;
@@ -479,9 +479,9 @@ fn greys(bitmap: &IWICBitmap, (x0, y0): (u32, u32), (x1, y1): (u32, u32)) -> Vec
 }
 
 #[test]
-#[ignore = "writes PNGs; run by name with GLEAN_UI_SHOTS set"]
+#[ignore = "writes PNGs; run by name with REVERIE_UI_SHOTS set"]
 fn overlay_screenshots() {
-    let dir = PathBuf::from(std::env::var_os("GLEAN_UI_SHOTS").expect("set GLEAN_UI_SHOTS to the folder for the PNGs"));
+    let dir = PathBuf::from(std::env::var_os("REVERIE_UI_SHOTS").expect("set REVERIE_UI_SHOTS to the folder for the PNGs"));
     std::fs::create_dir_all(&dir).unwrap();
     super::ensure_com();
     let wic: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();

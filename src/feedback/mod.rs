@@ -48,7 +48,7 @@ pub const COUNTER_FROM: usize = MAX_TEXT - 400;
 
 /// A generic User-Agent with nothing about the user or the PC in it.
 pub fn user_agent() -> String {
-    format!("glean-feedback/{CURRENT_VERSION}")
+    format!("reverie-feedback/{CURRENT_VERSION}")
 }
 
 #[cfg(test)]
@@ -58,6 +58,6 @@ mod tests {
     #[test]
     fn user_agent_is_generic() {
         let ua = user_agent();
-        assert!(ua.ends_with(CURRENT_VERSION) && !ua.contains(' '), "{ua}");
+        assert!(ua.starts_with("reverie-feedback/") && ua.ends_with(CURRENT_VERSION) && !ua.contains(' '), "{ua}");
     }
 }

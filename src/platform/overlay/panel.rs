@@ -198,7 +198,7 @@ const CODEC_CHOICES: [(VideoCodec, &str, &str); 2] = [
     (VideoCodec::Hevc, "HEVC", "plays almost everywhere"),
 ];
 /// The quality options. Anything else (another level, or flat or peak set
-/// in glean.toml) shows as `CUSTOM_QUALITY` and is left alone until one of
+/// in reverie.toml) shows as `CUSTOM_QUALITY` and is left alone until one of
 /// these is picked.
 const QUALITY_CHOICES: [(QualityOption, &str, &str); 2] = [
     (QualityOption::High, "High", "clean in fast action, smaller files"),
@@ -556,7 +556,7 @@ impl Panel {
     }
 
     /// An update is known and can be installed now: none is being checked
-    /// for or downloaded, and no recording is running (glean never
+    /// for or downloaded, and no recording is running (Reverie never
     /// updates during one).
     fn can_install(model: &Model) -> bool {
         model.update.available.is_some() && !model.update.busy() && model.recording.is_none()
@@ -618,7 +618,7 @@ impl Panel {
             MenuItem::Updates => match Self::updates_row(&self.model) {
                 // In place of "Check for updates".
                 UpdatesRow::Install(release) => Choice {
-                    detail: Some(self.install_blocked().unwrap_or_else(|| "restarts glean".into())),
+                    detail: Some(self.install_blocked().unwrap_or_else(|| "restarts Reverie".into())),
                     enabled: Self::can_install(&self.model),
                     ..Choice::new(format!("Update to {}", release.version))
                 },
@@ -626,7 +626,7 @@ impl Panel {
                 UpdatesRow::Check => Choice {
                     detail: Some(match self.update_status() {
                         Some((s, _)) => s,
-                        None => format!("glean {}", crate::update::CURRENT_VERSION),
+                        None => format!("Reverie {}", crate::update::CURRENT_VERSION),
                     }),
                     enabled: !self.model.update.busy(),
                     ..Choice::new("Check for updates")
@@ -1248,7 +1248,7 @@ impl Panel {
             }
             // From the keyboard, the header's "Update to X.Y.Z" opens the
             // menu on the updates row rather than installing: an install
-            // restarts glean, so a stray key must not start one.
+            // restarts Reverie, so a stray key must not start one.
             VK_RETURN | VK_SPACE if self.focus == Some(Id::UpdateLink) => {
                 self.focus_visible = true;
                 self.open_dropdown_at(Select::Menu, MenuItem::Updates.index());
@@ -1853,7 +1853,7 @@ mod tests {
         assert_eq!(p.choices(Select::Menu).len(), 3);
         assert_eq!(menu_row(&p, 0).0, "Start with Windows");
         assert_eq!(menu_row(&p, 1).0, "Change clips folder\u{2026}");
-        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), format!("glean {}", crate::update::CURRENT_VERSION), true));
+        assert_eq!(menu_row(&p, 2), ("Check for updates".into(), format!("Reverie {}", crate::update::CURRENT_VERSION), true));
         // A checkbox, not a chosen value; the divider follows it.
         assert_eq!(p.chosen(Select::Menu), None);
         assert_eq!(p.choices(Select::Menu).iter().map(|c| (c.checkbox, c.divider_after)).collect::<Vec<_>>(), [(Some(false), true), (None, false), (None, false)]);
@@ -1895,7 +1895,7 @@ mod tests {
         p.set_model(m.clone());
         assert!(p.dropdown.is_some());
         assert_eq!(p.choices(Select::Menu).len(), 3);
-        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "restarts glean".into(), true));
+        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "restarts Reverie".into(), true));
 
         // During a recording, and while it downloads: faded, with why.
         m.recording = Some(Duration::from_secs(5));
@@ -1926,7 +1926,7 @@ mod tests {
         p.install_armed_at = None;
         m.update.finish_check(Ok(Some(release("9.9.9"))));
         p.set_model(m.clone());
-        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "restarts glean".into(), true));
+        assert_eq!(menu_row(&p, 2), ("Update to 9.9.9".into(), "restarts Reverie".into(), true));
         assert!(!installs(&p.activate(Id::Choice(Select::Menu, 2))));
         p.install_armed_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(installs(&p.activate(Id::Choice(Select::Menu, 2))));
@@ -2069,7 +2069,7 @@ mod tests {
         let header = p.items.iter().find(|i| i.id == Some(Id::UpdateLink)).expect("the header button");
         assert!(header.enabled);
         assert!(matches!(&header.kind, Kind::Button { label, .. } if label == "Update to 9.9.9"));
-        assert_eq!(p.tooltip(Id::UpdateLink).unwrap()[0], "Downloads the update and restarts glean.");
+        assert_eq!(p.tooltip(Id::UpdateLink).unwrap()[0], "Downloads the update and restarts Reverie.");
         let out = p.activate(Id::UpdateLink);
         assert!(installs(&out));
         assert!(p.dropdown.is_none(), "it opened the menu");

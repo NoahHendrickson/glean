@@ -1,7 +1,7 @@
-# glean's benchmark
+# Reverie's benchmark
 
 A release check that runs on its own. Instead of recording a game by hand
-after every change, one command has glean record a scene the benchmark
+after every change, one command has Reverie record a scene the benchmark
 draws itself, then measures what came out: picture quality against the
 exact frames that were on screen, smoothness, sound sync, whether clips
 start and end where they should, and what recording costs.
@@ -10,13 +10,13 @@ start and end where they should, and what recording costs.
 node bench/bench.cjs run
 ```
 
-That measures the glean that is running, compares it with the stored
+That measures the Reverie that is running, compares it with the stored
 baseline for this PC (`bench/baselines/<pc name>.json`) and writes a report.
 It takes about 90 seconds of screen time, then about two minutes of
 scoring in the background. To measure a build that isn't installed:
 
 ```
-node bench/bench.cjs run --glean target\release\glean.exe --label my-change
+node bench/bench.cjs run --reverie target\release\reverie.exe --label my-change
 ```
 
 The exit code is 0 when nothing got worse, 1 for a regression or a broken
@@ -28,7 +28,7 @@ No command holds the screen for longer than one pass, about 90 seconds.
 
 ## What you need
 
-- The Windows PC glean ships for: an NVIDIA GPU and a 2560x1440 display at
+- The Windows PC Reverie ships for: an NVIDIA GPU and a 2560x1440 display at
   240 Hz as the main display.
 - Node 20 or newer, and `ffmpeg` and `ffprobe` on PATH, built with libvmaf
   (and libsvtav1 for the self-test). The full builds from gyan.dev have both.
@@ -39,28 +39,31 @@ No command holds the screen for longer than one pass, about 90 seconds.
 ## What a run does to the PC
 
 - It **takes over the main display** with a full-screen moving scene, twice:
-  28 seconds with nothing recording, then 46 seconds with glean recording
+  28 seconds with nothing recording, then 46 seconds with Reverie recording
   (31 seconds, once, with `--replay-only`).
   It plays a **quiet click once a second** on the default sound output; that
   click is how sound-to-picture delay is measured. Press Q or Esc to stop
   it; the benchmark then stops and puts everything back.
-- It **closes the glean that is running** and starts it again afterwards,
+- It **closes the Reverie that is running** and starts it again afterwards,
   checks that it stayed running, and says so loudly if it did not.
-  That glean's unsaved replay buffer is lost; clips already saved are not
-  touched. It refuses to start while glean is recording.
-- The glean being measured runs on **settings and files of its own**
+  That Reverie's unsaved replay buffer is lost; clips already saved are not
+  touched. It refuses to start while Reverie is recording.
+- It **refuses to start while glean is running** (Reverie's name before
+  0.5.0): glean holds the lock Reverie takes, so the Reverie under test
+  would not start. Quit glean first.
+- The Reverie being measured runs on **settings and files of its own**
   inside the result folder (AV1, 120 fps, 150 Mbps, 20 s replay on the SSD),
   so your settings, log and clips folder are never read or changed. This
-  works by starting glean with `APPDATA` and `LOCALAPPDATA` pointing at the
-  result folder; glean itself has no benchmark mode.
+  works by starting Reverie with `APPDATA` and `LOCALAPPDATA` pointing at the
+  result folder; Reverie itself has no benchmark mode.
 - If **NVIDIA Instant Replay** is on, the benchmark stops, because a second
-  recorder would be measured along with glean. `--pause-nvidia` switches it
+  recorder would be measured along with Reverie. `--pause-nvidia` switches it
   off for the run and back on afterwards.
 - It **won't start while the PC is in use**: keyboard or mouse input in the
   last two minutes, a full-screen window in front, or anything else using
   the GPU. `--force` overrides that.
 - It **stops if another program starts encoding video** on the GPU during a
-  run (an ffmpeg job, another recorder, glean's own hardware tests), and
+  run (an ffmpeg job, another recorder, Reverie's own hardware tests), and
   names the program. Two encoders share one chip, so the numbers would not
   be the recorder's own.
 
@@ -104,7 +107,7 @@ Every metric is named `<scenario>.<group>.<name>`, for example
 | `replay` | The saved replay as a file | Decodes without errors, length, how much of the newest footage is missing at the end, sound end against picture end. |
 | `recording` | A recording started and stopped at known frames | Decodes, first frame after the start command, footage missing before the stop command, length error, delay, unique frames. |
 | `cost` | 20 s with only the replay buffer running | GPU use and power over recording off, NVENC use, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, the source's own frame rate, 1% low and late frames against recording off, the seconds in which the source missed its rate, and how many encoder sessions were open. |
-| `health` | glean's own log | Errors and warnings (a pipeline restart is an error, a lost audio capture a warning). glean's own counters (tick skips, late ticks) are written once a minute, so they appear only in a log that covers a minute or more, which a pass does not. |
+| `health` | Reverie's own log | Errors and warnings (a pipeline restart is an error, a lost audio capture a warning). Reverie's own counters (tick skips, late ticks) are written once a minute, so they appear only in a log that covers a minute or more, which a pass does not. |
 | `off` | The run with nothing recording | For reference; never judged. |
 
 `lib/metrics.cjs` lists every metric with its unit, which direction is
@@ -137,17 +140,17 @@ settings apart.
 - **The source** (`source/Play.cs`) draws it full screen with exact
   GPU copies (no scaling, no blending), so what is on screen is bit for bit
   what the analysis rebuilds as the reference. It writes down the moment
-  every frame was shown and sends glean its tray commands (save, start and
+  every frame was shown and sends Reverie its tray commands (save, start and
   stop recording) at fixed frames.
 - **The top 48 rows** of every frame carry its number, the scene frame it
   shows and the sound clock, as black and white blocks with a checksum. The
   analysis reads them back from the recording, which is how it knows, for
   every recorded frame, which source frame it is and when it was shown.
 - **The recorder** under test sits behind one small interface
-  (`lib/recorders.cjs`): glean, NVIDIA Instant Replay, or nothing. The run
-  itself (`lib/run.cjs`) is the same path for all three. glean's log is the
-  only way to know what glean did; every pattern read from it is in
-  `lib/gleanlog.cjs`.
+  (`lib/recorders.cjs`): Reverie, NVIDIA Instant Replay, or nothing. The run
+  itself (`lib/run.cjs`) is the same path for all three. Reverie's log is the
+  only way to know what Reverie did; every pattern read from it is in
+  `lib/reverielog.cjs`.
 - **Scoring** (`lib/analyze.cjs`, `measure.cjs`, `quality.cjs`) needs only
   the run folder, not the GPU. It runs after the PC has been handed back.
 
@@ -165,7 +168,7 @@ and how far the passes disagreed. A later run is judged against it:
 - **hard limits** hold whatever the baseline says: every clip that was
   asked for must exist and decode, sound must stay within 80 ms of picture,
   a replay may miss at most 500 ms at its end, a recording 250 ms at its
-  start and 400 ms at its end, no frame out of order, no error in glean's
+  start and 400 ms at its end, no frame out of order, no error in Reverie's
   log (a pipeline restart is one), exactly one encoder session open, and the source
   off its frame rate in at most 3 of the 20 measured seconds.
 
@@ -220,7 +223,7 @@ after another on 2026-12-13, are the baseline in
 Quality and cost repeat closely: a change of a quarter of a decibel or a
 point and a half of GPU is visible. **Smoothness does not repeat**, and
 that is glean 0.4.3, not the measuring: the three replays held 13, 33 and
-130 repeated frames out of about 2,475. glean's log shows why. Recording a
+130 repeated frames out of about 2,475. Reverie's log shows why. Recording a
 source locked to 240 Hz at 120 fps, its capture clock drifts into step with
 the frames' arrival, and it logs "ticks lined up with frame arrivals;
 moving them half a frame" once, twice and three times in the three passes;
@@ -242,17 +245,17 @@ replay:
   which is the number to hold against a ceiling;
 - the bit rate and the quality **of each stretch** (`easy.*`, `hard.*`).
 
-Any setting in glean.toml can be set for the glean under test:
+Any setting in reverie.toml can be set for the Reverie under test:
 
 ```
-node bench/bench.cjs run --glean <glean.exe> --replay-only --label flat-150
-node bench/bench.cjs run --glean <glean.exe> --replay-only --label flat-300 --bitrate 300
-node bench/bench.cjs run --glean <glean.exe> --replay-only --label quality-25 --bitrate 300 --set video.rate_control=quality --set video.quality=25
+node bench/bench.cjs run --reverie <reverie.exe> --replay-only --label flat-150
+node bench/bench.cjs run --reverie <reverie.exe> --replay-only --label flat-300 --bitrate 300
+node bench/bench.cjs run --reverie <reverie.exe> --replay-only --label quality-25 --bitrate 300 --set video.rate_control=quality --set video.quality=25
 node bench/bench.cjs table bench\results\<flat-150> bench\results\<flat-300> bench\results\<quality-25>
 ```
 
 - `--bitrate` and `--set <table>.<key>=<value>` go into the settings file
-  the glean under test starts on, and into the result, so two results on
+  the Reverie under test starts on, and into the result, so two results on
   different settings are never judged against each other.
 - `--bitrate` is written as `video.bitrate_mbps`, the key every release up
   to 0.4.6 reads. Later builds read it as a fixed maximum, except 120, the
@@ -267,14 +270,14 @@ node bench/bench.cjs table bench\results\<flat-150> bench\results\<flat-300> ben
   baseline (give `--baseline <file>` to compare it with one of its own).
 - `table` prints the runs side by side with their second-by-second bit
   rates.
-- If the glean under test does not know a setting, the run **stops** and
-  quotes glean's own complaint. glean would otherwise set the file aside
+- If the Reverie under test does not know a setting, the run **stops** and
+  quotes Reverie's own complaint. Reverie would otherwise set the file aside
   and record on its defaults, and the result would describe the wrong
-  thing. The run also stops if glean's log shows a different frame rate,
+  thing. The run also stops if Reverie's log shows a different frame rate,
   bit rate or codec than was asked for.
 
 What the scene shows, from the GPU's AV1 encoder driven through ffmpeg with
-settings like glean's (not glean itself, and not a live run; one loop of
+settings like Reverie's (not Reverie itself, and not a live run; one loop of
 the scene, 2026-12-12):
 
 | Encoder setting | Easy: Mbps | Easy: PSNR | Hard: Mbps | Hard: PSNR | Busiest second |
@@ -292,7 +295,7 @@ is the difference the comparison needs to show.
 
 | | Where | What it covers |
 |---|---|---|
-| `node bench/bench.cjs selftest --pipeline` | CI (`.github/workflows/checks.yml`) and any PC; no GPU | The measuring itself, and glean's replay ring and MP4 writers. |
+| `node bench/bench.cjs selftest --pipeline` | CI (`.github/workflows/checks.yml`) and any PC; no GPU | The measuring itself, and Reverie's replay ring and MP4 writers. |
 | `node bench/bench.cjs run` | The PC with the NVIDIA GPU and the 240 Hz display | Everything real: capture, pacing, NVENC quality, sound sync, cost. |
 
 The self-test encodes the scene in software (libsvtav1 and AAC) into clips
@@ -301,7 +304,7 @@ clean clip measures clean, one repeated and one skipped frame are counted
 as one and one, 80 ms of sound delay is measured as 80 ms, a blurrier
 encode scores lower in every quality metric and is flagged as a
 regression, and a clip that was never saved fails the pass. With
-`--pipeline` the clean stream then goes through glean's own
+`--pipeline` the clean stream then goes through Reverie's own
 replay ring and both MP4 writers (`tests/bench_pipeline.rs`), and the files
 they write are held to the same checks: every frame present and in order,
 timestamps exact, sound in step, nothing missing at the start, the picture
@@ -328,9 +331,9 @@ The NVIDIA app's overlay has to be on (Settings > Features in the NVIDIA
 app); the run stops before it changes anything if it is not. With the
 overlay on, the NVIDIA app shows a "Press Alt+P" notice over the top right
 of the scene for the first seconds of every run. Instant Replay leaves the
-notice out of its own clip, but glean records the screen as it is, so a
-glean pass run with the overlay on scores lower on the static text and the
-hard stretch than one run with it off. Compare glean's quality from passes
+notice out of its own clip, but Reverie records the screen as it is, so a
+Reverie pass run with the overlay on scores lower on the static text and the
+hard stretch than one run with it off. Compare Reverie's quality from passes
 with the overlay off, or with that notice turned off in the NVIDIA app.
 
 ## Other commands
@@ -345,7 +348,7 @@ node bench/bench.cjs table <result folders>  # results side by side
 Results go to `bench/results/<time>-<label>/` (not committed): `report.md`
 to read, `result.json` with every number and per-clip details,
 `verdict.json` with the judgement, and one folder per run with what the
-source logged, the resource samples and glean's log. Clips are deleted
+source logged, the resource samples and Reverie's log. Clips are deleted
 after scoring unless `--keep-clips` is given or the pass couldn't be
 trusted. Kept clips have the microphone on their second sound track.
 
@@ -356,7 +359,11 @@ trusted. Kept clips have the microphone on their second sound track.
   offline: `--suite pace120`, `--recorder
   nvidia`, and `--set` against a build that has rate-control settings.
   Expect the first run of each to need a look.
-- **The baseline is of glean 0.4.3, which holds a flat bit rate.** glean
+- **The baseline was taken before the rename** and names its recorder
+  `glean`, which the comparison reads as `reverie`. The scene still says
+  "GLEAN BENCH": it is pinned by its hash, and a new picture would not
+  compare with the baseline.
+- **The baseline is of glean 0.4.3, which holds a flat bit rate.** Reverie
   after 0.4.3 picks its bit rate by quality unless its settings say
   otherwise, and the benchmark's settings don't say, so that the default
   is what gets measured. The first pass of such a build is still compared
@@ -371,7 +378,7 @@ trusted. Kept clips have the microphone on their second sound track.
   another path than a game's does. On 2026-12-13 this happened to nine of
   ten `--replay-only` passes started from one session, and to none of
   nine started from another the same night, two of those with the same
-  build of glean.
+  build of Reverie.
   Windows decides by which program asks and by how recently the PC was
   used (within 200 seconds, by default, it tends to refuse). The scene now
   asks in the way Windows honours more often (`source/Foreground.cs`), and
@@ -383,13 +390,13 @@ trusted. Kept clips have the microphone on their second sound track.
   has not been tested, so it is thrown out.
 
 - The benchmark records the desktop compositor's view of a full-screen
-  window, as glean does for a borderless game. It does not reproduce a
+  window, as Reverie does for a borderless game. It does not reproduce a
   game's CPU load, its own audio mix, or anti-cheat.
 - Cost numbers depend on the GPU load in `lib/run.cjs`, chosen on this PC.
   On a different GPU, choose a load that sits near a third of the card and
   take a new baseline.
 - One GPU, one encoder: two things recording or encoding at once measure
-  each other. That includes another checkout running glean's hardware
+  each other. That includes another checkout running Reverie's hardware
   tests (`cargo test hardware_`). The benchmark stops and names the
   program, but it is quicker not to start them together.
 - Sound delay includes the sound device's own output delay, which the

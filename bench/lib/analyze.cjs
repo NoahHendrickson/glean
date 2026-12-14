@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const clip = require('./clip.cjs');
 const compare = require('./compare.cjs');
-const gleanlog = require('./gleanlog.cjs');
+const reverielog = require('./reverielog.cjs');
 const measure = require('./measure.cjs');
 const quality = require('./quality.cjs');
 const scene = require('./scene.cjs');
@@ -117,9 +117,10 @@ async function analyzeRun(runDir, sceneData) {
         details.recording = { info: recording.info, smooth: recording.smooth, sync: recording.sync, decodeErrors: recording.decodeErrors };
     }
 
-    const logFile = path.join(runDir, 'glean.log');
-    if (fs.existsSync(logFile)) {
-        const log = gleanlog.read(logFile);
+    // A pass captured before the rename to Reverie has glean.log.
+    const logFile = ['reverie.log', 'glean.log'].map(name => path.join(runDir, name)).find(file => fs.existsSync(file));
+    if (logFile) {
+        const log = reverielog.read(logFile);
         put('health', { ...(log.health || {}), logErrors: log.errors.length, logWarnings: log.warnings.length });
         details.log = { ...log, saved: undefined, tail: undefined };
         if (log.rejected) problems.push("the recorder rejected the benchmark's settings and ran on its defaults");

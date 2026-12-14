@@ -577,11 +577,11 @@ impl App {
             };
             match self.start_engine(monitor_size(self.cfg.video.monitor)) {
                 Ok(()) => {
-                    self.note("Capture restarted", format!("glean's {name} thread crashed, so the replay buffer started over.{saved}"), true);
+                    self.note("Capture restarted", format!("Reverie's {name} thread crashed, so the replay buffer started over.{saved}"), true);
                 }
                 Err(e) => {
                     log::error!("restarting capture failed: {e:#}");
-                    self.note("Capture stopped", format!("glean's {name} thread crashed and capture couldn't restart: {e:#}.{saved}"), true);
+                    self.note("Capture stopped", format!("Reverie's {name} thread crashed and capture couldn't restart: {e:#}.{saved}"), true);
                 }
             }
             return;
@@ -601,7 +601,7 @@ impl App {
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
         match &self.engine {
-            None if !self.held => out.push("Capture isn't running. glean tries again every minute.".to_string()),
+            None if !self.held => out.push("Capture isn't running. Reverie tries again every minute.".to_string()),
             None => {}
             Some(engine) => {
                 let shared = &engine.shared;
@@ -1132,13 +1132,13 @@ fn replay_fit_notice(cfg: &Config, max_mbps: u32) -> Option<Notice> {
     // Allow a little slack: VBR averages wander a few percent either way.
     (fits + 5 < cfg.replay.seconds).then(|| {
         Notice::ReplayFit(format!(
-            "At {} Mbps, a {} replay needs more RAM than glean will use ({}). It will hold about {}. Lower the maximum bitrate or the length to fit.",
+            "At {} Mbps, a {} replay needs more RAM than Reverie will use ({}). It will hold about {}. Lower the maximum bitrate or the length to fit.",
             max_mbps,
             mins_secs(cfg.replay.seconds),
             if cfg.replay.max_ram_mb == 0 {
                 "half of this PC's".to_string()
             } else {
-                format!("the {} MB limit in glean.toml", cfg.replay.max_ram_mb)
+                format!("the {} MB limit in reverie.toml", cfg.replay.max_ram_mb)
             },
             mins_secs(fits)
         ))

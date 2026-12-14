@@ -1,4 +1,4 @@
-//! The "Clip saved" card: a small notice shown on a monitor glean isn't
+//! The "Clip saved" card: a small notice shown on a monitor Reverie isn't
 //! recording, so it never covers the game or lands in a clip. A clip save
 //! shows it twice: "Saving clip" at the key press, then the result, which
 //! takes the place of the first in the same window (no flicker; the card
@@ -42,7 +42,7 @@ use super::render::{EndResult, Renderer};
 use super::theme::{self, Align, Color, Font, Rect};
 use super::ui::{apply_dwm_style, monitor_dpi};
 
-const CLASS_NAME: PCWSTR = w!("glean_notice");
+const CLASS_NAME: PCWSTR = w!("reverie_notice");
 const TIMER_HIDE: usize = 1;
 /// How long a notice stays: long enough to glance at, and longer for an
 /// error, which has a reason to read.
@@ -225,7 +225,7 @@ fn create(
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS_NAME,
-            w!("glean"),
+            w!("Reverie"),
             WS_POPUP,
             r.left,
             r.top,

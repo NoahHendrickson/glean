@@ -98,6 +98,10 @@ function bitrateOf(result, scenario) {
     return recorded && recorded.replay && recorded.replay.bitrate && recorded.replay.bitrate.perSecond.length ? recorded.replay.bitrate : null;
 }
 
+// A target's recorder. Results and baselines taken before the rename to
+// Reverie (bench/baselines/dolores-2.json, say) call it glean.
+const kindOf = target => (target.kind === 'glean' ? 'reverie' : target.kind);
+
 // Why a result and a baseline can't be compared, if they can't.
 function incomparable(result, baseline) {
     const reasons = [];
@@ -109,7 +113,7 @@ function incomparable(result, baseline) {
     differs('scene', result.tool.sceneSha256, baseline.tool.sceneSha256);
     differs('GPU loads', result.tool.loads, baseline.tool.loads);
     differs('run timing', result.tool.timing, baseline.tool.timing);
-    differs('recorder', result.target.kind, baseline.target.kind);
+    differs('recorder', kindOf(result.target), kindOf(baseline.target));
     differs('replay-only pass', Boolean(result.replayOnly), Boolean(baseline.replayOnly));
     return reasons;
 }
@@ -179,7 +183,7 @@ const MARK = { gate: 'LIMIT', regression: 'WORSE', changed: 'CHANGED', improveme
 function markdown(result, verdict, baseline) {
     const lines = [];
     const target = result.target;
-    lines.push(`# glean benchmark: ${result.label}`, '');
+    lines.push(`# Reverie benchmark: ${result.label}`, '');
     lines.push(`- **Target:** ${target.kind} ${target.version || ''} (${target.path || 'no recorder'}${target.sha256 ? `, SHA-256 ${target.sha256.slice(0, 16)}...` : ''})`);
     lines.push(`- **Profile:** ${describeProfile(result.profile)}`);
     lines.push(`- **Machine:** ${result.env.machine}, ${result.env.gpu}, driver ${result.env.driver}, ${result.env.display.width}x${result.env.display.height} at ${result.env.display.hz} Hz`);

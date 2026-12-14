@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 'use strict';
-// glean's benchmark. See bench/README.md.
+// Reverie's benchmark. See bench/README.md.
 //
-//   node bench/bench.cjs run        measure a glean and compare it with the baseline
+//   node bench/bench.cjs run        measure a Reverie and compare it with the baseline
 //   node bench/bench.cjs baseline   a new baseline, and its noise, from passes already run
 //   node bench/bench.cjs compare    judge a saved result against a baseline again
 //   node bench/bench.cjs analyze    score a captured pass again
@@ -25,7 +25,7 @@ const { selftest } = require('./lib/selftest.cjs');
 const BENCH = __dirname;
 const CACHE = path.join(BENCH, '.cache');
 
-const USAGE = `glean benchmark
+const USAGE = `Reverie benchmark
 
   node bench/bench.cjs run [options]         One pass, compared with the baseline.
   node bench/bench.cjs baseline --from <folders...>
@@ -36,16 +36,16 @@ const USAGE = `glean benchmark
   node bench/bench.cjs table <folders...>    Results side by side: bit rate and quality
                                              in the easy and the hard stretch.
   node bench/bench.cjs selftest [--pipeline] Check the analysis on software-encoded clips;
-                                             --pipeline adds glean's own ring and writers.
+                                             --pipeline adds Reverie's own ring and writers.
 
 Options for run:
-  --glean <glean.exe>   The build to measure (default: the glean that is running).
-  --recorder <name>     glean (default), nvidia (Instant Replay) or off.
+  --reverie <reverie.exe>  The build to measure (default: the Reverie that is running).
+  --recorder <name>     reverie (default), nvidia (Instant Replay) or off.
   --suite <name>        standard (default: a 240 fps source) or pace120 (a 120 fps
                         source). Either is about 90 seconds on screen.
   --label <text>        Name for the result folder.
   --bitrate <mbps>      The recorder's bit rate setting (default 150).
-  --set <key>=<value>   Any other glean.toml setting for the recorder under test,
+  --set <key>=<value>   Any other reverie.toml setting for the recorder under test,
                         e.g. --set video.rate_control=quality --set video.quality=28.
                         Repeat it for more.
   --replay-only         The short pass for comparing settings: no recording-off run
@@ -134,11 +134,14 @@ function report(result, dir, options) {
 
 // What a live command was asked to do, checked.
 function liveOptions(options, label) {
+    // The option's name before the rename. Refused, so a saved command can't
+    // measure whichever Reverie is running instead of the exe it names.
+    if (options.glean !== undefined) throw new Refusal('--glean is now --reverie <path to reverie.exe>');
     const suite = options.suite || 'standard';
     if (!run.SUITES[suite]) throw new Refusal(`Unknown suite "${suite}" (${Object.keys(run.SUITES).join(' or ')})`);
-    const recorder = options.recorder || 'glean';
+    const recorder = options.recorder || 'reverie';
     if (!recorders.KINDS.includes(recorder)) throw new Refusal(`Unknown recorder "${recorder}" (${recorders.KINDS.join(', ')})`);
-    // Settings for the recorder under test, as glean.toml keys.
+    // Settings for the recorder under test, as reverie.toml keys.
     const overrides = {};
     for (const entry of options.set || []) {
         const at = entry.indexOf('=');
@@ -154,7 +157,7 @@ function liveOptions(options, label) {
     if (replayOnly && recorder === 'off') throw new Refusal('--replay-only needs a recorder');
     return {
         overrides, replayOnly, ownSettings: replayOnly || Object.keys(overrides).length > 0,
-        suite, recorder, label: options.label || label, glean: options.glean, force: Boolean(options.force), pauseNvidia: Boolean(options.pauseNvidia),
+        suite, recorder, label: options.label || label, reverie: options.reverie, force: Boolean(options.force), pauseNvidia: Boolean(options.pauseNvidia),
         keepClips: Boolean(options.keepClips), gpu: Number(options.gpu || 0), hz: Number(options.hz || 240), nvidiaFolder: options.nvidiaFolder,
     };
 }

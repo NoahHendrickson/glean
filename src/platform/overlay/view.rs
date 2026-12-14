@@ -398,7 +398,7 @@ fn lines(b: &mut Builder, y: &mut f32, x: f32, w: f32, lines: Vec<(String, Color
     *y += ROW_GAP;
 }
 
-/// The last two components of a folder path, as in "Videos\glean".
+/// The last two components of a folder path, as in "Videos\Reverie".
 pub(super) fn short_folder(path: &str) -> String {
     let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
     parts[parts.len().saturating_sub(2)..].join("\\")
@@ -430,7 +430,7 @@ impl Panel {
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
             Id::Feedback => Some(vec!["Send feedback or report a bug".into()]),
             Id::UpdateLink => {
-                let mut lines = vec!["Downloads the update and restarts glean.".to_string()];
+                let mut lines = vec!["Downloads the update and restarts Reverie.".to_string()];
                 if let Some(first) = self.model.update.install_error_line() {
                     lines.push(format!("Not updated last time: {first}"));
                 }
@@ -720,7 +720,7 @@ impl Panel {
         let (bw, kind) = button(text, "Open folder", None, ButtonStyle::Secondary, None, Some(Icon::Folder));
         b.push(Rect { x: (w - PAD - bw).max(x), w: bw, ..row }, Some(Id::OpenFolder), true, kind);
 
-        // "Recent clips in Videos\glean · 48.2 GB", the size of every clip
+        // "Recent clips in Videos\Reverie · 48.2 GB", the size of every clip
         // in the folder, listed or not.
         let heading = Rect::new(PAD, row.bottom() + 20.0, 0.0, 16.0);
         let folder = short_folder(&crate::platform::paths::expand(&s.output.folder));
@@ -862,7 +862,7 @@ impl Panel {
         y += pitch;
 
         // Codec, with the resolution being captured beside it (read-only:
-        // glean records the monitor as it is).
+        // Reverie records the monitor as it is).
         row_label(b, y, "Codec");
         let codec = control(y, SHORT_SELECT_W);
         self.select(b, codec, Select::Codec, false);
@@ -1079,9 +1079,9 @@ impl Panel {
         }
         // Not blocking: the app still runs, with a shorter buffer.
         let why = if cfg.replay.max_ram_mb == 0 {
-            "Needs more RAM than glean will use (half of this PC's).".to_string()
+            "Needs more RAM than Reverie will use (half of this PC's).".to_string()
         } else {
-            format!("Needs more RAM than the {} limit set in glean.toml.", format::megabytes(cfg.replay.max_ram_mb as u64))
+            format!("Needs more RAM than the {} limit set in reverie.toml.", format::megabytes(cfg.replay.max_ram_mb as u64))
         };
         vec![
             (why, AMBER),

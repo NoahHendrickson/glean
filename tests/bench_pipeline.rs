@@ -1,23 +1,23 @@
-//! The benchmark's software half (see bench/README.md): glean's replay ring
+//! The benchmark's software half (see bench/README.md): Reverie's replay ring
 //! and both MP4 writers handle the benchmark's own stream, and the
 //! benchmark then scores the files they wrote exactly as it scores a real
 //! capture: every frame present and in order, sound in step with picture,
 //! no footage missing at either end, and the picture untouched.
 //!
 //! `node bench/bench.cjs selftest --pipeline` runs this test, giving it
-//! the source clip in GLEAN_BENCH_SOURCE and a folder for the results in
-//! GLEAN_BENCH_OUT. It is ignored in a plain `cargo test`, which has no
+//! the source clip in REVERIE_BENCH_SOURCE and a folder for the results in
+//! REVERIE_BENCH_OUT. It is ignored in a plain `cargo test`, which has no
 //! clip to give it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use glean::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
-use glean::mux::aac::split_adts;
-use glean::mux::av1::split_temporal_units;
-use glean::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
-use glean::ring::ReplayRing;
+use reverie::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
+use reverie::mux::aac::split_adts;
+use reverie::mux::av1::split_temporal_units;
+use reverie::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
+use reverie::ring::ReplayRing;
 
 /// Pretend the stream was captured an arbitrary time after boot, like QPC.
 const CLOCK_OFFSET: i64 = 123_456_789_012;
@@ -29,7 +29,7 @@ const AUDIO_LAG: i64 = HNS_PER_SECOND * 150 / 1000;
 /// How much replay is asked for, in seconds.
 const REPLAY_SECONDS: f64 = 1.5;
 
-/// The recording starts when this video frame arrives (mid-GOP, so glean
+/// The recording starts when this video frame arrives (mid-GOP, so Reverie
 /// asks for and waits on a key frame) and stops after `RECORD_LAST`.
 const RECORD_FROM: usize = 100;
 const RECORD_LAST: usize = 300;
@@ -75,8 +75,8 @@ fn size(file: &Path) -> (u32, u32, u32) {
 #[test]
 #[ignore = "run by `node bench/bench.cjs selftest --pipeline`, which supplies the clip"]
 fn bench_stream_through_ring_and_writers() {
-    let source = PathBuf::from(std::env::var("GLEAN_BENCH_SOURCE").expect("GLEAN_BENCH_SOURCE: the clip to push through"));
-    let out = PathBuf::from(std::env::var("GLEAN_BENCH_OUT").expect("GLEAN_BENCH_OUT: a folder for the results"));
+    let source = PathBuf::from(std::env::var("REVERIE_BENCH_SOURCE").expect("REVERIE_BENCH_SOURCE: the clip to push through"));
+    let out = PathBuf::from(std::env::var("REVERIE_BENCH_OUT").expect("REVERIE_BENCH_OUT: a folder for the results"));
     std::fs::create_dir_all(&out).unwrap();
 
     // The video as the encoder emits it: a raw OBU stream, one temporal
@@ -148,7 +148,7 @@ fn bench_stream_through_ring_and_writers() {
 
     // The recording: started and stopped while the stream runs. Stopped
     // like this, its sound ends `AUDIO_LAG` before its newest frame, and
-    // glean ends a file with its sound, so that much video is cut.
+    // Reverie ends a file with its sound, so that much video is cut.
     let start = live.iter().position(|p| p.stream == StreamId::Video && p.pts == video[RECORD_FROM].pts).unwrap();
     let stop = live.iter().position(|p| p.stream == StreamId::Video && p.pts == video[RECORD_LAST].pts).unwrap();
     let mut recorder = Mp4Recorder::new(std::fs::File::create(out.join("recording.mp4")).unwrap(), params.clone(), tracks.clone()).unwrap();

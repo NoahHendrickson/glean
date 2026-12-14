@@ -1,6 +1,6 @@
 //! Regenerate with `cargo test --test logo_assets -- --ignored`.
 
-use glean::icons::{Icon, coverage};
+use reverie::icons::{Icon, coverage};
 use ico::{IconDir, IconDirEntry, IconImage, ResourceType};
 use std::{fs, io};
 
@@ -44,14 +44,14 @@ fn ico() -> io::Result<Vec<u8>> {
 #[ignore = "rewrites the checked-in assets"]
 fn regenerate_logo_assets() -> io::Result<()> {
     fs::write("assets/logo.svg", svg())?;
-    fs::write("assets/glean.ico", ico()?)
+    fs::write("assets/reverie.ico", ico()?)
 }
 
 #[test]
 fn logo_assets_are_current() -> io::Result<()> {
     let logo = fs::read_to_string("assets/logo.svg")?;
     assert!(
-        logo.replace("\r\n", "\n") == svg() && fs::read("assets/glean.ico")? == ico()?,
+        logo.replace("\r\n", "\n") == svg() && fs::read("assets/reverie.ico")? == ico()?,
         "regenerate the logo with `cargo test --test logo_assets -- --ignored`"
     );
     Ok(())

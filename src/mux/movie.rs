@@ -605,8 +605,8 @@ fn stbl_box(b: &mut Boxes, t: &Track) {
     match &t.kind {
         TrackKind::Video { width, height, entry, colour } => {
             let (fourcc, label, config_box, config): (&[u8; 4], &[u8], &[u8; 4], &[u8]) = match entry {
-                VideoEntry::Hevc { hvcc } => (b"hvc1", b"glean HEVC", b"hvcC", hvcc),
-                VideoEntry::Av1 { av1c } => (b"av01", b"glean AV1", b"av1C", av1c),
+                VideoEntry::Hevc { hvcc } => (b"hvc1", b"Reverie HEVC", b"hvcC", hvcc),
+                VideoEntry::Av1 { av1c } => (b"av01", b"Reverie AV1", b"av1C", av1c),
             };
             b.begin(fourcc);
             b.zeros(6);
@@ -860,7 +860,7 @@ mod tests {
         rec.finish(times).unwrap().into_inner()
     }
 
-    /// Every box in `data`, and in the containers glean writes, as (path
+    /// Every box in `data`, and in the containers Reverie writes, as (path
     /// such as "moov/trak/mdia/mdhd", body after the header), in file order.
     fn boxes(data: &[u8]) -> Vec<(String, &[u8])> {
         fn walk<'a>(data: &'a [u8], parent: &str, out: &mut Vec<(String, &'a [u8])>) {

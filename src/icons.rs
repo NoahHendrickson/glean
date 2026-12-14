@@ -1,6 +1,6 @@
 //! The overlay's icons: path data from the free Hugeicons set (Stroke
 //! Rounded, MIT; see `third_party/hugeicons/LICENSE.md`), the same paths
-//! Clipster uses, plus a few drawn for glean in its Figma file, and a
+//! Clipster uses, plus a few drawn for Reverie in its Figma file, and a
 //! parser for the SVG path syntax they're written in.
 //!
 //! Every icon is drawn in a 24 x 24 box, stroked with round caps and joins
@@ -32,7 +32,7 @@ pub enum Icon {
     /// A beetle, for feedback and bug reports. Drawn for the app in the
     /// set's stroke style (not from Hugeicons).
     Bug,
-    /// Two solid rounded bars, drawn for glean (not from Hugeicons). Filled,
+    /// Two solid rounded bars, drawn for Reverie (not from Hugeicons). Filled,
     /// not stroked: see `filled`.
     Pause,
     /// `PlayIcon`'s rounded triangle, filled to match `Pause`.
@@ -123,7 +123,7 @@ impl Icon {
                  M12 12V20.5 M10.4 5.9L8.8 3.5 M13.6 5.9L15.2 3.5\
                  M7 11.5L4 9.5 M7 15H3.5 M7.5 18.5L4.5 20.5 M17 11.5L20 9.5 M17 15H20.5 M16.5 18.5L19.5 20.5"
             }
-            // Drawn for glean in its Figma file (16 x 16), scaled to the 24 grid.
+            // Drawn for Reverie in its Figma file (16 x 16), scaled to the 24 grid.
             Icon::Pause => {
                 "M8.25 4.5C9.3105 4.5 9.8409 4.4999 10.1704 4.9116C10.4999 5.3235 10.5 5.9867 10.5 7.3125\
                  V16.6875C10.5 18.0134 10.4999 18.6765 10.1704 19.0884C9.8409 19.5 9.3105 19.5 8.25 19.5\

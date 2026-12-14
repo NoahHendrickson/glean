@@ -1,6 +1,6 @@
-//! The replay buffer's file on the SSD: `%LOCALAPPDATA%\glean\replay.buf`.
+//! The replay buffer's file on the SSD: `%LOCALAPPDATA%\reverie\replay.buf`.
 //!
-//! An ordinary file in glean's own folder, opened by glean only, as the
+//! An ordinary file in Reverie's own folder, opened by Reverie only, as the
 //! current user. No privileges: in particular no SE_MANAGE_VOLUME_NAME and
 //! no SetFileValidData (see ANTICHEAT.md). How it is opened:
 //!
@@ -144,7 +144,7 @@ pub fn open(path: &Path, bytes: u64, max_duration: i64, stats: Arc<WriteStats>) 
 
     let sector = sector_size(&writer);
     if !BLOCK.is_multiple_of(sector) {
-        bail!("the drive's {sector}-byte sectors don't fit glean's {BLOCK}-byte blocks");
+        bail!("the drive's {sector}-byte sectors don't fit Reverie's {BLOCK}-byte blocks");
     }
     let alloc = FILE_ALLOCATION_INFO { AllocationSize: bytes as i64 };
     unsafe {

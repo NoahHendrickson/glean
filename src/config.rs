@@ -1,5 +1,5 @@
-//! User settings, stored as `glean.toml` next to the executable (or in
-//! `%APPDATA%\glean\` on Windows). Every field has a default, so a missing
+//! User settings, stored as `reverie.toml` next to the executable (or in
+//! `%APPDATA%\reverie\` on Windows). Every field has a default, so a missing
 //! or partial file still loads.
 
 use anyhow::{Context, Result, bail};
@@ -28,7 +28,7 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct VideoConfig {
-    /// "av1" (the default) or "hevc". If the GPU can't encode AV1, glean
+    /// "av1" (the default) or "hevc". If the GPU can't encode AV1, Reverie
     /// falls back to HEVC. "h264" is not supported.
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
@@ -72,7 +72,7 @@ pub struct ReplayConfig {
     /// How much history the replay buffer keeps.
     pub seconds: u32,
     /// Where the buffer lives: "disk" (the default), a fixed-size file on
-    /// the SSD, or "memory", in RAM. If the SSD can't be used, glean keeps
+    /// the SSD, or "memory", in RAM. If the SSD can't be used, Reverie keeps
     /// the buffer in RAM instead and says so.
     pub storage: String,
     /// RAM cap for the buffer when it is in RAM (in memory mode, or after a
@@ -92,7 +92,7 @@ pub enum ReplayStorage {
 }
 
 impl ReplayStorage {
-    /// The value written to glean.toml.
+    /// The value written to reverie.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             ReplayStorage::Disk => "disk",
@@ -122,7 +122,7 @@ impl TrackLayout {
     pub const CLIP_DEFAULT: TrackLayout = TrackLayout::One;
     pub const RECORDING_DEFAULT: TrackLayout = TrackLayout::MixSeparate;
 
-    /// The value written to glean.toml.
+    /// The value written to reverie.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             TrackLayout::One => "one",
@@ -258,7 +258,7 @@ impl OverlayMonitor {
     pub const ALL: [OverlayMonitor; 2] = [OverlayMonitor::Primary, OverlayMonitor::Focused];
     pub const DEFAULT: OverlayMonitor = OverlayMonitor::Primary;
 
-    /// The value written to glean.toml.
+    /// The value written to reverie.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             OverlayMonitor::Primary => "primary",
@@ -282,7 +282,7 @@ impl NoticeCorner {
         [NoticeCorner::BottomLeft, NoticeCorner::BottomRight, NoticeCorner::TopLeft, NoticeCorner::TopRight, NoticeCorner::Off];
     pub const DEFAULT: NoticeCorner = NoticeCorner::BottomLeft;
 
-    /// The value written to glean.toml.
+    /// The value written to reverie.toml.
     pub fn as_str(self) -> &'static str {
         match self {
             NoticeCorner::BottomLeft => "bottom_left",
@@ -349,7 +349,7 @@ impl Default for HotkeyConfig {
 
 impl Default for OutputConfig {
     fn default() -> Self {
-        Self { folder: "%USERPROFILE%\\Videos\\glean".into() }
+        Self { folder: "%USERPROFILE%\\Videos\\Reverie".into() }
     }
 }
 
@@ -372,8 +372,15 @@ impl Default for UpdatesConfig {
 }
 
 impl Config {
+    /// A settings file as read from disk. One that isn't UTF-8 (saved as
+    /// UTF-16, say) is an error like a mistake in the TOML.
+    pub fn from_file(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).context("reading reverie.toml: it isn't UTF-8 text")?;
+        Self::from_toml(text)
+    }
+
     pub fn from_toml(text: &str) -> Result<Self> {
-        let mut cfg: Config = toml::from_str(text).context("reading glean.toml")?;
+        let mut cfg: Config = toml::from_str(text).context("reading reverie.toml")?;
         // A 0.2.x file: its clip layout carries over if the old switches
         // describe one; recordings get the new default either way.
         let a = &mut cfg.audio;
@@ -431,7 +438,7 @@ impl Config {
         }
         if !folder_is_absolute(&self.output.folder) {
             bail!(
-                "output.folder must be a full path like C:\\Users\\you\\Videos\\glean or %USERPROFILE%\\Videos\\glean, got {:?}",
+                "output.folder must be a full path like C:\\Users\\you\\Videos\\Reverie or %USERPROFILE%\\Videos\\Reverie, got {:?}",
                 self.output.folder
             );
         }
@@ -625,6 +632,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_file_that_isnt_utf8_doesnt_load() {
+        // Read as text with the bad byte replaced, this would load.
+        assert!(Config::from_file(b"# caf\xe9\n[video]\nfps = 60\n").is_err());
+        assert_eq!(Config::from_file(b"[video]\nfps = 60\n").unwrap().video.fps, 60);
+    }
+
+    #[test]
     fn replay_length_sizes_the_ram_limit() {
         let mut cfg = Config::default();
         let max = 120;
@@ -770,7 +784,7 @@ mod tests {
             ("clips", false),
             ("\\\\nas\\clips", true),
             ("D:\\Clips", true),
-            ("%USERPROFILE%\\Videos\\glean", true),
+            ("%USERPROFILE%\\Videos\\Reverie", true),
         ] {
             let mut c = base.clone();
             c.output.folder = folder.into();

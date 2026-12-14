@@ -335,6 +335,8 @@ function makeHud(width, height) {
         }
     }
     const white = (x, y) => setPixel(tex, x, y, 240, 240, 240);
+    // Still "GLEAN": the scene is pinned by its hash (SCENE_SHA256), and
+    // results only compare with baselines taken on the same picture.
     drawText('GLEAN BENCH  SCENE 1  1440P', 16, 12, 3, white);
     drawText('0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ', 16, 44, 2, white);
     drawText('THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG 42.08 / 120', 16, 68, 1, (x, y) => setPixel(tex, x, y, 150, 220, 150));
