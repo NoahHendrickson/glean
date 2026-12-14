@@ -525,7 +525,6 @@ impl Panel {
         b.push(mark, None, true, Kind::Glyph { icon: Icon::Logo, color: ACCENT });
         let word_x = mark.right() + crate::icons::LOCKUP_GAP * k;
         let name = Rect::new(word_x, base - crate::icons::WORDMARK_BASELINE * k, word_w * k, word_h * k);
-        b.push(name, None, true, Kind::Glyph { icon: Icon::Wordmark, color: ACCENT });
 
         // The close button's icon lines up with content at PAD.
         let close = Rect::new(w - PAD + GRID - CONTROL_H, mid - 16.0, CONTROL_H, CONTROL_H);
@@ -566,9 +565,10 @@ impl Panel {
         }
 
         // The pause button and the chips, centred in the panel. Chips that
-        // don't fit between the name and the right side are dropped whole
-        // (the game first), and the group moves right if it must.
-        let left = name.right() + 2.0 * GRID;
+        // don't fit between the logo and the right side are dropped whole
+        // (the game first), and the group moves right if it must. When
+        // hiding the wordmark (the mark stays) lets more chips fit, it is
+        // hidden.
         let mut chips: Vec<(f32, Kind)> = self
             .chips()
             .into_iter()
@@ -591,9 +591,18 @@ impl Panel {
             })
             .collect();
         let group_w = |chips: &[(f32, Kind)]| CONTROL_H + chips.iter().map(|(cw, _)| GRID + cw).sum::<f32>();
-        while !chips.is_empty() && group_w(&chips) > right - left {
-            chips.pop();
+        let fitting = |logo: Rect| {
+            let left = logo.right() + 2.0 * GRID;
+            let n = (0..=chips.len()).rev().find(|&n| group_w(&chips[..n]) <= right - left).unwrap_or(0);
+            (left, n)
+        };
+        let (with_word, without) = (fitting(name), fitting(mark));
+        let hide_word = without.1 > with_word.1;
+        let (left, n) = if hide_word { without } else { with_word };
+        if !hide_word {
+            b.push(name, None, true, Kind::Glyph { icon: Icon::Wordmark, color: ACCENT });
         }
+        chips.truncate(n);
         let mut x = ((w - group_w(&chips)) / 2.0).round().min(right - group_w(&chips)).max(left);
         let icon = if self.model.replay_on { Icon::Pause } else { Icon::Play };
         b.push(Rect::new(x, close.y, CONTROL_H, CONTROL_H), Some(Id::PauseReplay), true, Kind::IconButton { icon, framed: true });
