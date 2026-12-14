@@ -7,6 +7,7 @@
 //! Read ANTICHEAT.md before changing anything that touches other processes.
 
 pub mod audio_timeline;
+pub mod busy;
 pub mod chime;
 pub mod config;
 pub mod disk_ring;

@@ -15,102 +15,90 @@
 //! before the next tick. A screen gap of three refreshes or fewer never needs
 //! a repeat; one of four needs one about half the time; one of five or more
 //! always needs one (the screen showed one picture across two recorded
-//! frames). It also bounds the tick: the wait ends half an interval after the
-//! scheduled time at the latest, and the rest of a tick's work (reading back
-//! and submitting to the encoder, under a millisecond: the log's NVENC lock
-//! waits stay under 0.5 ms) fits in the half left. A frame submitted after a
-//! wait leaves the encoder half an interval less before it is read back: five
-//! intervals less half on the fast AV1 path, which reads back five frames
-//! later; on the B-frame path, read back at the next tick, a group not done by
-//! then makes that tick's readback wait for the rest.
+//! frames). The half interval is the deadline asked of the timer, not a hard
+//! bound on the time spent: a look the timer wakes for up to one `POLL` past
+//! it still reads the pool, and one later than that does not (`Wait`).
 //!
-//! Only when it can pay off: the last second's ticks were busy (85% or more
-//! found a frame, as `holds` counts it) and took at least as many frames as
-//! there were ticks. A still desktop, a 60 fps video recorded at 120, and a
-//! game slower than the recording (whose repeats no wait can remove) do not
-//! wait once that second has passed. When the picture stops, the first two
-//! ticks wait in vain, then ticks stop waiting until a frame comes again.
+//! Only when it can pay off: the last second's ticks were busy (`busy`) and
+//! took at least as many frames as there were ticks. A still desktop, a
+//! 60 fps video recorded at 120, and a game slower than the recording (whose
+//! repeats no wait can remove) do not wait once that second has passed. When
+//! the picture stops, the first two ticks wait in vain, then ticks stop
+//! waiting until a frame comes again.
 //!
-//! Pure: the video thread asks for a deadline, polls the pool until then,
+//! Pure: the video thread starts a `Wait`, looks at the pool when it says,
 //! and records what each tick took.
 
+use crate::busy::BusyWindow;
 use crate::media::HNS_PER_SECOND;
 
 /// How often a waiting tick looks at the pool: 0.5 ms.
-pub const POLL: i64 = HNS_PER_SECOND / 2000;
+const POLL: i64 = HNS_PER_SECOND / 2000;
 /// Waits in a row that got nothing, after which ticks stop waiting until a
-/// frame comes: the picture stopped. Two is the longest hold the held-frame
-/// diagnostics count (`holds`).
+/// frame comes. Two: when a screen gap leaves two ticks without a frame
+/// (five refreshes from just before a tick on a monitor at twice the
+/// recording rate), the second still gets its frame by waiting; a third
+/// empty tick in a row means the picture stopped.
 const MAX_VAIN: u8 = 2;
-/// The window never exceeds this many ticks.
-const WINDOW_MAX: usize = 512;
-
-/// Whether a waiting tick that woke at `now` is too far past its `deadline`
-/// to read the pool: more than one `POLL`. The timer overslept, and a frame
-/// in the pool by now belongs to the next tick.
-pub fn overslept(deadline: i64, now: i64) -> bool {
-    now > deadline + POLL
-}
 
 /// Decides which ticks wait for a frame. See the module docs.
 pub struct FrameWait {
     /// The recording frame interval, 100 ns units.
     frame: i64,
-    /// Frames each of the last second's ticks took from the pool (at most
-    /// 255), the oldest at `pos` once the window is full.
-    taken: Box<[u8]>,
-    pos: usize,
-    filled: usize,
-    /// Frames taken in the window.
-    frames: u32,
-    /// Ticks in the window that took a frame.
-    new_ticks: u32,
+    /// The last second's ticks, every one of them.
+    window: BusyWindow,
     /// Ticks in a row that waited and got nothing.
     vain: u8,
+}
+
+/// One tick's wait for a frame, from `FrameWait::start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wait {
+    deadline: i64,
+}
+
+impl Wait {
+    /// After reading the pool at `read_at` and finding nothing: when to look
+    /// again, every `POLL` and last at the deadline, or None once the
+    /// deadline was reached.
+    pub fn next_look(&self, read_at: i64) -> Option<i64> {
+        (read_at < self.deadline).then(|| (read_at + POLL).min(self.deadline))
+    }
+
+    /// Whether a look the timer woke for at `woke_at` may still read the
+    /// pool: not more than one `POLL` past the deadline. Later, the timer
+    /// overslept, and a frame in the pool by now belongs to the next tick.
+    pub fn in_time(&self, woke_at: i64) -> bool {
+        woke_at <= self.deadline + POLL
+    }
 }
 
 impl FrameWait {
     /// For video recorded at `fps`.
     pub fn new(fps: u32) -> Self {
         let fps = fps.max(1);
-        Self {
-            frame: HNS_PER_SECOND / i64::from(fps),
-            taken: vec![0; (fps as usize).min(WINDOW_MAX)].into_boxed_slice(),
-            pos: 0,
-            filled: 0,
-            frames: 0,
-            new_ticks: 0,
-            vain: 0,
-        }
+        Self { frame: HNS_PER_SECOND / i64::from(fps), window: BusyWindow::new(fps), vain: 0 }
     }
 
     /// For the tick scheduled at `tick` that found no frame when it read the
-    /// pool at `now`: until when it may wait for one, or None to repeat the
-    /// previous picture at once. A tick that woke too late to wait gets None.
-    pub fn deadline(&self, tick: i64, now: i64) -> Option<i64> {
+    /// pool at `read_at`: its wait, until half a frame interval after `tick`,
+    /// or None to repeat the previous picture at once. A tick that woke too
+    /// late to wait gets None.
+    pub fn start(&self, tick: i64, read_at: i64) -> Option<Wait> {
         let deadline = tick + self.frame / 2;
-        (self.pays_off() && now < deadline).then_some(deadline)
+        (self.pays_off() && read_at < deadline).then_some(Wait { deadline })
     }
 
     fn pays_off(&self) -> bool {
-        let window = self.taken.len() as u32;
-        self.vain < MAX_VAIN
-            && self.filled == self.taken.len()
-            && self.new_ticks * 100 >= window * 85
-            && self.frames >= window
+        let w = &self.window;
+        self.vain < MAX_VAIN && w.busy() && w.frames() >= w.ticks()
     }
 
     /// Records what a tick took from the pool in the end (after waiting,
     /// if it did): `frames`, 0 if it repeated the previous picture.
     pub fn record(&mut self, frames: u32, waited: bool) {
-        let taken = frames.min(255) as u8;
-        // Slots not yet filled are 0, so this is right before the window is full.
-        let old = std::mem::replace(&mut self.taken[self.pos], taken);
-        self.frames = self.frames - u32::from(old) + u32::from(taken);
-        self.new_ticks = self.new_ticks - u32::from(old > 0) + u32::from(taken > 0);
-        self.pos = (self.pos + 1) % self.taken.len();
-        self.filled = (self.filled + 1).min(self.taken.len());
-        if taken > 0 {
+        self.window.push(frames);
+        if frames > 0 {
             self.vain = 0;
         } else if waited {
             self.vain = self.vain.saturating_add(1);
@@ -122,8 +110,8 @@ impl FrameWait {
 mod tests {
     //! The simulation: frames reach the pool at given times; each tick reads
     //! the pool `WAKE` after its scheduled time and takes everything there,
-    //! and when it finds nothing and `FrameWait` allows, reads it again every
-    //! `POLL` until the deadline, as the video loop does. It assumes a frame
+    //! and when it finds nothing and `FrameWait` starts a `Wait`, reads it again
+    //! when the `Wait` says, as the video loop does. It assumes a frame
     //! can be read the moment it arrives, the timer wakes exactly when asked,
     //! and reading the pool takes no time.
 
@@ -162,10 +150,12 @@ mod tests {
             let mut read = tick + WAKE;
             let mut frames = take(read);
             let mut waited = false;
-            if frames == 0 && wait && let Some(deadline) = fw.deadline(tick, read) {
+            if frames == 0 && wait && let Some(w) = fw.start(tick, read) {
                 waited = true;
-                while frames == 0 && read < deadline {
-                    read = (read + POLL).min(deadline);
+                while frames == 0 && let Some(look) = w.next_look(read) {
+                    // The timer wakes exactly when asked.
+                    assert!(w.in_time(look));
+                    read = look;
                     frames = take(read);
                 }
             }
@@ -295,9 +285,15 @@ mod tests {
             fw.record(2, false);
         }
         let tick = 1000 * T;
-        assert_eq!(fw.deadline(tick, tick + WAKE), Some(tick + T / 2));
+        let deadline = tick + T / 2;
+        assert_eq!(fw.start(tick, tick + WAKE), Some(Wait { deadline }));
         // A tick that woke half an interval late does not wait at all.
-        assert_eq!(fw.deadline(tick, tick + T / 2), None);
+        assert_eq!(fw.start(tick, deadline), None);
+        // Looks every poll, the last one exactly at the deadline.
+        let w = Wait { deadline };
+        assert_eq!(w.next_look(tick + WAKE), Some(tick + WAKE + POLL));
+        assert_eq!(w.next_look(deadline - 1), Some(deadline));
+        assert_eq!(w.next_look(deadline), None);
 
         // A frame 0.1 ms after the deadline: the tick looks one last time
         // exactly at the deadline, holds, and the next tick takes it.
@@ -311,8 +307,8 @@ mod tests {
         assert_eq!(ticks[121].frames, 2);
 
         // The timer waking more than one poll past the deadline is a stall.
-        assert!(!overslept(tick + T / 2, tick + T / 2 + POLL));
-        assert!(overslept(tick + T / 2, tick + T / 2 + POLL + 1));
+        assert!(w.in_time(deadline + POLL));
+        assert!(!w.in_time(deadline + POLL + 1));
         // Exactly at the deadline: taken.
         *arrivals.iter_mut().find(|a| **a == 120 * T + T / 2 + 1_000).unwrap() = 120 * T + T / 2;
         let ticks = simulate(&arrivals, 240, true);

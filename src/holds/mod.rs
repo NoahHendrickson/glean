@@ -53,6 +53,7 @@ pub use report::minute_line;
 pub use stats::Stats;
 use stats::{age_bucket, TickFacts};
 
+use crate::busy::BusyWindow;
 use crate::media::HNS_PER_SECOND;
 
 /// Holds kept for listing, newest last.
@@ -63,8 +64,6 @@ const SLOTS: usize = 2048;
 /// The longest run of ticks without a new frame that counts as a hold.
 /// Longer runs are the picture stopping, not a missed frame.
 const MAX_HOLD_TICKS: u32 = 2;
-/// The busy window never exceeds this many ticks.
-const WINDOW_MAX: usize = 512;
 
 /// What one tick took from the capture pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,7 +76,8 @@ pub struct Drain {
     /// Compositor time of the newest frame taken (the one encoded).
     pub newest: Option<i64>,
     /// The tick found nothing at first and waited for a frame
-    /// (`crate::frame_wait`); `frames` is what it had in the end.
+    /// (`crate::frame_wait`); `frames` is what it had in the end. Set by the
+    /// video loop, never by `Capture::latest`.
     pub waited: bool,
 }
 
@@ -146,12 +146,8 @@ struct Before {
 pub struct HoldTracker {
     /// The recording frame interval, 100 ns units.
     frame: i64,
-    // Busy window: whether each of the last `window` ticks had a new frame.
-    window: usize,
-    bits: [u64; WINDOW_MAX / 64],
-    pos: usize,
-    filled: usize,
-    new_in_window: usize,
+    /// The last second of this run's ticks, for whether the picture is busy.
+    window: BusyWindow,
     // The run of ticks without a new frame.
     last_tick: Option<i64>,
     before: Option<Before>,
@@ -181,11 +177,7 @@ impl HoldTracker {
         let fps = fps.max(1);
         Self {
             frame: HNS_PER_SECOND / i64::from(fps),
-            window: (fps as usize).clamp(1, WINDOW_MAX),
-            bits: [0; WINDOW_MAX / 64],
-            pos: 0,
-            filled: 0,
-            new_in_window: 0,
+            window: BusyWindow::new(fps),
             last_tick: None,
             before: None,
             empty_run: 0,
@@ -217,17 +209,14 @@ impl HoldTracker {
 
     /// Starts a new run: the next tick has no neighbour before it.
     fn reset_run(&mut self) {
-        self.bits = [0; WINDOW_MAX / 64];
-        self.pos = 0;
-        self.filled = 0;
-        self.new_in_window = 0;
+        self.window.reset();
         self.last_tick = None;
         self.before = None;
         self.empty_run = 0;
     }
 
     /// Records one tick. `tick` is the encoded frame's scheduled time,
-    /// `read_at` when the pool was read, `drain` what it held. A tick read
+    /// `read_at` when the pool was last read, `drain` what it held. A tick read
     /// a frame or more after `tick` means the video loop was running late.
     fn tick(&mut self, tick: i64, read_at: i64, drain: Drain) {
         // A stall that skipped ticks, or a restart: the ticks either side
@@ -240,7 +229,8 @@ impl HoldTracker {
         self.last_tick = Some(tick);
         let late = read_at - tick >= self.frame;
         let new = drain.frames > 0;
-        let busy = self.push_window(new);
+        self.window.push(drain.frames);
+        let busy = self.window.busy();
         let facts = TickFacts {
             busy,
             thrown: drain.frames.saturating_sub(1),
@@ -298,21 +288,6 @@ impl HoldTracker {
             took_next: drain.newest.map(|n| n - tick >= self.frame / 2),
         });
         self.empty_run = 0;
-    }
-
-    /// Adds a tick to the busy window; returns whether the picture is busy:
-    /// the last second's ticks (a sliding window, full) had at least 85% new
-    /// frames.
-    fn push_window(&mut self, new: bool) -> bool {
-        let (word, bit) = (self.pos / 64, 1u64 << (self.pos % 64));
-        let old = self.bits[word] & bit != 0;
-        if old != new {
-            self.bits[word] ^= bit;
-        }
-        self.new_in_window = self.new_in_window + usize::from(new) - usize::from(old);
-        self.filled = (self.filled + 1).min(self.window);
-        self.pos = (self.pos + 1) % self.window;
-        self.filled == self.window && self.new_in_window * 100 >= self.window * 85
     }
 
     fn push_hold(&mut self, hold: Hold) {
