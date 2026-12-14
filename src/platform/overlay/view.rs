@@ -7,7 +7,7 @@
 //! has to measure.
 //!
 //! The look follows Clipster's stylesheet (raised `.btn` faces, `.seg`
-//! segmented controls, `kbd` pills, `.vcard` thumbnails) with a green
+//! segmented controls, `kbd` pills, `.vcard` thumbnails) with a blue
 //! accent. Layout runs on the 8 DIP grid where it can: `PAD` (24) around
 //! the panel, 8 between related controls, 40 per settings row; control
 //! internals use Clipster's exact paddings (10 in buttons, 2 in segmented
