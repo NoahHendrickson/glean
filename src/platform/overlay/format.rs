@@ -191,7 +191,7 @@ pub fn megabytes(mb: u64) -> String {
 }
 
 /// The key part of a hotkey, spelled the way `Hotkey::parse` accepts it.
-/// Returns None for keys glean can't register (see `config::Key`).
+/// Returns None for keys glean can't register (see `hotkey::Key`).
 pub fn key_name(vk: u16) -> Option<String> {
     Some(match vk {
         // VK_F1..VK_F24

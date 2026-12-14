@@ -14,6 +14,7 @@ pub mod disk_ring;
 pub mod frame_wait;
 pub mod health;
 pub mod holds;
+pub mod hotkey;
 pub mod icons;
 pub mod max_bitrate;
 pub mod media;

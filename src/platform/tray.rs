@@ -44,7 +44,8 @@ use super::app::{self, App, Notice, SaveResult};
 use super::overlay::{Action, Model, Overlay, clip_detail, show_notice};
 use super::updater;
 use crate::chime::Chime;
-use crate::config::{Hotkey, Key, NoticeCorner};
+use crate::config::NoticeCorner;
+use crate::hotkey::{Hotkey, Key};
 use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;

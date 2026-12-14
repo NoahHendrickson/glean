@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
+use crate::config::{Config, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
+use crate::hotkey::Hotkey;
 use crate::media::VideoCodec;
 use crate::rate_control::{QualityOption, RateControl};
 use crate::update::Tone;
