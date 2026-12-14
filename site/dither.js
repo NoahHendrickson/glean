@@ -29,30 +29,16 @@
   canvas.style.setProperty('--ty', String(PAD_T / SRC_ROWS));
   var ctx = canvas.getContext('2d');
 
-  // TEMPORARY, remove before the pull request: ?dither=N switches between looks so the
-  // owner can compare them on the preview server. 0 is the look at 159ce7f.
-  //   half:   the blue half-light (and the blue specks)
-  //   blues:  how many of the specks are that blue (the rest: one green, one purple, one cream)
-  //   cream:  where the cream checker starts in the light band (0 to 1) and how fast it fills
-  //   faceCream: the same pair on the face
-  //   rim:    on the face, cream only left of this range across the art (full left of the
-  //           first value, none right of the second): the lit left edge keeps its highlight
-  //   calm:   how much of the face (0 to 1) is kept clear of the white, green and purple specks
-  //   SHADOW, MID, LIGHT: the tone bands
-  var LOOKS = {
-    0: { half: '#0f4596', blues: 3, cream: [.45, 1.1], faceCream: [.45, 1.1], rim: [1, 2], calm: 0, SHADOW: .3, MID: .45, LIGHT: .6 },
-    1: { half: '#3d80de', blues: 6, cream: [.8, .75], faceCream: [.45, 1.1], rim: [.5, .55], calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 },
-    2: { half: '#4f8ee6', blues: 6, cream: [.8, .75], faceCream: [.45, 1.1], rim: [.5, .55], calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 },
-    3: { half: '#1a50a8', blues: 6, cream: [.8, .75], faceCream: [.45, 1.1], rim: [.5, .55], calm: 1, SHADOW: .3, MID: .45, LIGHT: .6 }
-  };
-  var look = LOOKS[(/[?&]dither=(\d)/.exec(location.search) || [])[1]] || LOOKS[1];
-
-  // Ramp from shadow to light (null is the page showing through: blue half-light,
-  // orange, cream) and the loose specks scattered through the shadows
+  // Ramp from shadow to light (null is the page showing through: a blue half-light a
+  // little lighter than the page, so shading reads as thin texture; orange; cream)
+  // and the loose specks scattered through the shadows, mostly that blue
   var pal = {
-    ramp: [null, look.half, '#f08c2c', '#f6e7cc'],
-    specks: Array(look.blues).fill(look.half).concat(['#55c25a', '#c45ad6', '#f6e7cc'])
+    ramp: [null, '#3d80de', '#f08c2c', '#f6e7cc'],
+    specks: ['#3d80de', '#3d80de', '#3d80de', '#3d80de', '#3d80de', '#3d80de', '#55c25a', '#c45ad6', '#f6e7cc']
   };
+
+  // Where the cream checker starts in the light band (0 to 1) and how fast it fills
+  var CREAM = .8, FILL = .75;
 
   function rgba(hex) {
     if (!hex) return [0, 0, 0, 0];
@@ -157,7 +143,7 @@
       // There specks turn into the plain blue half-light, and the lights carry no
       // specks and no cream, so the face reads as one clean orange shape
       var hx = (x / SRC_COLS - .62) / .22, hy = (y / SRC_ROWS - .25) / .18;
-      hush[i] = look.calm * Math.min(1, Math.max(0, (Math.exp(-(hx * hx + hy * hy)) - .25) / .35));
+      hush[i] = Math.min(1, Math.max(0, (Math.exp(-(hx * hx + hy * hy)) - .25) / .35));
       if (hash(i + 4 * n) < hush[i]) pick[i] = 0;
       // Pixels that can break away: lit ones, and some of the blue half-light so her
       // darker side sheds too
@@ -185,7 +171,7 @@
 
   // Tone bands: below SHADOW nothing, loose specks up to MID, a blue scatter up to
   // LIGHT, then orange into the orange and cream checker
-  var SHADOW = look.SHADOW, MID = look.MID, LIGHT = look.LIGHT;
+  var SHADOW = .3, MID = .45, LIGHT = .6;
 
   function colourOf(i, x, y, v, g) {
     if (v < SHADOW) return g < .22 ? specks[pick[i]] : clear;
@@ -193,11 +179,9 @@
     if (v < LIGHT) return g < .08 ? specks[pick[i]] : ramp[1];
     var u = Math.min(1, (v - LIGHT) / (1 - LIGHT));
     if (g > .96 && hush[i] < .5) return specks[pick[i]];
-    var h = hush[i], c0 = look.cream[0] + (look.faceCream[0] - look.cream[0]) * h;
-    var gain = look.cream[1] + (look.faceCream[1] - look.cream[1]) * h;
-    // On the face the cream keeps to its lit left edge; the rest of the face stays orange
-    if (h > 0) u *= 1 - h + h * Math.min(1, Math.max(0, (look.rim[1] - x / SRC_COLS) / (look.rim[1] - look.rim[0])));
-    return u > c0 && BAYER[(y & 1) * 2 + (x & 1)] * .8 + g * .2 < (u - c0) * gain ? ramp[3] : ramp[2];
+    // none on the face itself: the start moves to the top of the band there
+    var c0 = CREAM + (1 - CREAM) * hush[i];
+    return u > c0 && BAYER[(y & 1) * 2 + (x & 1)] * .8 + g * .2 < (u - c0) * FILL ? ramp[3] : ramp[2];
   }
 
   // Wind: exactly diagonal, one cell right for one cell up, so everything stays on the grid
