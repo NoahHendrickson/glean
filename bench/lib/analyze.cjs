@@ -102,9 +102,12 @@ async function analyzeRun(runDir, sceneData) {
             problems.push(`the replay is ${replay.info.video.width}x${replay.info.video.height}, not the scene's size`);
         }
     }
-    // A recording is judged when the run asked for one. Instant Replay is
-    // not sent a start and a stop, so its runs have none to judge.
-    const recordAsked = scenario.record && Boolean(player.events['record-start']);
+    // A recording is judged when the run's recorder takes a start and a
+    // stop; Instant Replay is sent neither. Not decided from what the source
+    // logged: a run cut short before its recording still owes one. (Runs
+    // saved before `records` was written are told by the recorder's name.)
+    const takesRecord = run.recorder && (run.recorder.records ?? run.recorder.name !== 'nvidia');
+    const recordAsked = scenario.record && takesRecord;
     const recording = recordAsked ? await read('recording', run.clips.recording, { ...base, withQuality: false }) : null;
     if (recording) {
         put('recording', {
