@@ -15,7 +15,10 @@
 //! after it (or when there was nothing to bring across). A start that was
 //! cut short leaves "pending", and the next start finishes the steps left,
 //! using the settings file already there. With no marker, an existing
-//! `reverie.toml` means there is nothing to do. The log isn't copied.
+//! `reverie.toml` means there is nothing to do. A marker that can't be
+//! read or written, or says anything else, fails closed: nothing more is
+//! carried over, and there is no takeover and no card. The log isn't
+//! copied.
 //!
 //! Only use this holding the single-instance lock, which also means glean
 //! isn't running (see `platform::tray::single_instance`).
@@ -97,10 +100,15 @@ impl Import {
     pub fn begin(glean: GleanDirs, to: Targets) -> Self {
         let step = match fs::read_to_string(to.settings_dir.join(MARKER)) {
             Ok(marker) if marker == PENDING => resume(&glean, &to),
-            Ok(_) => Step::Nothing,
+            Ok(marker) if marker == DONE => Step::Nothing,
             Err(e) if e.kind() == io::ErrorKind::NotFound => no_marker(&glean, &to),
+            // Fails closed: nothing more is carried over, no takeover, no card.
+            Ok(marker) => {
+                log::error!("rename: the marker says {marker:?}, so nothing is carried over");
+                Step::Nothing
+            }
             Err(e) => {
-                log::error!("rename: reading the marker failed, so nothing is copied: {e}");
+                log::error!("rename: reading the marker failed, so nothing is carried over: {e}");
                 Step::Nothing
             }
         };
@@ -120,7 +128,10 @@ impl Import {
             }),
             Step::Loaded => {
                 let autostart = take_over();
-                mark(&self.to, DONE);
+                if !mark(&self.to, DONE) {
+                    // Fails closed: no card until a start can say it's done.
+                    return None;
+                }
                 Some(match autostart {
                     // Which entries are left isn't known for sure: the log says.
                     Autostart::Failed(_) => Notice {
@@ -202,10 +213,13 @@ fn failed(to: &Targets, e: &io::Error) -> Step {
     Step::Failed
 }
 
-fn mark(to: &Targets, state: &str) {
-    if let Err(e) = write_marker(to, state) {
+/// Whether the marker now says `state`.
+fn mark(to: &Targets, state: &str) -> bool {
+    let written = write_marker(to, state);
+    if let Err(e) = &written {
         log::error!("rename: marking the carry-over {state} failed: {e}");
     }
+    written.is_ok()
 }
 
 /// Written beside and renamed into place, so it is never half there.
@@ -666,8 +680,87 @@ mod tests {
         assert_eq!(s.marker().as_deref(), Some(DONE));
     }
 
-    /// Holds glean's settings file so it can't be read: on Windows, open
-    /// with no sharing; elsewhere, with its permissions removed.
+    /// Writes of the marker fail while its temporary file is a folder.
+    fn block_marker_writes(s: &Scratch) -> PathBuf {
+        let tmp = s.settings_dir().join(MARKER).with_extension("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn an_unreadable_marker_fails_closed() {
+        // Cut short after "pending", with and without the settings copy.
+        for copied in [true, false] {
+            let s = Scratch::new(&format!("marker-unreadable-{copied}"));
+            s.glean_install();
+            if copied {
+                s.cut_after_copy();
+            } else {
+                s.make_folder();
+                fs::write(s.settings_dir().join(MARKER), PENDING).unwrap();
+            }
+            let marker = s.settings_dir().join(MARKER);
+            let _guard = unreadable(&marker);
+            if fs::read(&marker).is_ok() {
+                return; // Rights that read anything (root): nothing to test.
+            }
+            let mut run = with_glean();
+            assert!(s.start(&mut run).is_empty(), "{copied}");
+            assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+            assert!(!s.thumbs().exists());
+        }
+    }
+
+    #[test]
+    fn an_unknown_marker_fails_closed() {
+        let s = Scratch::new("marker-unknown");
+        s.glean_install();
+        s.cut_after_copy();
+        fs::write(s.settings_dir().join(MARKER), "pending\r\n").unwrap();
+        let mut run = with_glean();
+        for _ in 0..2 {
+            assert!(s.start(&mut run).is_empty());
+            assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+            assert_eq!(s.marker().as_deref(), Some("pending\r\n"), "left as it is");
+        }
+    }
+
+    #[test]
+    fn a_marker_that_cant_be_written_fails_closed() {
+        // "pending": nothing is copied, and the notice says so.
+        let s = Scratch::new("write-pending");
+        s.glean_install();
+        s.make_folder();
+        block_marker_writes(&s);
+        let mut run = with_glean();
+        assert_eq!(s.start(&mut run), ["glean's settings didn't come across"]);
+        assert_eq!(fs::read_to_string(s.config()).unwrap(), DEFAULTS);
+        assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+
+        // "done", after a copy that doesn't load: the loader's notice only.
+        let s = Scratch::new("write-done-bad");
+        s.glean_install();
+        fs::write(s.glean().config_file(), "[video\n").unwrap();
+        s.make_folder();
+        fs::write(s.settings_dir().join(MARKER), PENDING).unwrap();
+        block_marker_writes(&s);
+        let mut run = with_glean();
+        assert_eq!(s.start(&mut run), ["Settings reset"]);
+        assert!(run.exists(GLEAN_RUN_VALUE) && !run.exists(OWN));
+
+        // "done", after the takeover: no card.
+        let s = Scratch::new("write-done-last");
+        s.glean_install();
+        s.make_folder();
+        fs::write(s.settings_dir().join(MARKER), PENDING).unwrap();
+        block_marker_writes(&s);
+        let mut run = with_glean();
+        assert!(s.start(&mut run).is_empty());
+        assert_eq!(s.marker().as_deref(), Some(PENDING));
+    }
+
+    /// Holds a file so it can't be read: on Windows, open with no
+    /// sharing; elsewhere, with its permissions removed.
     fn unreadable(path: &Path) -> impl Drop {
         #[allow(dead_code)]
         struct Guard(fs::File, PathBuf);
