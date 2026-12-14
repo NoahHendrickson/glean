@@ -5,7 +5,7 @@
 //! 1. Settings: `%APPDATA%\glean\glean.toml` is copied, unchanged, to
 //!    `%APPDATA%\reverie\reverie.toml`, unless that file already exists. It
 //!    keeps `output.folder`, so clips keep going where they did.
-//! 2. Only if the copy loads as it is: glean's gallery thumbnails
+//! 2. Only if the copy loads: glean's gallery thumbnails
 //!    (`%LOCALAPPDATA%\glean\thumbs`), each one Reverie doesn't have yet;
 //! 3. once Reverie is up, glean's "Start with Windows" entry, moved to
 //!    Reverie (`take_over_autostart`); then a card says it's done.
@@ -70,7 +70,6 @@ const DONE: &str = "done";
 /// (`Import::begin`) until Reverie is up (`Import::finish`).
 #[must_use]
 pub struct Import {
-    glean: GleanDirs,
     to: Targets,
     step: Step,
 }
@@ -79,9 +78,8 @@ pub struct Import {
 enum Step {
     /// Nothing left to do.
     Nothing,
-    /// Reverie's settings file is glean's, and it loads.
-    Copied,
-    /// It loaded as it is, and the thumbnails came across.
+    /// Reverie's settings file is glean's and loads, and the thumbnails
+    /// came across: "Start with Windows" and the card follow in `finish`.
     Loaded,
     /// Copying glean's settings failed, for this reason.
     CopyFailed(String),
@@ -96,39 +94,21 @@ impl Import {
         let step = match fs::read_to_string(to.settings_dir.join(MARKER)) {
             Ok(marker) if marker == PENDING => resume(&glean, &to),
             Ok(_) => Step::Nothing,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => start(&glean, &to),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => no_marker(&glean, &to),
             Err(e) => {
                 log::error!("rename: reading the marker failed, so nothing is copied: {e}");
                 Step::Nothing
             }
         };
         log::info!("rename: {step:?}");
-        Self { glean, to, step }
-    }
-
-    /// Once the settings have loaded, `as_is` unless the loader replaced
-    /// them with the defaults. If glean's copy loaded as it is, brings the
-    /// thumbnails across; if it didn't, the carry-over ends here, and the
-    /// loader's notice says what happened.
-    pub fn settings_loaded(&mut self, as_is: bool) {
-        if self.step != Step::Copied {
-            return;
-        }
-        if as_is {
-            let (copied, failed) = copy_thumbs(&self.glean.thumbs(), &self.to.thumbs);
-            log::info!("rename: {copied} thumbnails copied, {failed} failed");
-            self.step = Step::Loaded;
-        } else {
-            mark(&self.to, DONE);
-            self.step = Step::Nothing;
-        }
+        Self { to, step }
     }
 
     /// Once Reverie is up: moves "Start with Windows" over with
     /// `take_over`, marks the carry-over done, and says how it went.
     pub fn finish(self, take_over: impl FnOnce() -> Autostart) -> Option<Notice> {
         match self.step {
-            Step::Nothing | Step::Copied => None,
+            Step::Nothing => None,
             Step::CopyFailed(e) => Some(Notice {
                 title: "glean's settings didn't come across",
                 text: format!(
@@ -152,7 +132,7 @@ impl Import {
 }
 
 /// No marker yet: copies glean's settings, unless Reverie has its own.
-fn start(glean: &GleanDirs, to: &Targets) -> Step {
+fn no_marker(glean: &GleanDirs, to: &Targets) -> Step {
     if to.config_file.exists() {
         mark(to, DONE);
         return Step::Nothing;
@@ -178,7 +158,8 @@ fn start(glean: &GleanDirs, to: &Targets) -> Step {
 }
 
 /// The marker says "pending": copies glean's settings if a previous start
-/// was cut short before they were in place, then checks that they load.
+/// was cut short before they were in place, then checks that they load
+/// and, if they do, brings the thumbnails across.
 fn resume(glean: &GleanDirs, to: &Targets) -> Step {
     if !to.config_file.exists()
         && let Err(e) = copy_file(&glean.config_file(), &to.config_file)
@@ -188,7 +169,11 @@ fn resume(glean: &GleanDirs, to: &Targets) -> Step {
     // Checked here, before the loader can swap a file that doesn't load for
     // the defaults: a later start must never take those for glean's.
     match fs::read(&to.config_file).map_err(anyhow::Error::from).and_then(|bytes| Config::from_file(&bytes)) {
-        Ok(_) => Step::Copied,
+        Ok(_) => {
+            let (copied, failed) = copy_thumbs(&glean.thumbs(), &to.thumbs);
+            log::info!("rename: {copied} thumbnails copied, {failed} failed");
+            Step::Loaded
+        }
         Err(e) => {
             log::warn!("rename: glean's settings don't load ({e:#}), so nothing else is carried over");
             mark(to, DONE);
@@ -368,6 +353,14 @@ mod tests {
             fs::create_dir_all(self.settings_dir()).unwrap();
         }
 
+        /// As a start leaves it when cut short right after the settings
+        /// copy: "pending" and glean's settings in place, no thumbnails.
+        fn cut_after_copy(&self) {
+            self.make_folder();
+            fs::write(self.settings_dir().join(MARKER), PENDING).unwrap();
+            fs::copy(self.glean().config_file(), self.config()).unwrap();
+        }
+
         /// Up to `Import::begin`.
         fn begin(&self) -> Import {
             self.make_folder();
@@ -377,9 +370,8 @@ mod tests {
         /// Up to the settings loading, which returns what the loader would
         /// tell the owner.
         fn load(&self) -> (Import, Option<String>) {
-            let mut import = self.begin();
+            let import = self.begin();
             let problem = load(&self.config());
-            import.settings_loaded(problem.is_none());
             (import, problem)
         }
 
@@ -525,7 +517,7 @@ mod tests {
         // the next start keeps the edit and finishes the rest.
         let s = Scratch::new("exists-pending");
         s.glean_install();
-        drop(s.begin());
+        s.cut_after_copy();
         fs::write(s.config(), "[video]\nfps = 30\n").unwrap();
         let mut run = with_glean();
         assert_eq!(s.start(&mut run), [CARD]);
@@ -565,10 +557,7 @@ mod tests {
     fn cut_short_after_the_settings_copy() {
         let s = Scratch::new("cut-settings");
         s.glean_install();
-        drop(s.begin());
-        assert_eq!(s.marker().as_deref(), Some(PENDING));
-        assert_eq!(fs::read_to_string(s.config()).unwrap(), SETTINGS);
-        assert!(!s.thumbs().exists());
+        s.cut_after_copy();
         // glean's file changing in between doesn't matter: the copy stays.
         fs::write(s.glean().config_file(), "[video]\nfps = 30\n").unwrap();
         let mut run = with_glean();
@@ -583,7 +572,7 @@ mod tests {
     fn cut_short_during_the_thumbnails() {
         let s = Scratch::new("cut-thumbs");
         s.glean_install();
-        drop(s.begin());
+        s.cut_after_copy();
         // One copied, one half copied.
         fs::create_dir_all(s.thumbs()).unwrap();
         fs::write(s.thumbs().join("a.jpg"), b"a").unwrap();

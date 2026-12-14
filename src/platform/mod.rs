@@ -108,13 +108,12 @@ fn start() -> Result<()> {
     std::fs::create_dir_all(&dirs.settings_dir).context("creating settings folder")?;
     // A first start copies glean's settings, and finishes what a cut-short
     // one left (see `crate::rename`).
-    let mut import = rename::begin_import(&dirs);
+    let import = rename::begin_import(&dirs);
     // Only now, holding the lock, is it safe to delete a replay buffer
     // file a power cut left.
     disk::remove_stale(&dirs.replay_buffer);
 
     let (cfg, settings_problem) = paths::load_or_create_config(&dirs.config_file)?;
-    import.settings_loaded(settings_problem.is_none());
     // The size the monitor is captured at, for an automatic maximum; the
     // replay buffer is sized from the same (`App::start`).
     let capture = capture::monitor_size(cfg.video.monitor);
