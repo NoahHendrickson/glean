@@ -30,7 +30,7 @@ use super::render::Renderer;
 use super::theme::{PANEL_HEIGHT, PANEL_WIDTH, Rect};
 use super::thumbnails::Thumbnails;
 use super::view::Kind;
-use super::{AudioDevices, Model, StorageInfo, test_model, test_release};
+use super::{Action, AudioDevices, Model, StorageInfo, test_model, test_release};
 use crate::config::Config;
 use crate::feedback::{MSG_NETWORK, Outcome, SystemInfo};
 use crate::platform::audio::AudioDevice;
@@ -150,8 +150,16 @@ fn sent_with(p: &mut Panel, text: &super::render::Text, outcome: Option<Outcome>
     open_feedback(p, text);
     type_in(p, text, BUG);
     let effects = p.key_down(VK_RETURN, super::format::Mods { ctrl: true, ..Default::default() }).unwrap_or_default();
-    if let (Some(o), Some(Effect::SendReport(_, pending))) = (outcome, effects.into_iter().next()) {
-        *pending.lock().unwrap() = Some(o);
+    let started = effects.into_iter().find_map(|e| match e {
+        Effect::Send(Action::SendReport { id, started, .. }) => Some((id, started)),
+        _ => None,
+    });
+    // The app's side: the send began, and finished with `outcome`.
+    if let (Some(o), Some((id, started))) = (outcome, started) {
+        let mut m = p.model.clone();
+        m.feedback.begin(id, started);
+        m.feedback.finish(id, o);
+        p.set_model(m);
         p.tick();
     }
     p.relayout(text);

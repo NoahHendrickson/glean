@@ -15,8 +15,7 @@
 //! The network call lives in `platform::feedback`; the form in
 //! `platform::overlay::feedback_form` and `feedback_input`.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -249,9 +248,206 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// Where a send's outcome lands: written once by the worker thread, read by
-/// the form. Lives as long as either needs it.
-pub type Pending = Arc<Mutex<Option<Outcome>>>;
+/// How long the form waits for a send, from the moment Send is pressed.
+/// After that it stops waiting and says the report couldn't be confirmed;
+/// the outcome, if it comes later, still counts (see `Tracker`).
+pub const SEND_DEADLINE: Duration = Duration::from_secs(30);
+
+/// What the person has written, kept by the app while no form shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Draft {
+    pub kind: ReportKind,
+    pub text: String,
+    /// What is sent with it, taken when the form opened for it.
+    pub app: Option<AppInfo>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self { kind: ReportKind::Bug, text: String::new(), app: None }
+    }
+}
+
+/// One send, as the app keeps it: from Send pressed to the worker's outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Send {
+    /// Each send has its own, so an outcome can't land on another send.
+    pub id: u64,
+    /// When Send was pressed.
+    pub started: Instant,
+    pub outcome: Option<Outcome>,
+}
+
+/// A send as the form sees it at some moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendView {
+    Waiting,
+    /// `SEND_DEADLINE` passed with no outcome.
+    Unconfirmed,
+    Done(Outcome),
+}
+
+impl Send {
+    pub fn view(&self, now: Instant) -> SendView {
+        match &self.outcome {
+            Some(o) => SendView::Done(o.clone()),
+            None if now.saturating_duration_since(self.started) >= SEND_DEADLINE => SendView::Unconfirmed,
+            None => SendView::Waiting,
+        }
+    }
+}
+
+/// The app's side of the feedback form, beside its update state: the draft
+/// between overlays and the latest send. The overlay sees it through its
+/// model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Feedback {
+    pub draft: Draft,
+    pub send: Option<Send>,
+    /// The latest send whose outcome a form has shown.
+    pub seen: Option<u64>,
+}
+
+impl Feedback {
+    /// The id for a new send.
+    pub fn next_id(&self) -> u64 {
+        self.send.as_ref().map_or(1, |s| s.id + 1)
+    }
+
+    /// A form started send `id`, pressed at `started`. It replaces the
+    /// latest: an outcome for that one is dropped from now on.
+    pub fn begin(&mut self, id: u64, started: Instant) {
+        self.send = Some(Send { id, started, outcome: None });
+    }
+
+    /// A worker's outcome, applied only if it is for the latest send, late
+    /// or not. A success clears the draft. Returns false if it was dropped.
+    pub fn finish(&mut self, id: u64, outcome: Outcome) -> bool {
+        let Some(send) = self.send.as_mut().filter(|s| s.id == id && s.outcome.is_none()) else { return false };
+        if matches!(outcome, Outcome::Sent { .. }) {
+            self.draft = Draft { kind: self.draft.kind, ..Draft::default() };
+        }
+        send.outcome = Some(outcome);
+        true
+    }
+
+    /// An overlay closed with this draft, having shown the outcome of send
+    /// `seen`. A draft from a form that never saw the latest send succeed
+    /// is older than the success, which cleared it: it is not kept.
+    pub fn keep(&mut self, draft: Draft, seen: Option<u64>) {
+        let unseen_success = self.send.as_ref().is_some_and(|s| matches!(s.outcome, Some(Outcome::Sent { .. })) && seen != Some(s.id));
+        if !unseen_success {
+            self.draft = draft;
+        }
+        self.seen = self.seen.max(seen);
+    }
+}
+
+/// The form's state for sending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Editing,
+    Sending,
+    /// `shown` is when the form first showed it: a send can finish while
+    /// the form is closed.
+    Sent { number: Option<u64>, shown: Option<Instant> },
+    Failed(String),
+}
+
+/// What changed when the form caught up with its send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    None,
+    /// The report was filed: the text goes.
+    Sent,
+    /// It failed, or the deadline passed: the text stays, unlocked.
+    Failed,
+}
+
+/// The form's side of a send: its phase, and the send it waits on (one it
+/// started, or found under way when it opened). Kept by the overlay; the
+/// app's `Feedback` comes in through the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tracker {
+    pub phase: Phase,
+    /// The send whose outcome is still to be shown, with when it started,
+    /// and whether the form already stopped waiting for it.
+    waiting: Option<(u64, Instant, bool)>,
+    /// The latest send whose outcome this form showed.
+    pub seen: Option<u64>,
+}
+
+impl Tracker {
+    /// For a form opening on the app's state at `now`.
+    pub fn new(app: &Feedback, now: Instant) -> Self {
+        let mut t = Self { phase: Phase::Editing, waiting: None, seen: app.seen };
+        if let Some(s) = &app.send {
+            match s.view(now) {
+                SendView::Waiting => {
+                    t.phase = Phase::Sending;
+                    t.waiting = Some((s.id, s.started, false));
+                }
+                SendView::Unconfirmed => {
+                    t.phase = Phase::Failed(MSG_UNCONFIRMED.into());
+                    t.waiting = Some((s.id, s.started, true));
+                }
+                // Shown once, then the form is back to editing.
+                SendView::Done(Outcome::Sent { number }) if app.seen != Some(s.id) => {
+                    t.phase = Phase::Sent { number, shown: None };
+                    t.seen = Some(s.id);
+                }
+                SendView::Done(Outcome::Sent { .. }) => {}
+                SendView::Done(Outcome::Failed(m)) => t.phase = Phase::Failed(m),
+            }
+        }
+        t
+    }
+
+    /// The id for a new send, past any this form already used.
+    pub fn next_id(&self, app: &Feedback) -> u64 {
+        app.next_id().max(self.waiting.map_or(0, |(id, ..)| id + 1)).max(self.seen.map_or(0, |id| id + 1))
+    }
+
+    /// Send was pressed at `now` for send `id`.
+    pub fn start(&mut self, id: u64, now: Instant) {
+        self.phase = Phase::Sending;
+        self.waiting = Some((id, now, false));
+    }
+
+    /// Catches up with the app's latest send (`latest`, as the model last
+    /// had it) at `now`. Until the app reports the send, the form keeps its
+    /// own time for the deadline.
+    pub fn update(&mut self, latest: Option<&Send>, now: Instant) -> Change {
+        let Some((id, started, gave_up)) = self.waiting else { return Change::None };
+        let view = match latest {
+            Some(s) if s.id == id => s.view(now),
+            _ => Send { id, started, outcome: None }.view(now),
+        };
+        match view {
+            SendView::Waiting => Change::None,
+            SendView::Unconfirmed if gave_up => Change::None,
+            SendView::Unconfirmed => {
+                self.waiting = Some((id, started, true));
+                self.phase = Phase::Failed(MSG_UNCONFIRMED.into());
+                Change::Failed
+            }
+            SendView::Done(outcome) => {
+                self.waiting = None;
+                self.seen = Some(id);
+                match outcome {
+                    Outcome::Sent { number } => {
+                        self.phase = Phase::Sent { number, shown: None };
+                        Change::Sent
+                    }
+                    Outcome::Failed(m) => {
+                        self.phase = Phase::Failed(m);
+                        Change::Failed
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub const MSG_NETWORK: &str = "Couldn't reach the report service. Check your connection and try again.";
 /// The relay may have filed it: a gateway error, no answer in time, or the
@@ -654,6 +850,135 @@ mod tests {
         let line = log_line(ReportKind::Bug, None, Duration::from_secs(2), c, Some("couldn't resolve the name"));
         assert_eq!(line, "feedback: bug report not sent after 2000 ms: couldn't resolve the name");
         assert_eq!(no_answer(true), (Outcome::Failed(MSG_UNCONFIRMED.into()), Category::Unconfirmed));
+    }
+
+    fn draft(text: &str) -> Draft {
+        Draft { kind: ReportKind::Bug, text: text.into(), app: None }
+    }
+
+    const SENT: Outcome = Outcome::Sent { number: Some(9) };
+
+    #[test]
+    fn a_send_waits_until_its_deadline_then_is_unconfirmed() {
+        let t0 = Instant::now();
+        let mut app = Feedback { draft: draft("it froze"), ..Feedback::default() };
+        let mut form = Tracker::new(&app, t0);
+        let id = form.next_id(&app);
+        form.start(id, t0);
+        app.begin(id, t0);
+        assert_eq!(form.phase, Phase::Sending);
+        assert_eq!(form.update(app.send.as_ref(), t0 + SEND_DEADLINE - Duration::from_millis(1)), Change::None);
+        assert_eq!(form.phase, Phase::Sending);
+        assert_eq!(form.update(app.send.as_ref(), t0 + SEND_DEADLINE), Change::Failed);
+        assert_eq!(form.phase, Phase::Failed(MSG_UNCONFIRMED.into()));
+        // Said once.
+        assert_eq!(form.update(app.send.as_ref(), t0 + 2 * SEND_DEADLINE), Change::None);
+        assert_eq!(app.draft.text, "it froze", "the draft is kept");
+    }
+
+    #[test]
+    fn a_late_outcome_counts_as_if_in_time() {
+        let t0 = Instant::now();
+        let mut app = Feedback::default();
+        let mut form = Tracker::new(&app, t0);
+        form.start(1, t0);
+        app.begin(1, t0);
+        app.keep(draft("it froze"), form.seen);
+        let late = t0 + SEND_DEADLINE + Duration::from_secs(5);
+        assert_eq!(form.update(app.send.as_ref(), late), Change::Failed);
+        assert!(app.finish(1, SENT), "late, but for the latest send");
+        assert_eq!(app.draft.text, "", "a success clears the draft");
+        assert_eq!(form.update(app.send.as_ref(), late), Change::Sent);
+        assert_eq!(form.phase, Phase::Sent { number: Some(9), shown: None });
+        assert_eq!(form.seen, Some(1));
+        assert_eq!(form.update(app.send.as_ref(), late), Change::None);
+        // A late failure is shown as it would have been.
+        let mut app = Feedback::default();
+        let mut form = Tracker::new(&app, t0);
+        form.start(1, t0);
+        app.begin(1, t0);
+        form.update(app.send.as_ref(), late);
+        app.finish(1, Outcome::Failed(MSG_NETWORK.into()));
+        assert_eq!(form.update(app.send.as_ref(), late), Change::Failed);
+        assert_eq!(form.phase, Phase::Failed(MSG_NETWORK.into()));
+    }
+
+    #[test]
+    fn an_outcome_for_a_replaced_send_is_dropped() {
+        let t0 = Instant::now();
+        let mut app = Feedback::default();
+        let mut form = Tracker::new(&app, t0);
+        form.start(form.next_id(&app), t0);
+        app.begin(1, t0);
+        let t1 = t0 + SEND_DEADLINE;
+        form.update(app.send.as_ref(), t1);
+        // Sent again after the deadline: a new id.
+        let id = form.next_id(&app);
+        assert_eq!(id, 2);
+        form.start(id, t1);
+        app.begin(id, t1);
+        assert!(!app.finish(1, SENT), "the first send's outcome is dropped");
+        assert_eq!(app.send.as_ref().map(|s| s.outcome.clone()), Some(None));
+        assert_eq!(form.update(app.send.as_ref(), t1 + Duration::from_secs(1)), Change::None);
+        assert_eq!(form.phase, Phase::Sending);
+        assert!(app.finish(2, Outcome::Failed(MSG_GENERIC.into())));
+        assert!(!app.finish(2, SENT), "one outcome per send");
+        assert_eq!(form.update(app.send.as_ref(), t1 + Duration::from_secs(2)), Change::Failed);
+    }
+
+    #[test]
+    fn the_form_keeps_its_own_time_until_the_app_reports_the_send() {
+        // The action never reached the app: the deadline still ends the wait.
+        let t0 = Instant::now();
+        let app = Feedback::default();
+        let mut form = Tracker::new(&app, t0);
+        form.start(1, t0);
+        assert_eq!(form.update(None, t0 + Duration::from_secs(29)), Change::None);
+        assert_eq!(form.update(None, t0 + SEND_DEADLINE), Change::Failed);
+        assert_eq!(form.next_id(&app), 2, "past the id it used");
+    }
+
+    #[test]
+    fn a_form_opening_shows_the_latest_send() {
+        let t0 = Instant::now();
+        let mut app = Feedback::default();
+        assert_eq!(Tracker::new(&app, t0).phase, Phase::Editing);
+        app.begin(1, t0);
+        assert_eq!(Tracker::new(&app, t0 + Duration::from_secs(1)).phase, Phase::Sending);
+        let mut late = Tracker::new(&app, t0 + SEND_DEADLINE);
+        assert_eq!(late.phase, Phase::Failed(MSG_UNCONFIRMED.into()));
+        app.finish(1, SENT);
+        // A success no form showed yet shows once.
+        let mut form = Tracker::new(&app, t0);
+        assert_eq!(form.phase, Phase::Sent { number: Some(9), shown: None });
+        assert_eq!(late.update(app.send.as_ref(), t0 + SEND_DEADLINE), Change::Sent);
+        app.keep(draft(""), form.seen);
+        form = Tracker::new(&app, t0);
+        assert_eq!(form.phase, Phase::Editing);
+        // A failure shows until the next send.
+        app.begin(2, t0);
+        app.finish(2, Outcome::Failed(MSG_NETWORK.into()));
+        assert_eq!(Tracker::new(&app, t0).phase, Phase::Failed(MSG_NETWORK.into()));
+    }
+
+    #[test]
+    fn a_draft_older_than_a_success_is_not_kept() {
+        let t0 = Instant::now();
+        let mut app = Feedback::default();
+        app.begin(1, t0);
+        app.finish(1, SENT);
+        // The overlay closed before it saw the success.
+        app.keep(draft("the text that was sent"), None);
+        assert_eq!(app.draft.text, "");
+        // One that saw it keeps what was typed since.
+        app.keep(draft("a new thought"), Some(1));
+        assert_eq!(app.draft.text, "a new thought");
+        assert_eq!(app.seen, Some(1));
+        // A failure keeps the draft.
+        app.begin(2, t0);
+        app.finish(2, Outcome::Failed(MSG_NETWORK.into()));
+        app.keep(draft("try again"), Some(1));
+        assert_eq!(app.draft.text, "try again");
     }
 
     #[test]

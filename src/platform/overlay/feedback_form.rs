@@ -7,16 +7,17 @@
 //! every key and click, like an open dropdown, and the app's global hotkeys
 //! are suspended, so typing can't fire one.
 //!
-//! The form outlives the overlay window: a draft, a failed send's message
-//! and a send still under way are kept for the next time the panel opens
-//! (see `restore`), until the app quits.
+//! The form outlives the overlay window: the draft and the latest send are
+//! the app's (`Model::feedback`, kept with `Action::KeepFeedback` when the
+//! overlay closes), so a draft, a failed send's message and a send still
+//! under way are there the next time the panel opens, until the app quits.
 
-use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::feedback::{AppInfo, COUNTER_FROM, MAX_TEXT, Outcome, Pending, ReportKind, SystemInfo};
+use crate::feedback::{AppInfo, COUNTER_FROM, Change, Draft, Feedback, MAX_TEXT, Phase, ReportKind, SystemInfo, Tracker};
 
+use super::Action;
 use super::panel::{Effect, Id, Panel};
 use super::render::Text;
 use super::textbox::{self, TextBox};
@@ -79,22 +80,12 @@ pub enum Part {
     Send,
 }
 
-#[derive(Clone)]
-pub enum Phase {
-    Editing,
-    Sending(Pending),
-    /// `shown` is when the form first showed it: a send can finish while
-    /// the form is closed.
-    Sent { number: Option<u64>, shown: Option<Instant> },
-    Failed(String),
-}
-
-#[derive(Clone)]
 pub struct FeedbackForm {
     pub open: bool,
     pub kind: ReportKind,
     pub text: TextBox,
-    pub phase: Phase,
+    /// The form's phase, and the send it waits on.
+    pub sends: Tracker,
     /// The exact values sent are listed.
     pub details: bool,
     /// What is sent with this draft: taken when the form opens for a new
@@ -105,41 +96,32 @@ pub struct FeedbackForm {
     pub read_system: fn(&Config) -> SystemInfo,
 }
 
-thread_local! {
-    /// The form between overlay windows. The overlay lives on the UI thread.
-    static KEPT: RefCell<Option<FeedbackForm>> = const { RefCell::new(None) };
-}
-
-impl Default for FeedbackForm {
-    fn default() -> Self {
+impl FeedbackForm {
+    /// The form, closed, on the app's draft and latest send.
+    pub fn new(app: &Feedback) -> Self {
+        let mut text = TextBox::new(MAX_TEXT);
+        text.insert(&app.draft.text);
         Self {
             open: false,
-            kind: ReportKind::Bug,
-            text: TextBox::new(MAX_TEXT),
-            phase: Phase::Editing,
+            kind: app.draft.kind,
+            text,
+            sends: Tracker::new(app, Instant::now()),
             details: false,
-            app: None,
+            app: app.draft.app.clone(),
             read_system: crate::platform::feedback::system_info,
         }
     }
-}
 
-impl FeedbackForm {
-    /// The form as the last overlay left it, closed.
-    pub fn restore() -> Self {
-        KEPT.with(|k| k.borrow().clone()).unwrap_or_default()
-    }
-
-    fn keep(&self) {
-        KEPT.with(|k| *k.borrow_mut() = Some(self.clone()));
+    pub fn phase(&self) -> &Phase {
+        &self.sends.phase
     }
 
     pub fn sending(&self) -> bool {
-        matches!(self.phase, Phase::Sending(_))
+        matches!(self.sends.phase, Phase::Sending)
     }
 
     pub(super) fn sent(&self) -> bool {
-        matches!(self.phase, Phase::Sent { .. })
+        matches!(self.sends.phase, Phase::Sent { .. })
     }
 
     /// Nothing can be edited: a send is under way or has just finished.
@@ -193,7 +175,7 @@ impl Panel {
             let sys = (f.read_system)(&self.model.settings);
             f.app = Some(AppInfo::new(&sys, &self.model.settings, self.model.capture_size));
         }
-        if let Phase::Sent { shown, .. } = &mut f.phase {
+        if let Phase::Sent { shown, .. } = &mut f.sends.phase {
             shown.get_or_insert_with(Instant::now);
         }
         let part = if f.locked() { Part::Cancel } else { Part::Text };
@@ -207,7 +189,7 @@ impl Panel {
         f.open = false;
         f.text.end_drag();
         if f.sent() {
-            f.phase = Phase::Editing;
+            f.sends.phase = Phase::Editing;
         }
         self.focus = Some(Id::Feedback);
         self.pressed = None;
@@ -216,37 +198,36 @@ impl Panel {
         self.save_now(out);
     }
 
-    /// The overlay is closing: keep the form for the next one.
-    pub(super) fn keep_feedback(&mut self) {
+    /// The overlay is closing: the app keeps the draft for the next one.
+    pub(super) fn keep_feedback(&mut self, out: &mut Vec<Effect>) {
         let f = &mut self.feedback;
         f.open = false;
         f.text.end_drag();
-        if matches!(f.phase, Phase::Sent { shown: Some(_), .. }) {
-            f.phase = Phase::Editing;
-        }
-        f.keep();
+        let draft = Draft { kind: f.kind, text: f.text.text().to_string(), app: f.app.clone() };
+        out.push(Effect::Send(Action::KeepFeedback { draft: Box::new(draft), seen: f.sends.seen }));
     }
 
-    /// Picks up a finished send, and closes the form a while after "Sent".
+    /// Catches up with the send the form waits on (the app's, through the
+    /// model), and closes the form a while after "Sent".
     pub(super) fn feedback_tick(&mut self, out: &mut Vec<Effect>) {
+        let now = Instant::now();
         let f = &mut self.feedback;
-        if let Phase::Sending(p) = &f.phase {
-            match p.lock().ok().and_then(|mut s| s.take()) {
-                Some(Outcome::Sent { number }) => {
-                    f.text.clear();
-                    f.app = None;
-                    f.phase = Phase::Sent { number, shown: f.open.then(Instant::now) };
+        match f.sends.update(self.model.feedback.send.as_ref(), now) {
+            Change::None => {}
+            Change::Sent => {
+                f.text.clear();
+                f.app = None;
+                if let Phase::Sent { shown, .. } = &mut f.sends.phase {
+                    *shown = f.open.then_some(now);
                 }
-                Some(Outcome::Failed(m)) => {
-                    f.phase = Phase::Failed(m);
-                    if f.open {
-                        self.focus = Some(Id::Form(Part::Send));
-                    }
+            }
+            Change::Failed => {
+                if f.open {
+                    self.focus = Some(Id::Form(Part::Send));
                 }
-                None => {}
             }
         }
-        if let Phase::Sent { shown: Some(at), .. } = self.feedback.phase
+        if let Phase::Sent { shown: Some(at), .. } = self.feedback.sends.phase
             && at.elapsed() >= SENT_FOR
         {
             self.close_feedback(out);
@@ -307,7 +288,7 @@ impl Panel {
         y += CONTROL_H + 12.0;
 
         let box_h = rows as f32 * textbox::LINE_H + 2.0 * textbox::INSET_Y;
-        if let Phase::Sent { number, .. } = &f.phase {
+        if let Phase::Sent { number, .. } = f.phase() {
             let card = Rect::new(left, y, inner_w, box_h);
             items.push(item(card, None, true, Kind::Fill { color: CARD, radius: RADIUS }));
             let mid = card.center_y();
@@ -343,7 +324,7 @@ impl Panel {
                     }
                 }
             }
-            if let Phase::Failed(m) = &f.phase {
+            if let Phase::Failed(m) = f.phase() {
                 y += 8.0;
                 for line in wrapped(text, m, Font::Caption, inner_w) {
                     items.push(label(Rect::new(left, y, inner_w, LINE), line, Font::Caption, Align::Leading, RED));

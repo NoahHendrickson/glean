@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::config::{Config, Hotkey, NoticeCorner, OverlayMonitor, ReplayStorage, TrackLayout};
-use crate::feedback::{Pending, Report};
 use crate::media::VideoCodec;
 use crate::rate_control::{QualityOption, RateControl};
 use crate::update::Tone;
@@ -360,8 +359,6 @@ pub enum Effect {
     Copy(String),
     /// Cut the feedback form's selection to the clipboard (`form_cut`).
     Cut,
-    /// Send a report on a worker thread; its outcome lands in the slot.
-    SendReport(Box<Report>, Pending),
 }
 
 pub enum Status {
@@ -426,12 +423,14 @@ pub struct Panel {
     /// When an update check last finished while the panel was open. "Up
     /// to date" shows for a few seconds after it, then goes away.
     check_finished: Option<Instant>,
-    /// The feedback form behind the bug button, kept between overlays.
+    /// The feedback form behind the bug button. Its draft and sends are
+    /// the app's (`Model::feedback`), so they outlive the overlay.
     pub feedback: FeedbackForm,
 }
 
 impl Panel {
     pub fn new(model: Model, size: (f32, f32)) -> Self {
+        let feedback = FeedbackForm::new(&model.feedback);
         Self {
             autostart_sent: None,
             model,
@@ -460,7 +459,7 @@ impl Panel {
             save_at: None,
             sent: None,
             install_armed_at: None,
-            feedback: FeedbackForm::restore(),
+            feedback,
         }
     }
 
@@ -937,7 +936,7 @@ impl Panel {
     /// kept only if it's valid).
     pub fn on_close(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
-        self.keep_feedback();
+        self.keep_feedback(&mut out);
         self.set_capture(None, &mut out);
         self.dropdown = None;
         self.commit_length(false);

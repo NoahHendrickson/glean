@@ -10,9 +10,10 @@
 //! `Action`s. The overlay owns no state beyond its UI.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::feedback::{Draft, Feedback, Report};
 use crate::update::UpdateState;
 
 mod clipboard;
@@ -122,6 +123,8 @@ pub struct Model {
     /// Update checks: the last result, work in progress, and the update on
     /// offer, if any.
     pub update: UpdateState,
+    /// The feedback form's draft between overlays and the latest send.
+    pub feedback: Feedback,
 }
 
 /// A quiet model for tests: replay on with nothing buffered, no clips or
@@ -147,6 +150,7 @@ fn test_model(settings: Config) -> Model {
         storage: StorageInfo::default(),
         audio_devices: AudioDevices::default(),
         update: UpdateState::default(),
+        feedback: Feedback::default(),
     }
 }
 
@@ -189,6 +193,12 @@ pub enum Action {
     /// Download, verify and install the offered update, then restart
     /// glean. Only ever sent from a click on "Update to X.Y.Z".
     InstallUpdate,
+    /// Send a feedback report on a worker thread: send `id`, pressed at
+    /// `started`. Its outcome comes back to `Model::feedback`.
+    SendReport { id: u64, started: Instant, report: Box<Report> },
+    /// The overlay is closing: keep the feedback form's draft, and note the
+    /// latest send whose outcome it showed (`Feedback::keep`).
+    KeepFeedback { draft: Box<Draft>, seen: Option<u64> },
     /// The window was destroyed (closed itself or was closed). The app
     /// drops its handle; ignore it if a newer overlay is already open.
     Closed,

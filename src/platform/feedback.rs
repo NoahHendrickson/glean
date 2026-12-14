@@ -19,7 +19,7 @@ use windows::core::w;
 
 use super::http;
 use crate::config::Config;
-use crate::feedback::{self, Category, MAX_RESPONSE_BYTES, MSG_GENERIC, Outcome, Pending, RELAY_URL, Report, SystemInfo};
+use crate::feedback::{self, Category, MAX_RESPONSE_BYTES, Outcome, RELAY_URL, Report, SystemInfo};
 
 /// Per-step timeouts, in milliseconds (resolve, connect, send, receive):
 /// 15 s in all.
@@ -73,24 +73,15 @@ fn os_version() -> String {
     feedback::os_line(build, read.is_ok().then_some(revision))
 }
 
-/// Sends `report` on a worker thread and puts the outcome in `pending`.
-/// Nothing waits for the thread: if the app quits first, it simply ends
-/// with the process.
-pub fn spawn(report: Report, pending: Pending) {
-    let slot = pending.clone();
-    let started = std::thread::Builder::new().name("feedback".into()).spawn(move || {
+/// Sends `report` on a worker thread and hands the outcome to `done`,
+/// there. Nothing waits for the thread: if the app quits first, it simply
+/// ends with the process.
+pub fn spawn(report: Report, done: impl FnOnce(Outcome) + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new().name("feedback".into()).spawn(move || {
         super::background_thread();
-        let outcome = send(&report);
-        if let Ok(mut s) = slot.lock() {
-            *s = Some(outcome);
-        }
-    });
-    if let Err(e) = started {
-        log::error!("feedback: couldn't start the worker thread: {e}");
-        if let Ok(mut s) = pending.lock() {
-            *s = Some(Outcome::Failed(MSG_GENERIC.into()));
-        }
-    }
+        done(send(&report));
+    })?;
+    Ok(())
 }
 
 fn send(report: &Report) -> Outcome {

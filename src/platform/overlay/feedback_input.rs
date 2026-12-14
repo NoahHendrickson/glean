@@ -1,11 +1,12 @@
 //! The feedback form's keys and clicks: what each does while the form is
 //! open. Its state and layout are in `feedback_form`.
 
-use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use crate::feedback::{Pending, Report, ReportKind};
+use crate::feedback::{Report, ReportKind};
 
-use super::feedback_form::{Part, Phase};
+use super::Action;
+use super::feedback_form::Part;
 use super::format::{Mods, VK_ESCAPE, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB};
 use super::panel::{Effect, Id, Panel};
 use super::textbox::{self, KeyOutcome};
@@ -72,10 +73,11 @@ impl Panel {
             return;
         }
         let Some(report) = Report::new(self.feedback.kind, self.feedback.text.text(), self.feedback_app()) else { return };
-        let pending: Pending = Arc::new(Mutex::new(None));
-        self.feedback.phase = Phase::Sending(pending.clone());
+        let now = Instant::now();
+        let id = self.feedback.sends.next_id(&self.model.feedback);
+        self.feedback.sends.start(id, now);
         self.focus = Some(Id::Form(Part::Cancel));
-        out.push(Effect::SendReport(Box::new(report), pending));
+        out.push(Effect::Send(Action::SendReport { id, started: now, report: Box::new(report) }));
     }
 
     /// A typed character while the form is open.
@@ -146,12 +148,11 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
 
     use super::*;
     use crate::config::Config;
-    use crate::feedback::{MSG_NETWORK, Outcome, SystemInfo};
-    use super::super::Action;
+    use crate::feedback::{MSG_NETWORK, MSG_UNCONFIRMED, Outcome, Phase, SEND_DEADLINE, SystemInfo};
+    use super::super::Model;
     use super::super::feedback_form::SENT_FOR;
     use super::super::panel::Tab;
     use super::super::render::Text;
@@ -190,6 +191,40 @@ mod tests {
         for c in s.chars() {
             assert!(p.char_input(c));
         }
+    }
+
+    /// The send a key or click started: its id, when, and the report.
+    fn report_of(out: Vec<Effect>) -> (u64, Instant, Report) {
+        out.into_iter()
+            .find_map(|e| match e {
+                Effect::Send(Action::SendReport { id, started, report }) => Some((id, started, *report)),
+                _ => None,
+            })
+            .expect("no report")
+    }
+
+    /// The app began send `id` at `started` and has its outcome (None: not
+    /// yet), as the panel's next model and tick show it.
+    fn app_replies(p: &mut Panel, id: u64, started: Instant, outcome: Option<Outcome>) {
+        let mut m = p.model.clone();
+        if m.feedback.send.as_ref().is_none_or(|s| s.id != id) {
+            m.feedback.begin(id, started);
+        }
+        if let Some(o) = outcome {
+            assert!(m.feedback.finish(id, o));
+        }
+        p.set_model(m);
+        p.feedback_tick(&mut Vec::new());
+    }
+
+    /// The model the app gives the next overlay, after this one closed.
+    fn kept(out: &[Effect], mut m: Model) -> Model {
+        for e in out {
+            if let Effect::Send(Action::KeepFeedback { draft, seen }) = e {
+                m.feedback.keep((**draft).clone(), *seen);
+            }
+        }
+        m
     }
 
     #[test]
@@ -240,7 +275,7 @@ mod tests {
         click(&mut p, &text, Id::Form(Part::Feedback));
         let out = p.on_close();
         assert_eq!(suspends(&out), [false]);
-        let next = Panel::new(super::super::test_model(Config::default()), (PANEL_WIDTH, PANEL_HEIGHT));
+        let next = Panel::new(kept(&out, p.model.clone()), (PANEL_WIDTH, PANEL_HEIGHT));
         assert!(!next.feedback.open);
         assert_eq!(next.feedback.text.text(), "half a thought");
         assert_eq!(next.feedback.kind, ReportKind::Feedback);
@@ -255,21 +290,22 @@ mod tests {
         assert!(!p.feedback.can_send(), "only spaces");
         type_text(&mut p, "the clip had no sound ");
         let out = p.key_down(VK_RETURN, Mods { ctrl: true, ..Mods::default() }).unwrap();
-        let Some(Effect::SendReport(report, pending)) = out.into_iter().next() else { panic!("no report") };
+        let (id, started, report) = report_of(out);
         assert_eq!(report.text, "the clip had no sound");
         assert_eq!(report.kind, ReportKind::Bug);
         assert!(p.feedback.sending() && !p.feedback.can_send());
         type_text(&mut p, "x");
         assert_eq!(p.feedback.text.text(), "   the clip had no sound ", "locked while sending");
-        *pending.lock().unwrap() = Some(Outcome::Sent { number: Some(7) });
-        let mut out = Vec::new();
-        p.feedback_tick(&mut out);
-        assert!(matches!(p.feedback.phase, Phase::Sent { number: Some(7), shown: Some(_) }));
+        app_replies(&mut p, id, started, None);
+        assert!(p.feedback.sending());
+        app_replies(&mut p, id, started, Some(Outcome::Sent { number: Some(7) }));
+        assert!(matches!(p.feedback.phase(), Phase::Sent { number: Some(7), shown: Some(_) }));
         assert_eq!(p.feedback.text.text(), "");
         // It closes on its own a moment later.
-        p.feedback.phase = Phase::Sent { number: Some(7), shown: Some(Instant::now() - SENT_FOR) };
+        let mut out = Vec::new();
+        p.feedback.sends.phase = Phase::Sent { number: Some(7), shown: Some(Instant::now() - SENT_FOR) };
         p.feedback_tick(&mut out);
-        assert!(!p.feedback.open && matches!(p.feedback.phase, Phase::Editing));
+        assert!(!p.feedback.open && matches!(p.feedback.phase(), Phase::Editing));
         assert_eq!(suspends(&out), [false]);
     }
 
@@ -298,10 +334,9 @@ mod tests {
         open(&mut p, &text);
         assert_eq!(p.feedback.app.as_ref(), Some(&first));
         let out = p.key_down(VK_RETURN, Mods { ctrl: true, ..Mods::default() }).unwrap();
-        let Some(Effect::SendReport(report, pending)) = out.into_iter().next() else { panic!("no report") };
+        let (id, started, report) = report_of(out);
         assert_eq!(report.app, first, "the report carries what was listed");
-        *pending.lock().unwrap() = Some(Outcome::Sent { number: None });
-        p.feedback_tick(&mut Vec::new());
+        app_replies(&mut p, id, started, Some(Outcome::Sent { number: None }));
         p.key_down(VK_ESCAPE, Mods::default());
         // A new draft: a new snapshot, with the display read again.
         open(&mut p, &text);
@@ -317,12 +352,50 @@ mod tests {
         open(&mut p, &text);
         type_text(&mut p, "crash on save");
         let out = p.form_key(VK_RETURN, Mods { ctrl: true, ..Mods::default() }, false);
-        let Some(Effect::SendReport(_, pending)) = out.into_iter().next() else { panic!("no report") };
-        *pending.lock().unwrap() = Some(Outcome::Failed(MSG_NETWORK.into()));
-        p.feedback_tick(&mut Vec::new());
-        assert!(matches!(&p.feedback.phase, Phase::Failed(m) if m == MSG_NETWORK));
+        let (id, started, _) = report_of(out);
+        app_replies(&mut p, id, started, Some(Outcome::Failed(MSG_NETWORK.into())));
+        assert!(matches!(p.feedback.phase(), Phase::Failed(m) if m == MSG_NETWORK));
         assert_eq!(p.feedback.text.text(), "crash on save");
         assert!(p.feedback.can_send());
+    }
+
+    #[test]
+    fn after_the_deadline_the_draft_unlocks_and_a_late_success_still_counts() {
+        let (mut p, text) = panel();
+        open(&mut p, &text);
+        type_text(&mut p, "crash on save");
+        let out = p.form_key(VK_RETURN, Mods { ctrl: true, ..Mods::default() }, false);
+        let (id, started, _) = report_of(out);
+        // The app has had it for the whole deadline, with nothing back.
+        app_replies(&mut p, id, started - SEND_DEADLINE, None);
+        assert!(matches!(p.feedback.phase(), Phase::Failed(m) if m == MSG_UNCONFIRMED));
+        assert!(p.feedback.can_send(), "unlocked");
+        assert_eq!(p.focus, Some(Id::Form(Part::Send)));
+        type_text(&mut p, "x");
+        assert_eq!(p.feedback.text.text(), "crash on save", "the caret is on Send");
+        // The success arrives late: it counts.
+        app_replies(&mut p, id, started, Some(Outcome::Sent { number: Some(3) }));
+        assert!(matches!(p.feedback.phase(), Phase::Sent { number: Some(3), .. }));
+        assert_eq!(p.feedback.text.text(), "");
+    }
+
+    #[test]
+    fn a_send_after_the_deadline_drops_the_first_ones_outcome() {
+        let (mut p, text) = panel();
+        open(&mut p, &text);
+        type_text(&mut p, "crash on save");
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let (first, started, _) = report_of(p.key_down(VK_RETURN, ctrl).unwrap());
+        app_replies(&mut p, first, started - SEND_DEADLINE, None);
+        let (second, started, _) = report_of(p.key_down(VK_RETURN, ctrl).unwrap());
+        assert!(second > first);
+        let mut m = p.model.clone();
+        m.feedback.begin(second, started);
+        assert!(!m.feedback.finish(first, Outcome::Sent { number: Some(1) }), "dropped");
+        p.set_model(m);
+        p.feedback_tick(&mut Vec::new());
+        assert!(p.feedback.sending());
+        assert_eq!(p.feedback.text.text(), "crash on save");
     }
 
     #[test]
@@ -335,9 +408,8 @@ mod tests {
         assert!(out.is_empty() && !p.feedback.sending(), "a repeat doesn't send");
         assert_eq!(p.feedback.text.text(), "crash on save", "nor type a new line");
         let out = p.key_down(VK_RETURN, ctrl).unwrap();
-        let Some(Effect::SendReport(_, pending)) = out.into_iter().next() else { panic!("no report") };
-        *pending.lock().unwrap() = Some(Outcome::Failed(MSG_NETWORK.into()));
-        p.feedback_tick(&mut Vec::new());
+        let (id, started, _) = report_of(out);
+        app_replies(&mut p, id, started, Some(Outcome::Failed(MSG_NETWORK.into())));
         p.focus = Some(Id::Form(Part::Text));
         // Still held after the failure: nothing is sent again.
         let out = p.key_repeat(VK_RETURN, ctrl).unwrap();
@@ -351,13 +423,20 @@ mod tests {
         open(&mut p, &text);
         type_text(&mut p, "x");
         let out = p.form_key(VK_RETURN, Mods { ctrl: true, ..Mods::default() }, false);
-        let Some(Effect::SendReport(_, pending)) = out.into_iter().next() else { panic!("no report") };
-        p.on_close();
-        *pending.lock().unwrap() = Some(Outcome::Sent { number: None });
-        let (mut next, text) = panel();
-        next.feedback_tick(&mut Vec::new());
-        assert!(matches!(next.feedback.phase, Phase::Sent { shown: None, .. }));
+        let (id, started, _) = report_of(out);
+        let mut m = p.model.clone();
+        m.feedback.begin(id, started);
+        let mut m = kept(&p.on_close(), m);
+        // The outcome arrives with no overlay open.
+        assert!(m.feedback.finish(id, Outcome::Sent { number: None }));
+        assert_eq!(m.feedback.draft.text, "");
+        let mut next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT));
+        next.relayout(&text);
+        assert!(matches!(next.feedback.phase(), Phase::Sent { shown: None, .. }));
         open(&mut next, &text);
-        assert!(matches!(next.feedback.phase, Phase::Sent { shown: Some(_), .. }));
+        assert!(matches!(next.feedback.phase(), Phase::Sent { shown: Some(_), .. }));
+        // Shown once: the overlay after that opens on a fresh form.
+        let m = kept(&next.on_close(), next.model.clone());
+        assert!(matches!(Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT)).feedback.phase(), Phase::Editing));
     }
 }

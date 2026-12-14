@@ -397,7 +397,6 @@ impl Shared {
                     clipboard::set_text(self.hwnd.get(), &s);
                 }
                 Effect::Cut => self.cut(),
-                Effect::SendReport(report, pending) => crate::platform::feedback::spawn(*report, pending),
             }
         }
         // Reflect the action at once (a paused replay, a new recording)
