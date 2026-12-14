@@ -1,4 +1,4 @@
-//! The benchmark's software half (see bench/README.md): glean's replay ring
+//! The benchmark's software half (see bench/README.md): Reverie's replay ring
 //! and both MP4 writers handle the benchmark's own stream, and the
 //! benchmark then scores the files they wrote exactly as it scores a real
 //! capture: every frame present and in order, sound in step with picture,
@@ -29,7 +29,7 @@ const AUDIO_LAG: i64 = HNS_PER_SECOND * 150 / 1000;
 /// How much replay is asked for, in seconds.
 const REPLAY_SECONDS: f64 = 1.5;
 
-/// The recording starts when this video frame arrives (mid-GOP, so glean
+/// The recording starts when this video frame arrives (mid-GOP, so Reverie
 /// asks for and waits on a key frame) and stops after `RECORD_LAST`.
 const RECORD_FROM: usize = 100;
 const RECORD_LAST: usize = 300;
@@ -148,7 +148,7 @@ fn bench_stream_through_ring_and_writers() {
 
     // The recording: started and stopped while the stream runs. Stopped
     // like this, its sound ends `AUDIO_LAG` before its newest frame, and
-    // glean ends a file with its sound, so that much video is cut.
+    // Reverie ends a file with its sound, so that much video is cut.
     let start = live.iter().position(|p| p.stream == StreamId::Video && p.pts == video[RECORD_FROM].pts).unwrap();
     let stop = live.iter().position(|p| p.stream == StreamId::Video && p.pts == video[RECORD_LAST].pts).unwrap();
     let mut recorder = Mp4Recorder::new(std::fs::File::create(out.join("recording.mp4")).unwrap(), params.clone(), tracks.clone()).unwrap();

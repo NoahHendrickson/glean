@@ -102,7 +102,7 @@ fn tag(codec: VideoCodec) -> &'static str {
 }
 
 fn fixture(name: &str, codec: VideoCodec) -> Fixture {
-    let dir = std::env::temp_dir().join(format!("glean-test-{name}-{}-{}", tag(codec), std::process::id()));
+    let dir = std::env::temp_dir().join(format!("reverie-test-{name}-{}-{}", tag(codec), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("src.mp4");
     let video_args: &[&str] = match codec {
