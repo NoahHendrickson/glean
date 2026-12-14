@@ -52,24 +52,50 @@ export async function until(check, what = 'the condition') {
 // A route may also return a Response, or throw to simulate a network error.
 // Paths are matched without the /repos/<owner>/<name> prefix and query string.
 // GET /user answers with OWNER unless a test gives its own route.
+// Like real fetch, it honours init.signal: an abort rejects the call with an
+// AbortError, and the call is marked cancelled. Each call records its signal.
 export function mockGitHub(givenRoutes = {}) {
   const routes = { 'GET /user': () => [200, { login: OWNER }], ...givenRoutes };
   const calls = [];
-  const fetch = async (url, init = {}) => {
+  const answer = async (call) => {
+    const route = routes[`${call.method} ${call.path}`];
+    if (!route) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    const out = await route(call.body, call, calls);
+    if (out instanceof Response) return out;
+    const [status, data] = out;
+    return new Response(data === undefined ? null : JSON.stringify(data), { status });
+  };
+  const fetch = (url, init = {}) => {
     const u = new URL(url);
-    if (u.origin !== 'https://api.github.com') throw new Error(`Unexpected host ${u.origin}`);
+    if (u.origin !== 'https://api.github.com') return Promise.reject(new Error(`Unexpected host ${u.origin}`));
     const match = u.pathname.match(/^\/repos\/[^/]+\/[^/]+(\/.*)$/);
     const path = match ? match[1] : u.pathname;
     const method = init.method ?? 'GET';
     const body = init.body ? JSON.parse(init.body) : undefined;
-    const call = { method, path, query: u.searchParams, url, body, headers: init.headers };
+    const { signal } = init;
+    const call = { method, path, query: u.searchParams, url, body, headers: init.headers, signal, cancelled: false };
     calls.push(call);
-    const route = routes[`${method} ${path}`];
-    if (!route) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
-    const out = await route(body, call, calls);
-    if (out instanceof Response) return out;
-    const [status, data] = out;
-    return new Response(data === undefined ? null : JSON.stringify(data), { status });
+    const aborted = () => {
+      call.cancelled = true;
+      return new DOMException('The operation was aborted.', 'AbortError');
+    };
+    if (signal?.aborted) return Promise.reject(aborted());
+    const pending = answer(call);
+    if (!signal) return pending;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(aborted());
+      signal.addEventListener('abort', onAbort, { once: true });
+      pending.then(
+        (res) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
   };
   return { fetch, calls, count: (method, path) => calls.filter((c) => c.method === method && c.path === path).length };
 }

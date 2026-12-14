@@ -164,6 +164,13 @@ export async function handleRequest(request, deps) {
     // GitHub, and if there is room create this one. If the count cannot be
     // taken, nothing is created. A creation whose outcome is unknown is never
     // repeated.
+    // The issue is built before taking a turn, so a fault here is the 500
+    // error and the queue is held only for the GitHub calls.
+    const issue = {
+      title: buildTitle(report.kind, report.text),
+      body: buildBody(report),
+      labels: buildLabels(report.kind),
+    };
     let step = 'count';
     let turn;
     try {
@@ -172,11 +179,7 @@ export async function handleRequest(request, deps) {
           count: (dayStart, atLeast) => github.countRelayIssuesSince(dayStart, atLeast),
           create: () => {
             step = 'create';
-            return github.createIssue({
-              title: buildTitle(report.kind, report.text),
-              body: buildBody(report),
-              labels: buildLabels(report.kind),
-            });
+            return github.createIssue(issue);
           },
         },
         signal,
@@ -188,6 +191,9 @@ export async function handleRequest(request, deps) {
         outcome: step === 'count' ? 'count_failed' : 'github_unreachable',
       });
     }
+    // GitHub's own count, before the floor: shows whether the count finds the
+    // relay's issues at all (see the README's first-report checklist).
+    entry.counted = turn.counted;
     if (!turn.ok) {
       return finish(
         error(429, 'The relay has taken as many reports as it can today. Please try again tomorrow.', {

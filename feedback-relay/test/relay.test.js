@@ -375,6 +375,84 @@ test('floor: a confirmed creation counts even while GitHub\'s list does not show
   assert.equal((await s.run(from(3))).status, 201);
 });
 
+test('floor: it grows from the larger of the count and the floor (48 of 50, list lagging: 201, 201, 429)', async () => {
+  const lagging = fakeRepo(Array.from({ length: 48 }, (_, i) => relayIssue(todayAt(1) + i)));
+  let next = 600;
+  const routes = { 'GET /issues': lagging.list, 'POST /issues': () => [201, issueResponse(next++)] };
+  const s = setup({ routes, cap: 50 });
+  const statuses = [];
+  for (const n of [1, 2, 3]) statuses.push((await s.run(from(n))).status);
+  assert.deepEqual(statuses, [201, 201, 429]);
+});
+
+test('floor: a 201 without a usable issue number still counts as created', async () => {
+  const lagging = fakeRepo(Array.from({ length: 49 }, (_, i) => relayIssue(todayAt(1) + i)));
+  const routes = { 'GET /issues': lagging.list, 'POST /issues': () => [201, { title: 'no number' }] };
+  const s = setup({ routes, cap: 50 });
+  assert.equal((await s.run(from(1))).status, 502);
+  assert.equal((await s.run(from(2))).status, 429);
+  assert.equal(s.github.count('POST', '/issues'), 1);
+});
+
+test('three reports at once: 49 of 50 gives one issue, 48 of 50 gives two (list lagging)', async () => {
+  for (const [existing, expected, posts] of [
+    [49, [201, 429, 429], 1],
+    [48, [201, 201, 429], 2],
+  ]) {
+    const lagging = fakeRepo(Array.from({ length: existing }, (_, i) => relayIssue(todayAt(1) + i)));
+    let next = 700;
+    const routes = { 'GET /issues': lagging.list, 'POST /issues': () => [201, issueResponse(next++)] };
+    const s = setup({ routes, cap: 50 });
+    const statuses = (await Promise.all([s.run(from(1)), s.run(from(2)), s.run(from(3))])).map((r) => r.status);
+    assert.deepEqual(statuses, expected);
+    assert.equal(s.github.count('POST', '/issues'), posts);
+  }
+});
+
+test('the log line carries counted: the number GitHub reported, not the floor', async () => {
+  const lagging = fakeRepo(Array.from({ length: 3 }, (_, i) => relayIssue(todayAt(1) + i)));
+  let next = 800;
+  const routes = { 'GET /issues': lagging.list, 'POST /issues': () => [201, issueResponse(next++)] };
+  const s = setup({ routes, cap: 5 });
+  for (const n of [1, 2, 3]) await s.run(from(n));
+  const lines = s.logs.map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => l.outcome), ['created', 'created', 'limited_daily']);
+  // GitHub kept saying 3; the floor rose to 4 and then 5, and is not logged.
+  assert.deepEqual(lines.map((l) => l.counted), [3, 3, 3]);
+});
+
+test('counted is absent when the count could not be taken', async () => {
+  const s = setup({ routes: { 'GET /issues': () => [500, {}] } });
+  await s.run(post(valid));
+  assert.equal(Object.hasOwn(JSON.parse(s.logs[0]), 'counted'), false);
+});
+
+test('a fault while building the issue is the 500 error and never reaches the queue or GitHub', async () => {
+  // Building the body pads the app-field labels; validation never pads.
+  // Making padEnd throw stands in for a bug in the builders.
+  const s = setup();
+  let gateEntered = false;
+  const run = s.deps.daily.run.bind(s.deps.daily);
+  s.deps.daily.run = (...args) => {
+    gateEntered = true;
+    return run(...args);
+  };
+  const padEnd = String.prototype.padEnd;
+  String.prototype.padEnd = () => {
+    throw new Error('builder bug');
+  };
+  let res;
+  try {
+    res = await read(await s.run(post(valid)));
+  } finally {
+    String.prototype.padEnd = padEnd;
+  }
+  assert.equal(res.status, 500);
+  assert.equal(JSON.parse(s.logs[0]).outcome, 'error');
+  assert.equal(gateEntered, false);
+  assert.equal(s.github.calls.length, 0);
+});
+
 for (const [name, route] of [
   ['GitHub answers 502', () => [502, { message: 'Bad Gateway' }]],
   ['GitHub answers 504', () => [504, { message: 'Gateway Timeout' }]],
@@ -503,6 +581,25 @@ test('a label that already exists counts as created; the labelled retry follows'
   assert.deepEqual(bodies.map((b) => Boolean(b.labels)), [true, true]);
 });
 
+test('already_exists about something other than a label means labels are unavailable', async () => {
+  const other = { message: 'Validation Failed', errors: [{ resource: 'Issue', code: 'already_exists', field: 'name' }] };
+  const bodies = [];
+  const { run } = setup({
+    routes: {
+      'GET /issues': () => [200, []],
+      'POST /labels': () => [422, other],
+      'POST /issues': (body) => {
+        bodies.push(body);
+        if (bodies.length === 1) return [422, LABEL_422];
+        return body.labels ? [403, { message: 'Forbidden' }] : [201, issueResponse(14)];
+      },
+    },
+  });
+  const res = await read(await run(post(valid)));
+  assert.equal(res.status, 201);
+  assert.deepEqual(bodies.map((b) => Boolean(b.labels)), [true, false]);
+});
+
 test('any other 422 from label creation means labels are unavailable: straight to the unlabelled creation', async () => {
   const invalid = { message: 'Validation Failed', errors: [{ resource: 'Label', code: 'invalid', field: 'color' }] };
   const bodies = [];
@@ -559,8 +656,14 @@ test('a creation whose outcome is uncertain is never repeated', async () => {
   assert.equal(github.count('POST', '/issues'), 1);
 });
 
-test('201 without html_url, or with a URL that is not on github.com: the URL is built from the repo', async () => {
-  for (const data of [{ number: 15 }, { number: 15, html_url: 'http://evil.example/x' }, { number: 15, html_url: 7 }]) {
+test('the URL in the answer is always built from the repo and the number, never taken from GitHub', async () => {
+  for (const data of [
+    { number: 15 },
+    { number: 15, html_url: 'http://evil.example/x' },
+    { number: 15, html_url: 7 },
+    { number: 15, html_url: 'https://github.com/someone/else/issues/999' },
+    { number: 15, html_url: `https://github.com/NoahHendrickson/glean/issues/15?${'x'.repeat(5000)}` },
+  ]) {
     const { run } = setup({ routes: { 'GET /issues': () => [200, []], 'POST /issues': () => [201, data] } });
     const res = await read(await run(post(valid)));
     assert.equal(res.status, 201);
@@ -613,6 +716,19 @@ test('deadline: a count that never answers is a JSON 502, and nothing is created
   assert.equal(s.github.count('POST', '/issues'), 0);
   assert.equal(JSON.parse(s.logs[0]).outcome, 'timeout');
   assert.equal(JSON.parse(s.logs[0]).step, 'count');
+});
+
+test('deadline: the call itself is cancelled with the request\'s own signal', async () => {
+  const s = setup({ routes: { 'GET /issues': never } });
+  const deadline = new AbortController();
+  const pending = s.run(post(valid), { signal: deadline.signal });
+  await until(() => s.github.count('GET', '/issues') === 1, 'the count');
+  const list = s.github.calls.find((c) => c.path === '/issues');
+  assert.equal(list.signal, deadline.signal);
+  assert.equal(list.cancelled, false);
+  deadline.abort();
+  assert.equal((await pending).status, 502);
+  assert.equal(list.cancelled, true);
 });
 
 test('deadline: a creation that never answers is a 502 and is not repeated', async () => {

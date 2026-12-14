@@ -96,8 +96,8 @@ minutes when it is not.
   marker and by the account that created them, so do not remove the marker
   from an issue's body (an issue edited that way stops counting).
 - Labels: `from-app` plus `bug` or `feedback`. If GitHub answers 422 and its
-  error is clearly about labels (an entry in `errors` with `resource: Label`
-  or `field: labels`), the relay creates the labels and tries again. A label
+  error is clearly about labels (an entry in `errors` with `resource: Label`,
+  `field: labels` or `field: label`), the relay creates the labels and tries again. A label
   counts as available only when GitHub answers 201, or 422 with an error
   whose `code` is `already_exists`; any other answer or failure means
   "labels unavailable", and the relay goes straight to creating the issue
@@ -111,9 +111,9 @@ minutes when it is not.
   `feedback`. The exact shapes of GitHub's 422 answers (for missing labels
   and for a label that exists) have not been checked against the real API.
 - A 201 from GitHub must carry a positive whole issue number, or the relay
-  answers 502 without writing again. If its `html_url` is missing or not a
-  `https://github.com/` address, the URL is built from `GITHUB_REPO` and the
-  number.
+  answers 502 without writing again (the issue still counts as created for
+  the daily cap). The URL in the answer is always built from `GITHUB_REPO`
+  and the number; GitHub's own `html_url` is never passed through.
 
 ## How the text is made harmless
 
@@ -186,8 +186,9 @@ Three layers, each with honest limits:
    `GET /user`; if it cannot be read, the relay fails closed like any other
    failed count. It does not depend on labels, so issues whose
    labels were dropped or that were created by the unlabelled fallback still
-   count. It reads at most 5 pages (500 issues of any kind created today);
-   a busier day than that is not counted and the relay refuses.
+   count. It reads at most 5 pages: 500 issues and pull requests created
+   today by the token's own account. Past that the count fails closed (502,
+   `count_failed`).
    - **Fail closed:** if the count cannot be taken (GitHub errors, rate
      limits, unreachable, out of time), the relay answers 502 and creates
      nothing.
@@ -195,9 +196,10 @@ Three layers, each with honest limits:
      counts, and if there is room creates its issue, before the next report
      in that instance may count. Two reports in one instance can never both
      take the last place.
-   - **A floor for GitHub's lag:** after a confirmed creation the instance
-     remembers that the day has at least (the count it saw + 1) issues and
-     uses the larger of that and GitHub's count, for the same UTC day only.
+   - **A floor for GitHub's lag:** after a confirmed creation (a 201 from
+     GitHub) the instance sets its floor for that UTC day to the larger of
+     GitHub's count and the current floor, plus one, and from then on uses
+     the larger of the floor and GitHub's count, for the same UTC day only.
      An uncertain creation (timeout, dropped connection, GitHub 502 or 504)
      raises nothing and is never retried; the next count finds the issue or
      does not.
@@ -238,8 +240,10 @@ method, status, outcome (`created`, `invalid`, `too_large`, `method`,
 `options`, `not_configured`, `limited_caller`, `limited_daily`,
 `count_failed`, `timeout` with the `step` it was at, `github_refused`,
 `github_unreachable`, `error`), the kind, the length of the text, the number
-of app fields, the issue number, GitHub's status code when it refused, and the
-IP cut to /24 (IPv4) or /48 (IPv6). The text itself and the full IP are never
+of app fields, `counted` (GitHub's own count of today's relay issues, before
+the instance's floor, whenever the count was taken), the issue number,
+GitHub's status code when it refused, and the IP cut to /24 (IPv4) or /48
+(IPv6). The text itself and the full IP are never
 logged.
 
 ## Environment variables
@@ -310,12 +314,16 @@ These could not be checked without a token and a real issue:
 3. **Labels.** Check that `from-app` and `bug` or `feedback` are on the issue
    and that the log line says `"labelled": true`. If GitHub creates missing
    labels by itself, the relay's own label creation is simply never used.
-4. **The daily count.** The log line for the next report should be
-   `created`, not `count_failed`. A `count_failed` means the token cannot
-   read its own account (`GET /user`) or list the repository's issues.
-   GitHub's REST docs say `GET /user` works with fine-grained tokens and
-   needs no permissions, and the login is in the public answer; this has not
-   been checked with a real token.
+4. **The daily count.** Send a second report on the same UTC day and read
+   its log line: `counted` must be at least 1. If it is 0, the count is not
+   finding the relay's own issues (the `creator` filter, the login check or
+   the marker does not match GitHub's real answers), and the daily cap is
+   not being enforced beyond each instance's own floor. Remove the token
+   until that is understood. A `count_failed` means the token cannot read
+   its own account (`GET /user`) or list the repository's issues. GitHub's
+   REST docs say `GET /user` works with fine-grained tokens and needs no
+   permissions, and the login is in the public answer; this has not been
+   checked with a real token.
 
 ## Rotate the token
 

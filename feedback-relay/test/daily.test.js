@@ -10,7 +10,7 @@ const created = async () => ({ ok: true });
 test('creates while the count is under the cap, refuses at the cap', async () => {
   const gate = new DailyGate({ cap: 3, now: clock() });
   const yes = await gate.run({ count: async () => 2, create: created }, noDeadline);
-  assert.deepEqual(yes, { ok: true, created: { ok: true } });
+  assert.deepEqual(yes, { ok: true, counted: 2, created: { ok: true } });
   let createdAgain = false;
   const no = await gate.run({ count: async () => 3, create: async () => (createdAgain = true) }, noDeadline);
   assert.equal(no.ok, false);
@@ -45,10 +45,24 @@ test('a confirmed creation raises the floor for that day only', async () => {
   assert.equal((await gate.run({ count: async () => 0, create: created }, noDeadline)).ok, true);
 });
 
+test('counted is GitHub\'s own number, also when the floor decides', async () => {
+  const gate = new DailyGate({ cap: 2, now: clock() });
+  await gate.run({ count: async () => 1, create: created }, noDeadline);
+  const refused = await gate.run({ count: async () => 1, create: created }, noDeadline);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.counted, 1);
+});
+
+test('a 201 counts as created even when the answer was not usable', async () => {
+  const gate = new DailyGate({ cap: 5, now: clock() });
+  await gate.run({ count: async () => 4, create: async () => ({ ok: false, status: 201 }) }, noDeadline);
+  assert.equal((await gate.run({ count: async () => 4, create: created }, noDeadline)).ok, false);
+});
+
 test('a refused or uncertain creation raises nothing', async () => {
   const gate = new DailyGate({ cap: 5, now: clock() });
   const refused = await gate.run({ count: async () => 4, create: async () => ({ ok: false, status: 502 }) }, noDeadline);
-  assert.deepEqual(refused, { ok: true, created: { ok: false, status: 502 } });
+  assert.deepEqual(refused, { ok: true, counted: 4, created: { ok: false, status: 502 } });
   await assert.rejects(
     gate.run({ count: async () => 4, create: async () => Promise.reject(new Error('dropped')) }, noDeadline),
     /dropped/,

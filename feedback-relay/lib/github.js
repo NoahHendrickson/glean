@@ -8,8 +8,9 @@ import { MARKER, LABELS } from './format.js';
 const API = 'https://api.github.com';
 
 const PER_PAGE = 100;
-// At most this many pages of today's issues are read to find the relay's own.
-// A day with more issues than that (500) is not counted; the relay refuses.
+// At most this many pages are read when counting. They hold only issues and
+// pull requests created today by the token's own account (the list is asked
+// with creator); past 500 of those the count fails closed (502, count_failed).
 const MAX_PAGES = 5;
 
 export function isValidRepo(repo) {
@@ -159,11 +160,8 @@ export function createGitHubClient({ token, repo, fetch, signal, logins }) {
     const number = result.data?.number;
     if (!Number.isSafeInteger(number) || number <= 0) return { ok: false, status: 201 };
 
-    const given = result.data.html_url;
-    const url =
-      typeof given === 'string' && given.startsWith('https://github.com/')
-        ? given
-        : `https://github.com/${owner}/${name}/issues/${number}`;
+    // Built, never taken from GitHub's answer, so nothing raw reaches the caller.
+    const url = `https://github.com/${owner}/${name}/issues/${number}`;
     const applied = (Array.isArray(result.data.labels) ? result.data.labels : []).map((l) =>
       typeof l === 'string' ? l : l?.name,
     );
