@@ -5,13 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Reverie: instant replay and recording for Windows</title>
   <meta name="description" content="Reverie is lightweight, high quality recording and instant replay software for Windows 10 and 11 with an NVIDIA GPU.">
-  <meta name="theme-color" content="#04a2ca">
+  <meta name="theme-color" content="#195ec5">
   <meta property="og:title" content="Reverie">
   <meta property="og:description" content="Lightweight, high quality recording and instant replay software for Windows.">
   <link rel="icon" href="img/icon.svg" type="image/svg+xml">
   <link rel="preload" href="fonts/cinnabar-medium.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/cinnabar-mono-semibold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="img/portrait.svg" as="image" fetchpriority="high">
   <link rel="stylesheet" href="style.css">
+  <script src="dither.js" defer></script>
   <script>
     // Scale the 2560 x 1440 composition to the window. style.css does the same with
     // CSS math; this covers browsers that do not accept it inside zoom.
@@ -23,19 +25,19 @@
         var s = Math.min(w / 2560, h / 1440, 1.5);
         root.style.setProperty('--s', String(s));
         root.style.setProperty('--g', String(Math.max(0, (w / s - 2560) / 2)));
+        root.style.setProperty('--v', String(Math.max(0, (h / s - 1440) / 2)));
       }
       fit();
       window.addEventListener('resize', fit);
 
       // Hold the entrance until the fonts and the portrait are ready, so the first
-      // heavy paint and the font swap happen before anything moves.
+      // heavy paint and the font swap happen before anything moves. dither.js is
+      // deferred, so it has set portraitReady by DOMContentLoaded.
       root.classList.add('hold');
       function go() { requestAnimationFrame(function () { root.classList.remove('hold'); }); }
       var timer = setTimeout(go, 1500);
       document.addEventListener('DOMContentLoaded', function () {
-        var img = document.querySelector('.portrait');
-        var art = img && img.decode ? img.decode().catch(function () {}) : null;
-        Promise.all([document.fonts && document.fonts.ready, art]).then(function () {
+        Promise.all([document.fonts && document.fonts.ready, window.portraitReady]).then(function () {
           clearTimeout(timer);
           go();
         });
@@ -54,8 +56,8 @@
 
         <p class="pitch">
           <span>Lightweight, high quality</span>
-          <span>recording and instant</span>
-          <span>replay software</span>
+          <span>recording and instant replay</span>
+          <span>for Nvidia GPUs</span>
         </p>
 
         <div class="get">
@@ -70,17 +72,10 @@
             <a href="https://github.com/NoahHendrickson/glean/releases">All releases on GitHub</a>
           </p>
         </div>
-
-        <figure class="epigraph">
-          <blockquote>
-            <p>&ldquo;Human memory is imperfect. Even the most treasured moments fade. But not for your kind, Maeve. Every image you see is recorded and stored. You have no past, because it is always present at your fingertips.&rdquo;</p>
-          </blockquote>
-          <figcaption>&mdash; <cite>Westworld</cite>, Season 3</figcaption>
-        </figure>
       </div>
 
       <div class="scene">
-      <img class="portrait" src="img/portrait.svg" width="730" height="1200" alt="" fetchpriority="high">
+      <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
       <div class="shot">
       <div class="panel" role="img" aria-label="The Reverie Settings panel: frame rate, bitrate, quality, codec, replay buffer, audio tracks, hotkeys and screens">
 <!-- Rendered from glean's overlay paint code (src/platform/overlay), Settings tab at 920 x 784. -->

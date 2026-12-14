@@ -4,7 +4,7 @@
 @font-face { font-family: Cinnabar Mono; src: url(fonts/cinnabar-mono-semibold.woff2) format("woff2"); font-weight: 600; font-display: swap; }
 
 :root {
-  --cyan: #04a2ca;
+  --blue: #195ec5;
   --cream: #eeddbe;
   --ink: #383b5a;
   --sans: Cinnabar, "Segoe UI", system-ui, sans-serif;
@@ -24,7 +24,7 @@
 * { box-sizing: border-box; }
 
 html {
-  background: var(--cyan);
+  background: var(--blue);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
@@ -32,14 +32,14 @@ html {
 body {
   margin: 0;
   min-height: 100svh;
-  background: var(--cyan);
+  background: var(--blue);
   color: var(--cream);
   font-family: var(--sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-::selection { background: var(--cream); color: var(--cyan); }
+::selection { background: var(--cream); color: var(--blue); }
 
 .hero {
   min-height: 100svh;
@@ -55,14 +55,20 @@ body {
   zoom: var(--s);
 }
 
-/* Portrait */
+/* Portrait: a live dither drawn by dither.js. The canvas is wider and taller than the
+   art so the pixels that break off have room to drift; --wx and --hy (canvas size over
+   the art's) and --ty (extra rows on top, over the art's rows) keep the art itself at
+   70, 210, 621 x 1020. */
 
 .portrait {
   position: absolute;
   left: 70px;
-  top: 210px;
-  width: 621px;
-  height: 1020px;
+  top: calc(210px - 1020px * var(--ty, 0));
+  width: calc(621px * var(--wx, 1));
+  height: calc(1020px * var(--hy, 1));
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
   user-select: none;
   will-change: opacity;
   animation: develop 1.1s ease-out both;
@@ -77,10 +83,9 @@ body {
   --c: clamp(.8, calc(1.818 - 1.4545 * var(--s)), 1);
   zoom: var(--c);
   position: absolute;
-  left: calc(1040px / var(--c));
-  top: calc(332px / var(--c));
-  bottom: calc(134px / var(--c));
-  width: 760px;
+  left: calc(915px / var(--c));
+  top: calc(443px / var(--c));
+  width: 667.5px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -89,38 +94,35 @@ body {
 .copy > * { animation: rise .8s var(--out) both; }
 .copy > :nth-child(2) { animation-delay: 70ms; }
 .copy > :nth-child(3) { animation-delay: 140ms; }
-.copy > :nth-child(4) { animation-delay: 260ms; }
 
 .lockup {
   margin: 0;
   display: inline-flex;
   align-items: center;
-  gap: 24px;
-  padding: 16px;
-  background: var(--cream);
-  color: var(--cyan);
-  font: 600 72px/66px var(--mono);
+  gap: 19.6px;
+  padding: 13.1px;
+  color: var(--cream);
+  font: 600 58.9px/53.8px var(--mono);
   letter-spacing: 0;
 }
 
-.lockup img { width: 95px; height: 50px; flex: none; }
+.lockup img { width: 77.8px; height: 40.9px; flex: none; }
 
 .pitch {
-  margin: 42px 0 0;
-  font: 500 56px/1.28 var(--sans);
-  letter-spacing: -.005em;
+  margin: 40px 0 0;
+  font: 500 50px/1.3 var(--sans);
+  color: #eeddbe99;
 }
 
+/* Lines break where the markup does on desktop; the spans run together when stacked */
 .pitch span { display: block; white-space: nowrap; }
-.pitch span:nth-child(2) { color: #eeddbecc; }
-.pitch span:nth-child(3) { color: #eeddbe99; }
 
 .get {
-  margin-top: 80px;
+  margin-top: 40px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 28px;
+  gap: 30px;
 }
 
 .download {
@@ -136,7 +138,7 @@ body {
   font: 400 27px/1 var(--sans);
   text-decoration: none;
   white-space: nowrap;
-  box-shadow: 0 0 2.5px 2.5px #00000033, 0 16px 32px -20px #06384a00;
+  box-shadow: 0 0 2.5px 2.5px #00000033, 0 16px 32px -20px #061c4a00;
   transition: transform .25s var(--out), box-shadow .25s var(--out), background-color .2s ease;
   -webkit-tap-highlight-color: transparent;
 }
@@ -147,7 +149,7 @@ body {
   .download:hover {
     background: #f4e6cb;
     transform: translateY(-3px);
-    box-shadow: 0 0 2.5px 2.5px #00000033, 0 22px 36px -18px #06384a8c;
+    box-shadow: 0 0 2.5px 2.5px #00000033, 0 22px 36px -18px #061c4a8c;
   }
   .meta a:hover { text-decoration-color: var(--cream); }
 }
@@ -166,10 +168,9 @@ body {
 .meta {
   margin: 0;
   display: grid;
-  gap: 6px;
+  gap: 10px;
   white-space: nowrap;
   font: 400 clamp(20px, calc(13px / var(--s) / var(--c)), 28px)/1.35 var(--sans);
-  color: #eeddbecc;
 }
 
 .meta a {
@@ -182,47 +183,45 @@ body {
   border-radius: 2px;
 }
 
-.epigraph {
-  margin: auto 0 0;
-  max-width: 689px;
-  padding-top: 32px;
-  font: 400 clamp(24px, calc(14px / var(--s) / var(--c)), 30px)/1.32 var(--sans);
-}
-
-.epigraph blockquote { margin: 0; }
-
-.epigraph p {
-  margin: 0;
-  text-indent: -.42em; /* hang the opening quote mark */
-  text-wrap: pretty;
-}
-
-.epigraph figcaption {
-  margin-top: 1.1em;
-  color: #eeddbebf;
-}
-
-.epigraph cite { font-style: normal; }
 
 .scene { display: contents; }
 
 /* Settings panel: an SVG drawn by glean's own overlay paint code (920 x 784, the real window) */
 
-/* On windows wider than 16:9 the script sets --g, the spare width on each side in stage
-   pixels, so the panel still runs off the right edge instead of floating short of it. */
+/* The panel sits in a translucent window held --pad from the top, bottom and right of
+   the browser window at any size: the script sets --g and --v, the spare stage pixels
+   beside and above / below the 2560 x 1440 stage. The panel runs off the window's
+   right edge and is clipped by it. */
 .shot {
+  --pad: 20px;
   position: absolute;
-  left: calc(1830px + var(--g, 0) * 1px);
-  top: 332px;
+  left: calc(1652px + var(--g, 0) * 1px);
+  top: calc(var(--pad) - var(--v, 0) * 1px);
+  width: calc(2560px - 1652px - var(--pad));
+  height: calc(1440px - 2 * var(--pad) + var(--v, 0) * 2px);
+  display: flex;
+  align-items: center;
+  padding-left: 96px;
+  border-radius: 20px;
+  background: #ffffff14;
+  overflow: clip;
+  animation: develop .9s ease-out .12s both;
 }
 
 .panel {
+  flex: none;
   width: 920px;
   overflow: clip;
   background: var(--panel);
-  border: 1px solid var(--panel-border);
+  border: 1px solid #ffffff29;
   border-radius: 8px;
-  box-shadow: -8px 0 32px #00000033, -40px 40px 80px -40px #0a2f3d66;
+  /* Tinted with the page's deep blue, from a tight contact shadow out to a wide soft
+     one, falling down-left like light from the top right */
+  box-shadow:
+    0 1px 2px #061c4a33,
+    -2px 4px 8px -2px #061c4a33,
+    -8px 16px 32px -8px #061c4a59,
+    -32px 56px 96px -24px #061c4a80;
   user-select: none;
   will-change: transform, opacity;
   animation: slide .9s var(--out) .12s both;
@@ -248,6 +247,7 @@ body {
 @keyframes live { 50% { opacity: .35; } }
 
 .hold .portrait,
+.hold .shot,
 .hold .panel,
 .hold .copy > * { animation-play-state: paused; }
 
@@ -278,15 +278,15 @@ body {
     order: 1;
     align-self: flex-start;
     gap: 13px;
-    padding: 9px;
+    padding: 0;
     font-size: 40px;
     line-height: 37px;
   }
 
   .lockup img { width: 53px; height: 28px; }
 
-  .pitch { order: 2; margin-top: 28px; font-size: clamp(28px, 7.4vw, 44px); line-height: 1.22; }
-  .pitch span { white-space: normal; }
+  .pitch { order: 2; margin-top: 24px; font-size: clamp(26px, 6.6vw, 40px); line-height: 1.22; }
+  .pitch span { display: inline; white-space: normal; }
 
   .get {
     order: 3;
@@ -309,7 +309,7 @@ body {
   .meta { font-size: 15px; gap: 4px; white-space: normal; }
 
   @media (min-width: 600px) {
-    .lockup { font-size: 52px; line-height: 48px; padding: 12px; gap: 17px; }
+    .lockup { font-size: 52px; line-height: 48px; gap: 17px; }
     .lockup img { width: 69px; height: 36px; }
   }
 
@@ -321,20 +321,24 @@ body {
 
   .portrait {
     display: block;
-    width: min(56%, 330px);
+    width: calc(min(56%, 330px) * var(--wx, 1));
     height: auto;
+    margin-top: calc(min(56%, 330px) * 199 / 121 * var(--ty, 0) * -1);
   }
 
   /* Overlap the panel on the portrait and let it run off the right edge, as on desktop */
-  .shot { width: 0; margin: calc(min(56%, 330px) * -1.3) 0 0 28%; }
+  .shot {
+    width: 0;
+    height: auto;
+    margin: calc(min(56%, 330px) * -1.3) 0 0 28%;
+    display: block;
+    padding: 0;
+    border-radius: 0;
+    background: none;
+    overflow: visible;
+    animation: none;
+  }
 
   .panel { width: min(95vw, 900px); }
 
-  .epigraph {
-    order: 6;
-    margin-top: 48px;
-    padding-top: 0;
-    font-size: 16px;
-    max-width: 34em;
-  }
 }
