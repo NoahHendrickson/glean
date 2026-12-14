@@ -28,7 +28,7 @@ mod video;
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL,
 };
@@ -92,21 +92,25 @@ fn start() -> Result<()> {
     } else {
         Duration::ZERO
     };
-    let Some(_instance) = tray::single_instance(wait)? else {
-        log::info!("already running; exiting");
-        return Ok(());
+    let _instance = match tray::single_instance(wait)? {
+        Ok(instance) => instance,
+        Err(tray::Holder::Reverie) => {
+            log::info!("already running; exiting");
+            return Ok(());
+        }
+        Err(tray::Holder::Glean) => {
+            log::warn!("not starting: glean is running");
+            tray::say_glean_is_running();
+            return Ok(());
+        }
     };
-    // glean installed over rewind.exe by rewind's updater: become glean.exe.
-    if updater::rename_legacy_exe() {
-        crash::exiting();
-        return Ok(());
+    // The first start copies glean's settings and takes over its startup
+    // entry (see `crate::rename`).
+    let carried = crate::rename::carry_over(&paths::legacy(), &dirs.rename_targets());
+    if carried.settings {
+        tray::take_over_autostart();
     }
-    // rewind's startup entry and files come across (see `crate::rename`).
-    tray::migrate_autostart();
-    let renamed = crate::rename::migrate(
-        &paths::legacy(),
-        &crate::rename::Targets { config_file: &dirs.config_file, thumbs: &dirs.thumbs },
-    );
+    std::fs::create_dir_all(&dirs.settings_dir).context("creating settings folder")?;
     // Only now, holding the lock, is it safe to delete a replay buffer
     // file a power cut left.
     disk::remove_stale(&dirs.replay_buffer);
@@ -138,11 +142,14 @@ fn start() -> Result<()> {
     if after_crash {
         app.note("Reverie restarted", "It crashed, so the replay buffer started over. The log has the details.", true);
     }
-    if renamed.settings {
-        app.note("rewind is now glean", "Same app, new name. Your settings came across, and clips still save where they did.", false);
+    if carried.settings {
+        app.note(
+            "glean is now Reverie",
+            "Same app, new name. Your settings came across, and clips still save where they did. glean is still installed and untouched.",
+            false,
+        );
     }
-    // The rename's card stands in for "glean updated".
-    let result = tray::run(app, after_update && !renamed.settings);
+    let result = tray::run(app, after_update);
     log::info!("Reverie stopped");
     result
 }
