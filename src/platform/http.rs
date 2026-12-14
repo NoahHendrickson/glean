@@ -146,6 +146,25 @@ impl Step {
     }
 }
 
+impl Error {
+    /// The request may have reached the server. Before `WinHttpSendRequest`
+    /// nothing goes out, and when it fails because the name didn't resolve,
+    /// no connection was made or the TLS handshake failed, the request was
+    /// not sent either. Any other failure while sending (a timeout, a
+    /// dropped connection) or after it may come after the server had it.
+    pub fn may_have_reached_server(&self) -> bool {
+        match self {
+            Error::NotHttps => false,
+            Error::WinHttp(Step::Start | Step::Timeouts | Step::Redirects | Step::Connect | Step::Open, _) => false,
+            Error::WinHttp(Step::Send, e) => !matches!(
+                win32_code(e),
+                ERROR_WINHTTP_NAME_NOT_RESOLVED | ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_SECURE_FAILURE
+            ),
+            Error::WinHttp(Step::Receive | Step::Read, _) | Error::InsecureRedirect | Error::TooLarge(_) | Error::TooSlow => true,
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -350,12 +369,16 @@ fn query_url(request: &Handle) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// The Win32 code in a WinHTTP error, which arrives as an HRESULT wrapping
+/// it.
+fn win32_code(e: &windows::core::Error) -> u32 {
+    let hr = e.code().0 as u32;
+    if hr & 0xFFFF_0000 == 0x8007_0000 { hr & 0xFFFF } else { hr }
+}
+
 /// A WinHTTP error in words a person can act on.
 fn friendly(e: windows::core::Error, what: &str) -> anyhow::Error {
-    // WinHTTP errors arrive as HRESULTs wrapping a Win32 code.
-    let hr = e.code().0 as u32;
-    let code = if hr & 0xFFFF_0000 == 0x8007_0000 { hr & 0xFFFF } else { hr };
-    let text = match code {
+    let text = match win32_code(&e) {
         ERROR_WINHTTP_NAME_NOT_RESOLVED => "couldn't find github.com; are you offline?".to_string(),
         ERROR_WINHTTP_CANNOT_CONNECT => "couldn't connect to GitHub; are you offline?".to_string(),
         ERROR_WINHTTP_TIMEOUT => "GitHub didn't answer in time".to_string(),
@@ -364,4 +387,36 @@ fn friendly(e: windows::core::Error, what: &str) -> anyhow::Error {
         _ => format!("network error while {what} ({e})"),
     };
     anyhow!(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Networking::WinHttp::ERROR_WINHTTP_CONNECTION_ERROR;
+    use windows::core::HRESULT;
+
+    fn win(step: Step, code: u32) -> Error {
+        // How WinHTTP's errors arrive: an HRESULT wrapping the Win32 code.
+        Error::WinHttp(step, windows::core::Error::from_hresult(HRESULT((0x8007_0000 | code) as i32)))
+    }
+
+    #[test]
+    fn only_failures_before_the_request_went_out_are_unsent() {
+        for code in [ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_SECURE_FAILURE] {
+            assert!(!win(Step::Send, code).may_have_reached_server(), "{code}");
+        }
+        for step in [Step::Start, Step::Timeouts, Step::Redirects, Step::Connect, Step::Open] {
+            assert!(!win(step, ERROR_WINHTTP_TIMEOUT).may_have_reached_server(), "{step:?}");
+        }
+        assert!(!Error::NotHttps.may_have_reached_server());
+        // A timeout or a dropped connection while sending, and anything
+        // after, may come after the server had the request.
+        assert!(win(Step::Send, ERROR_WINHTTP_TIMEOUT).may_have_reached_server());
+        assert!(win(Step::Send, ERROR_WINHTTP_CONNECTION_ERROR).may_have_reached_server());
+        assert!(win(Step::Receive, ERROR_WINHTTP_NAME_NOT_RESOLVED).may_have_reached_server());
+        assert!(win(Step::Read, ERROR_WINHTTP_TIMEOUT).may_have_reached_server());
+        for e in [Error::InsecureRedirect, Error::TooLarge(Some(9000)), Error::TooLarge(None), Error::TooSlow] {
+            assert!(e.may_have_reached_server(), "{e}");
+        }
+    }
 }

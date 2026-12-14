@@ -114,7 +114,7 @@ fn send(report: &Report) -> Outcome {
             (outcome, Some(r.status), Category::of_status(r.status), None)
         }
         Err(e) => {
-            let (outcome, category) = feedback::no_answer(false);
+            let (outcome, category) = feedback::no_answer(e.may_have_reached_server());
             (outcome, None, category, Some(e.to_string()))
         }
     };
