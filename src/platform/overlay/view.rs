@@ -1379,7 +1379,13 @@ impl Panel {
                     t.fill_round(Rect { w: x - x0, ..track }, SLIDER_TRACK_H / 2.0, ACCENT.fade(k));
                 }
                 let thumb = Rect::new(x - SLIDER_THUMB / 2.0, r.center_y() - SLIDER_THUMB / 2.0, SLIDER_THUMB, SLIDER_THUMB);
-                let fill = if *dragging { FACE_PRESSED } else { face(s) };
+                let fill = if *dragging || s.pressed {
+                    KNOB_PRESSED
+                } else if s.hover {
+                    KNOB_HOVER
+                } else {
+                    KNOB
+                };
                 raised(t, thumb, SLIDER_THUMB / 2.0, fill.fade(k), HAIRLINE.fade(k), k);
             }
             Kind::Dropdown { label, detail, open, warn } => {

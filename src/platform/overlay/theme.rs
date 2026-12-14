@@ -63,6 +63,11 @@ pub const TEXT_TERTIARY: Color = Color::white(0.45);
 pub const FACE: Color = Color::rgb(0x57, 0x57, 0x57);
 pub const FACE_HOVER: Color = Color::rgb(0x4d, 0x4d, 0x4d);
 pub const FACE_PRESSED: Color = Color::rgb(0x5b, 0x5b, 0x5b);
+/// A slider's thumb: white, a little darker under the pointer and darker
+/// again while held.
+pub const KNOB: Color = Color::rgb(0xff, 0xff, 0xff);
+pub const KNOB_HOVER: Color = Color::rgb(0xec, 0xec, 0xec);
+pub const KNOB_PRESSED: Color = Color::rgb(0xd8, 0xd8, 0xd8);
 /// The 1px dark ring just outside every raised shape (the Figma file's
 /// `0 0 1px 1px` shadow at 20%), and the fainter ring its blur leaves
 /// outside that.
