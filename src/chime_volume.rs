@@ -43,8 +43,8 @@ pub fn scale_wav(wav: &[u8], volume: u8) -> Vec<u8> {
         return out;
     }
     let Some(data) = pcm16_data(wav) else { return out };
-    for chunk in out[data].chunks_exact_mut(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * g;
+    for chunk in out[data].as_chunks_mut::<2>().0 {
+        let s = i16::from_le_bytes(*chunk) as f32 * g;
         let scaled = s.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         chunk.copy_from_slice(&scaled.to_le_bytes());
     }
@@ -80,7 +80,7 @@ mod tests {
     use crate::chime::Chime;
 
     fn samples(wav: &[u8]) -> Vec<i16> {
-        wav[pcm16_data(wav).unwrap()].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+        wav[pcm16_data(wav).unwrap()].as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c)).collect()
     }
 
     /// A 48 kHz mono 16-bit PCM WAV of `s`.

@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
 };
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_DWORD, RegCloseKey,
@@ -555,15 +555,35 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-/// A chime for a save, unless `notice.sound` is off. Asynchronous: Windows
-/// plays it from Reverie's own copy of the WAV (`crate::chime`), which must
-/// stay alive while it plays, hence the statics.
+/// A chime for a save, unless `notice.sound` is off, at `notice.volume`.
 fn chime(chime: Chime) {
-    if !app::NOTICE_SOUND.load(Ordering::Relaxed) {
+    play_chime(chime, app::NOTICE_VOLUME.load(Ordering::Relaxed));
+}
+
+/// `chime` at `volume` (`crate::chime_volume`): also the Settings slider's
+/// preview, at the volume being chosen, before it is saved. Nothing plays
+/// while `notice.sound` is off or at volume 0. Asynchronous: Windows plays
+/// it from Reverie's own copy of the WAV, scaled to the volume, which must
+/// stay alive while it plays, hence the static. The copies are made again
+/// for another volume, after stopping any chime still playing from the old
+/// ones.
+fn play_chime(chime: Chime, volume: u8) {
+    if !app::NOTICE_SOUND.load(Ordering::Relaxed) || volume == 0 {
         return;
     }
-    static WAVS: OnceLock<[Box<[u8]>; Chime::ALL.len()]> = OnceLock::new();
-    let wavs = WAVS.get_or_init(|| Chime::ALL.map(|c| c.wav().into_boxed_slice()));
+    type Wavs = [Box<[u8]>; Chime::ALL.len()];
+    static WAVS: Mutex<Option<(u8, Wavs)>> = Mutex::new(None);
+    let mut cache = WAVS.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.as_ref().is_none_or(|(v, _)| *v != volume) {
+        if cache.take().is_some() {
+            // With no sound named, PlaySound stops the one playing.
+            unsafe {
+                let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+            }
+        }
+        *cache = Some((volume, Chime::ALL.map(|c| crate::chime_volume::scale_wav(&c.wav(), volume).into_boxed_slice())));
+    }
+    let Some((_, wavs)) = cache.as_ref() else { return };
     let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
     // SND_MEMORY takes the bytes through the string pointer.
     let ok = unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
@@ -756,6 +776,7 @@ fn toggle_overlay(hwnd: HWND) {
 fn overlay_action(hwnd: HWND, action: Action) {
     match action {
         Action::SaveClip => save_clip(hwnd),
+        Action::PreviewChime(volume) => play_chime(Chime::ClipSaved, volume),
         Action::ToggleRecording => toggle_recording(hwnd),
         Action::ToggleReplay => {
             with_state(|st| {
