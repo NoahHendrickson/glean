@@ -931,18 +931,19 @@ impl Panel {
         }
     }
 
-    /// The overlay is closing: release the global hotkeys if a field still
-    /// holds them, and save what's pending (a length still being typed is
-    /// kept only if it's valid).
+    /// The overlay is closing: save what's pending (a length still being
+    /// typed is kept only if it's valid), then release the global hotkeys if
+    /// a field or the feedback form still holds them, so the app registers
+    /// them once.
     pub fn on_close(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
         self.keep_feedback(&mut out);
-        self.set_capture(None, &mut out);
         self.dropdown = None;
         self.commit_length(false);
         if self.save_at.is_some() {
             self.save(&mut out);
         }
+        self.set_capture(None, &mut out);
         out
     }
 
@@ -1715,12 +1716,55 @@ mod tests {
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(!sends_settings(&p.tick()), "applied while the form keeps the hotkeys suspended");
         assert!(p.save_pending());
-        // Closing the form restores the hotkeys, then saves.
+        // Closing the form saves, then restores the hotkeys.
         let mut closed = Vec::new();
         p.close_feedback(&mut closed);
-        assert!(matches!(closed.first(), Some(Effect::Send(Action::SuspendHotkeys(false)))));
-        assert!(matches!(closed.last(), Some(Effect::Send(Action::ApplySettings(_)))));
+        assert!(matches!(closed.first(), Some(Effect::Send(Action::ApplySettings(_)))));
+        assert!(matches!(closed.last(), Some(Effect::Send(Action::SuspendHotkeys(false)))));
         assert!(!p.save_pending());
+    }
+
+    /// The app registers the hotkeys on `SuspendHotkeys(false)`, and on a
+    /// successful `ApplySettings` only while they aren't suspended.
+    #[test]
+    fn every_way_of_closing_the_form_restores_the_hotkeys_once() {
+        use super::super::feedback_form::SENT_FOR;
+        use crate::feedback::Phase;
+        type Close = fn(&mut Panel) -> Vec<Effect>;
+        let routes: [(&str, Close); 4] = [
+            ("Cancel", |p| p.activate(Id::Form(Part::Cancel))),
+            ("Escape", |p| p.key_down(VK_ESCAPE, Mods::default()).unwrap()),
+            ("closed after sending", |p| {
+                p.feedback.sends.phase = Phase::Sent { number: None, shown: Some(Instant::now() - SENT_FOR) };
+                p.tick()
+            }),
+            ("overlay closed", |p| p.on_close()),
+        ];
+        for (route, close) in routes {
+            for valid in [true, false] {
+                let mut p = panel(Config::default());
+                if valid {
+                    p.activate(Id::BitrateUp);
+                } else {
+                    // A change the overlay refuses to send.
+                    let save = Config::default().hotkeys.save_clip;
+                    p.edit(|c| c.hotkeys.record = save);
+                }
+                assert!(sends(&p.activate(Id::Feedback), |a| matches!(a, Action::SuspendHotkeys(true))));
+                p.save_at = Some(Instant::now() - Duration::from_millis(1));
+                let out = close(&mut p);
+                let at = |f: fn(&Action) -> bool| -> Vec<usize> {
+                    out.iter().enumerate().filter(|(_, e)| matches!(e, Effect::Send(a) if f(a))).map(|(i, _)| i).collect()
+                };
+                let restored = at(|a| matches!(a, Action::SuspendHotkeys(false)));
+                let applied = at(|a| matches!(a, Action::ApplySettings(_)));
+                assert_eq!(restored.len(), 1, "{route}, valid {valid}: restored {} times", restored.len());
+                assert_eq!(applied.len(), usize::from(valid), "{route}, valid {valid}");
+                assert!(applied.iter().all(|&i| i < restored[0]), "{route}: applied after the hotkeys came back");
+                assert!(at(|a| matches!(a, Action::SuspendHotkeys(true))).is_empty(), "{route}");
+                assert!(!p.feedback.open, "{route}");
+            }
+        }
     }
 
     #[test]

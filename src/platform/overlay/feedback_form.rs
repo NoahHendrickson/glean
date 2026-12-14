@@ -188,9 +188,11 @@ impl Panel {
         }
         self.focus = Some(Id::Feedback);
         self.pressed = None;
-        self.sync_hotkeys(out);
-        // A settings change held while the form was open (`save_held`).
+        // A settings change held while the form was open (`save_held`),
+        // sent while the hotkeys are still suspended: the app then registers
+        // them once, when they are restored.
         self.save_now(out);
+        self.sync_hotkeys(out);
     }
 
     /// The overlay is closing: the app keeps the draft for the next one.

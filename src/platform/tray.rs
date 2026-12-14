@@ -149,6 +149,9 @@ struct State {
     /// The tray icon is in the notification area. Adding it fails while
     /// Explorer isn't ready (at sign-in, say): `tick` tries again.
     icon_added: bool,
+    /// The overlay has the global hotkeys suspended (`SuspendHotkeys`):
+    /// they are registered when it restores them, not before.
+    hotkeys_suspended: bool,
 }
 
 thread_local! {
@@ -196,6 +199,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 problem: None,
                 icon_added: false,
+                hotkeys_suspended: false,
             })
         });
         // Capture and hotkeys run without the icon; `tick` keeps trying.
@@ -683,6 +687,7 @@ fn overlay_action(hwnd: HWND, action: Action) {
         // The overlay is capturing a new hotkey: release ours so the keypress
         // reaches it instead of triggering the action.
         Action::SuspendHotkeys(true) => {
+            with_state(|st| st.hotkeys_suspended = true);
             for id in [HK_SAVE, HK_RECORD, HK_OVERLAY] {
                 unsafe {
                     let _ = UnregisterHotKey(Some(hwnd), id);
@@ -690,7 +695,10 @@ fn overlay_action(hwnd: HWND, action: Action) {
             }
             log::info!("hotkeys suspended for capture");
         }
-        Action::SuspendHotkeys(false) => register_hotkeys(hwnd),
+        Action::SuspendHotkeys(false) => {
+            with_state(|st| st.hotkeys_suspended = false);
+            register_hotkeys(hwnd);
+        }
         Action::OpenClipsFolder => open_clips_folder(),
         Action::SetAutostart(on) => change_autostart(hwnd, on),
         Action::CheckForUpdates => check_for_updates(hwnd, false),
@@ -702,7 +710,11 @@ fn overlay_action(hwnd: HWND, action: Action) {
         Action::ApplySettings(cfg) => {
             match with_state(|st| st.app.apply_settings(*cfg)) {
                 Some(Ok(())) => {
-                    register_hotkeys(hwnd);
+                    // While the overlay holds them suspended, restoring them
+                    // registers the new ones: once.
+                    if with_state(|st| st.hotkeys_suspended) == Some(false) {
+                        register_hotkeys(hwnd);
+                    }
                     update_tip(hwnd);
                 }
                 Some(Err(e)) => {
