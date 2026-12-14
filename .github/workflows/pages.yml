@@ -17,7 +17,8 @@ concurrency: pages
 
 jobs:
   deploy:
-    # The owner enables Pages in Settings before the first deployment.
+    # Set Settings > Pages > Source to GitHub Actions. has_pages only checks enablement.
+    # If Pages was off at merge, run this workflow manually on main for the first deploy.
     if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.repository.has_pages)
     runs-on: ubuntu-latest
     environment:

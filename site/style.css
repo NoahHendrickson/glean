@@ -154,6 +154,10 @@ small {
     font-size: clamp(2.75rem, 12vw, 4rem);
   }
 
+  p {
+    margin-inline: auto;
+  }
+
   .download {
     margin: auto;
     padding-inline: 16px;
