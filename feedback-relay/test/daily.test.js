@@ -53,9 +53,9 @@ test('counted is GitHub\'s own number, also when the floor decides', async () =>
   assert.equal(refused.counted, 1);
 });
 
-test('a 201 counts as created even when the answer was not usable', async () => {
+test('a creation without a usable issue number still raises the floor', async () => {
   const gate = new DailyGate({ cap: 5, now: clock() });
-  await gate.run({ count: async () => 4, create: async () => ({ ok: false, status: 201 }) }, noDeadline);
+  await gate.run({ count: async () => 4, create: async () => ({ ok: true, labelled: true }) }, noDeadline);
   assert.equal((await gate.run({ count: async () => 4, create: created }, noDeadline)).ok, false);
 });
 

@@ -389,7 +389,7 @@ test('floor: a 201 without a usable issue number still counts as created', async
   const lagging = fakeRepo(Array.from({ length: 49 }, (_, i) => relayIssue(todayAt(1) + i)));
   const routes = { 'GET /issues': lagging.list, 'POST /issues': () => [201, { title: 'no number' }] };
   const s = setup({ routes, cap: 50 });
-  assert.equal((await s.run(from(1))).status, 502);
+  assert.equal((await s.run(from(1))).status, 201);
   assert.equal((await s.run(from(2))).status, 429);
   assert.equal(s.github.count('POST', '/issues'), 1);
 });
@@ -671,12 +671,16 @@ test('the URL in the answer is always built from the repo and the number, never 
   }
 });
 
-test('201 without a positive whole issue number is a 502, and the write is not repeated', async () => {
+test('201 without a positive whole issue number answers 201 with no number or link, and the write is not repeated', async () => {
   for (const data of [{}, { number: 0 }, { number: -3 }, { number: 1.5 }, { number: '15' }, null]) {
-    const { run, github } = setup({ routes: { 'GET /issues': () => [200, []], 'POST /issues': () => [201, data] } });
+    const { run, github, logs } = setup({ routes: { 'GET /issues': () => [200, []], 'POST /issues': () => [201, data] } });
     const res = await read(await run(post(valid)));
-    assert.equal(res.status, 502, JSON.stringify(data));
+    assert.equal(res.status, 201, JSON.stringify(data));
+    assert.deepEqual(res.body, { ok: true });
     assert.equal(github.count('POST', '/issues'), 1);
+    const entry = JSON.parse(logs[0]);
+    assert.equal(entry.outcome, 'created_unconfirmed');
+    assert.equal(entry.issue, undefined);
   }
 });
 
@@ -805,6 +809,23 @@ test('deadline: a report waiting its turn times out without blocking the queue',
   assert.equal((await a).status, 502);
   stall = false;
   assert.equal((await s.run(from(3))).status, 201);
+});
+
+test('deadline: a report that runs out of time while waiting its turn is logged at step queue', async () => {
+  const s = setup({ routes: { 'GET /issues': never } });
+  const deadlineA = new AbortController();
+  const deadlineB = new AbortController();
+  const a = s.run(from(1), { signal: deadlineA.signal });
+  const b = s.run(from(2), { signal: deadlineB.signal });
+  await until(() => s.github.count('GET', '/issues') === 1, 'the first count');
+  deadlineB.abort();
+  const resB = await read(await b);
+  assert.equal(resB.status, 502);
+  assert.equal(resB.body.error, 'The report could not be sent in time. Please try again later.');
+  assert.deepEqual([JSON.parse(s.logs[0]).outcome, JSON.parse(s.logs[0]).step], ['timeout', 'queue']);
+  deadlineA.abort();
+  await a;
+  assert.deepEqual([JSON.parse(s.logs[1]).outcome, JSON.parse(s.logs[1]).step], ['timeout', 'count']);
 });
 
 test('deadline: a real short timeout ends a request whose GitHub never answers', LIMIT, async () => {

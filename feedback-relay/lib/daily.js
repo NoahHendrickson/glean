@@ -63,9 +63,9 @@ export class DailyGate {
   // Takes this report's turn, start to finish.
   // - count(dayStartMs, cap): how many relay issues GitHub has for that day
   //   (it may stop counting at cap); throws when it cannot tell.
-  // - create(): makes the issue and returns { ok, status, ... }; throws when
-  //   the outcome is unknown. A status of 201 counts as created even when ok
-  //   is false (GitHub's answer lacked a usable issue number).
+  // - create(): makes the issue and returns { ok, ... }, ok when GitHub
+  //   created it (also when its answer lacked a usable issue number); throws
+  //   when the outcome is unknown.
   // Returns { ok: true, counted, created } with create()'s result, or
   // { ok: false, counted, retryAfter } (seconds until the counted day ends)
   // when that day is full. counted is GitHub's own count, before the floor.
@@ -79,7 +79,7 @@ export class DailyGate {
         return { ok: false, counted, retryAfter: Math.max(1, Math.ceil((day + DAY_MS - this.now()) / 1000)) };
       }
       const created = await create();
-      if (created.ok || created.status === 201) this.floor = { day, count: known + 1 };
+      if (created.ok) this.floor = { day, count: known + 1 };
       return { ok: true, counted, created };
     }, signal);
   }

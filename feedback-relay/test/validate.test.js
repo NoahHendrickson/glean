@@ -84,3 +84,15 @@ test('the 4000-character limit applies to the text as received, after trimming',
   bad({ kind: 'bug', text: 'a'.repeat(3000) + '\u0001'.repeat(1001) + 'b' }, /longer than 4000/);
   ok({ kind: 'bug', text: '  ' + 'a'.repeat(3999) + '\u0001  ' });
 });
+
+test('a text of only invisible characters is empty; the limit still counts the text as sent', () => {
+  for (const text of ['\u200B\u2060', '\u3164', ' \u{E0001}\u{E0068}\u{E0069} ', '\u00AD\n\u115F\u1160\uFFA0']) {
+    bad({ kind: 'bug', text }, /text is empty/);
+  }
+  bad({ kind: 'bug', text: 'a' + '\u200B'.repeat(4000) }, /longer than 4000/);
+  assert.equal(ok({ kind: 'bug', text: '\u200Bhi\u2060' }).text, 'hi');
+});
+
+test('app fields lose invisible characters too', () => {
+  assert.deepEqual(ok({ kind: 'bug', text: 'x', app: { gpu: 'RTX\u200B 4090\u{E0041}', os: '\u3164' } }).app, { gpu: 'RTX 4090' });
+});

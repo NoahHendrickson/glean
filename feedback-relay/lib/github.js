@@ -138,8 +138,10 @@ export function createGitHubClient({ token, repo, fetch, signal, logins }) {
   //   with them; if the labels are unavailable or GitHub still rejects them,
   //   create the issue without labels. Each retry follows a definite refusal,
   //   and none is attempted once the deadline has passed.
-  // - Any other refusal, or a 201 without a usable issue number: { ok: false, status }.
-  // - Success: { ok: true, number, url, labelled }.
+  // - Any other refusal: { ok: false, status }.
+  // - Success: { ok: true, number, url, labelled }. When GitHub's 201 has no
+  //   usable issue number the issue exists all the same: { ok: true, labelled }
+  //   with no number or url.
   // Throws (DeadlineExceeded, or an Error) when a creation's outcome is
   // unknown; such a creation is never repeated.
   async function createIssue({ title, body, labels }) {
@@ -157,15 +159,16 @@ export function createGitHubClient({ token, repo, fetch, signal, logins }) {
     }
 
     if (result.status !== 201) return { ok: false, status: result.status };
+    const applied = (Array.isArray(result.data?.labels) ? result.data.labels : []).map((l) =>
+      typeof l === 'string' ? l : l?.name,
+    );
+    const labelled = usedLabels && labels.every((l) => applied.includes(l));
     const number = result.data?.number;
-    if (!Number.isSafeInteger(number) || number <= 0) return { ok: false, status: 201 };
+    if (!Number.isSafeInteger(number) || number <= 0) return { ok: true, labelled };
 
     // Built, never taken from GitHub's answer, so nothing raw reaches the caller.
     const url = `https://github.com/${owner}/${name}/issues/${number}`;
-    const applied = (Array.isArray(result.data.labels) ? result.data.labels : []).map((l) =>
-      typeof l === 'string' ? l : l?.name,
-    );
-    return { ok: true, number, url, labelled: usedLabels && labels.every((l) => applied.includes(l)) };
+    return { ok: true, number, url, labelled };
   }
 
   return { countRelayIssuesSince, createIssue };

@@ -2,7 +2,9 @@
 // mention anyone, reference or change other issues, or break the layout.
 //
 // The approach (see README, "How the text is made harmless"):
-// - Control characters and bidirectional overrides are removed.
+// - Control characters and invisible characters (every Unicode format
+//   character, which includes the bidirectional controls, zero-width
+//   characters and tag characters, plus the Hangul fillers) are removed.
 // - The person's text and the app fields go inside fenced code blocks. GitHub
 //   renders code blocks as literal text: no @mentions, no #references, no
 //   links, images, HTML or formatting. The fence is longer than any run of
@@ -47,18 +49,27 @@ const TITLE_MAX_CHARS = 80;
 
 // C0 and C1 control characters except tab and newline.
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
-// Bidirectional marks, embeddings, overrides and isolates, plus the byte order mark.
-const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+// Characters that show nothing but can carry or hide text:
+// - every format character (\p{Cf}): bidirectional marks, embeddings,
+//   overrides and isolates, zero-width spaces and joiners, the word joiner
+//   and invisible operators, the soft hyphen, the byte order mark and the
+//   tag characters;
+// - the whole tag block, U+E0000 to U+E007F, including its unassigned codes;
+// - the Hangul fillers, which are letters but draw as blank space.
+// The cost: emoji joined with a zero-width joiner fall apart into their
+// parts, and scripts that use the zero-width non-joiner lose it.
+const INVISIBLE_RE = /[\p{Cf}\u{E0000}-\u{E007F}\u115F\u1160\u3164\uFFA0]/gu;
 
 // Normalises untrusted multi-line text: well-formed Unicode, \n line endings,
-// tabs as spaces, no control or bidi characters.
+// tabs as spaces, no control or invisible characters. The title's own
+// zero-width spaces (see defuse) are added after this, so they stay.
 export function cleanText(s) {
   return s
     .toWellFormed()
     .replace(/\r\n?|[\u0085\u2028\u2029]/g, '\n')
     .replace(/\t/g, '    ')
     .replace(CONTROL_RE, '')
-    .replace(BIDI_RE, '');
+    .replace(INVISIBLE_RE, '');
 }
 
 // Normalises an untrusted single-line value: cleanText, then all whitespace
@@ -106,9 +117,10 @@ export function buildTitle(kind, text) {
   return prefix + defuse(summary);
 }
 
-// Wraps each line to at most width code points (at a space when possible,
-// otherwise a hard cut), drops trailing spaces and keeps at most two blank
-// lines in a row.
+// Wraps each line to at most width code points (at a space after the line's
+// indentation when possible, otherwise a hard cut that keeps the
+// indentation), drops trailing spaces and keeps at most two blank lines in
+// a row.
 export function wrapLines(text, width = WRAP_WIDTH) {
   const out = [];
   let blanks = 0;
@@ -123,9 +135,10 @@ export function wrapLines(text, width = WRAP_WIDTH) {
     let chars = Array.from(line);
     while (chars.length > width) {
       const head = chars.slice(0, width + 1).join('');
-      let breakAt = head.lastIndexOf(' ');
+      const indent = head.search(/[^ ]/);
+      const breakAt = head.lastIndexOf(' ');
       let piece;
-      if (breakAt > 0) {
+      if (indent >= 0 && breakAt > indent) {
         piece = head.slice(0, breakAt);
       } else {
         piece = chars.slice(0, width).join('');

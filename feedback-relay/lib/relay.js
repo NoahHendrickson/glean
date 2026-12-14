@@ -171,12 +171,17 @@ export async function handleRequest(request, deps) {
       body: buildBody(report),
       labels: buildLabels(report.kind),
     };
-    let step = 'count';
+    // Where the request was when it failed, for the log: waiting its turn,
+    // counting, or creating.
+    let step = 'queue';
     let turn;
     try {
       turn = await deps.daily.run(
         {
-          count: (dayStart, atLeast) => github.countRelayIssuesSince(dayStart, atLeast),
+          count: (dayStart, atLeast) => {
+            step = 'count';
+            return github.countRelayIssuesSince(dayStart, atLeast);
+          },
           create: () => {
             step = 'create';
             return github.createIssue(issue);
@@ -188,7 +193,7 @@ export async function handleRequest(request, deps) {
       // No usable answer from GitHub: out of time, or unreachable.
       if (err instanceof DeadlineExceeded) return finish(error(502, TIMED_OUT), { outcome: 'timeout', step });
       return finish(error(502, 'GitHub could not be reached. Please try again later.'), {
-        outcome: step === 'count' ? 'count_failed' : 'github_unreachable',
+        outcome: step === 'create' ? 'github_unreachable' : 'count_failed',
       });
     }
     // GitHub's own count, before the floor: shows whether the count finds the
@@ -209,6 +214,11 @@ export async function handleRequest(request, deps) {
         outcome: 'github_refused',
         githubStatus: created.status,
       });
+    }
+    // The issue exists but GitHub's answer had no usable number: still a
+    // success, so the app does not send it again, but with no link.
+    if (created.number === undefined) {
+      return finish(json(201, { ok: true }), { outcome: 'created_unconfirmed', labelled: created.labelled });
     }
     return finish(json(201, { ok: true, number: created.number, url: created.url }), {
       outcome: 'created',

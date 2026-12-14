@@ -46,8 +46,8 @@ No dependencies. Node 24.
 - `kind`: `"bug"` or `"feedback"`, exactly.
 - `text`: required string, at most 4000 characters as received after
   trimming (counted in Unicode code points, so an emoji is one character).
-  It must not be empty after trimming and after control characters and bidi
-  override characters are removed.
+  It must not be empty after the cleaning below and trimming, so a text of
+  only invisible characters is refused as empty.
 - `app`: optional object. Each field is optional and a string of at most 200
   characters as received, before anything is collapsed or removed.
   `null` for `app` or for a field, and an empty or all-space string, mean
@@ -63,12 +63,13 @@ where noted:
 | Status | Body | When |
 | --- | --- | --- |
 | 201 | `{"ok": true, "number": 123, "url": "https://github.com/.../issues/123"}` | Issue created. |
+| 201 | `{"ok": true}`, no `number` and no `url` | Issue created, but GitHub's answer had no usable issue number. The app treats any 201 as sent and shows no link when there is none. (Added in fix pass 4; before, this case was a 502.) |
 | 400 | `{"ok": false, "error": "<short sentence>"}` | Bad body: wrong kind, empty or long text, unknown or long fields, not JSON, not UTF-8, wrong `Content-Type`, over 16 KB. |
 | 405 | `{"ok": false, "error": "Only POST is accepted."}` and `Allow: POST, OPTIONS` | Any method but POST and OPTIONS. |
 | 204 | no body, `Allow: POST, OPTIONS` | OPTIONS. This is part of the contract: OPTIONS is answered, not refused. No CORS headers: the caller is a desktop app, not a browser. |
 | 429 | `{"ok": false, "error": "..."}` and `Retry-After: <seconds>` | Too many from this address, or the day's cap is reached. |
 | 429 | plain text `Too Many Requests`, no `Retry-After` | The Vercel Firewall rule (below) stopped a caller that is hammering the endpoint. A well-behaved app hits the function's own JSON 429 first. |
-| 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached; the day's count could not be taken (nothing is created then); GitHub's answer was unusable; or the request ran out of time (see Time limit). |
+| 502 | `{"ok": false, "error": "..."}` | GitHub refused the request or could not be reached; the day's count could not be taken (nothing is created then); or the request ran out of time (see Time limit). |
 | 503 | `{"ok": false, "error": "The relay is not configured yet."}` | No `GITHUB_TOKEN`, or `GITHUB_REPO` is not `owner/name`. |
 | 500 | `{"ok": false, "error": "Something went wrong in the relay."}` | An unexpected error. Should not happen. |
 
@@ -110,10 +111,11 @@ minutes when it is not.
   not applied. Today the repository has `bug` but not `from-app` or
   `feedback`. The exact shapes of GitHub's 422 answers (for missing labels
   and for a label that exists) have not been checked against the real API.
-- A 201 from GitHub must carry a positive whole issue number, or the relay
-  answers 502 without writing again (the issue still counts as created for
-  the daily cap). The URL in the answer is always built from `GITHUB_REPO`
-  and the number; GitHub's own `html_url` is never passed through.
+- When GitHub answers 201 without a positive whole issue number, the issue
+  exists: the relay answers 201 `{"ok": true}` with no number or link, logs
+  `created_unconfirmed`, and the issue counts for the daily cap. The URL in
+  the answer is always built from `GITHUB_REPO` and the number; GitHub's own
+  `html_url` is never passed through.
 
 ## How the text is made harmless
 
@@ -121,10 +123,18 @@ Everything in the request comes from an anonymous caller and lands on a public
 tracker, so the relay assumes the worst of every field.
 
 1. **Cleaning.** All strings are made well-formed Unicode (lone surrogates
-   become U+FFFD), line endings become `\n`, tabs become spaces, and C0/C1
-   control characters, bidirectional marks and overrides (U+202A to U+202E,
-   U+2066 to U+2069 and others) and the byte order mark are removed, so text
-   cannot be hidden or shown reversed.
+   become U+FFFD), line endings become `\n`, tabs become spaces, and these
+   are removed: C0/C1 control characters (except tab and newline), every
+   Unicode format character (category Cf: bidirectional marks, overrides
+   and isolates, zero-width spaces and joiners, the word joiner and
+   invisible operators, the soft hyphen, the byte order mark and the tag
+   characters), the whole tag block U+E0000 to U+E007F, and the Hangul
+   fillers U+115F, U+1160, U+3164 and U+FFA0. This applies to the text, the
+   title and every app field, so text cannot be hidden or shown reversed by
+   these characters. The cost: emoji joined with a zero-width joiner (such
+   as some family and job emoji) fall apart into their parts, and scripts
+   that use the zero-width non-joiner lose it. The title's own zero-width
+   spaces (point 5) are added after cleaning.
 2. **The text and the app fields go inside fenced code blocks.** GitHub
    renders code blocks as literal text: `@name` and `@org/team` do not
    notify anyone, `#12`, `GH-12`, `owner/repo#12` and issue URLs are not
@@ -134,12 +144,14 @@ tracker, so the relay assumes the worst of every field.
 3. **The text cannot close its code block.** The fence is made of more
    backticks than the longest run of backticks in the content, and in
    Markdown only a fence at least as long closes the block.
-4. **Long lines are wrapped** at 100 characters (at a space when possible,
-   otherwise a hard cut that never splits a character), and runs of more than
+4. **Long lines are wrapped** at 100 characters (at a space after the
+   line's indentation when possible, otherwise a hard cut that keeps the
+   indentation and never splits a character), and runs of more than
    two blank lines are shortened, so the block does not scroll far sideways.
    The app fields are single lines of at most 200 characters.
 5. **The title is plain text, and the relay changes these things in it.**
-   Newlines, control characters and runs of spaces are removed. Then a
+   Newlines, control and invisible characters (point 1) and runs of spaces
+   are removed. Then a
    zero-width space (invisible) goes after every `@` and every `#`, inside
    `GH-12`, between `:` and `//` (any scheme, any case), after `www` (any
    case) before a dot, and after every 6 hex digits in a run of 7 or more.
@@ -236,9 +248,10 @@ host cut it off with its own error.
 ## Logs
 
 One JSON line per request in the function logs (`vercel logs`), with the time,
-method, status, outcome (`created`, `invalid`, `too_large`, `method`,
+method, status, outcome (`created`, `created_unconfirmed`, `invalid`, `too_large`, `method`,
 `options`, `not_configured`, `limited_caller`, `limited_daily`,
-`count_failed`, `timeout` with the `step` it was at, `github_refused`,
+`count_failed`, `timeout` with the `step` it was at (`queue`, `count` or
+`create`), `github_refused`,
 `github_unreachable`, `error`), the kind, the length of the text, the number
 of app fields, `counted` (GitHub's own count of today's relay issues, before
 the instance's floor, whenever the count was taken), the issue number,
