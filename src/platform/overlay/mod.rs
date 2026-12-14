@@ -26,6 +26,8 @@ mod panel;
 mod render;
 mod shadow;
 #[cfg(test)]
+mod feedback_testing;
+#[cfg(test)]
 mod shots;
 mod textbox;
 mod textwrap;
