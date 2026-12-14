@@ -399,12 +399,10 @@ impl ClipSource {
 /// ends where the first snapshot ended in every stream, as a save that
 /// did not start over does. A retried save is shorter than `duration` by
 /// what was overwritten; it never holds anything captured after the first
-/// snapshot. (Before, a retry took a fresh snapshot of the last `duration`
-/// up to the retry, so it ended later than the key press, by however long
-/// the first try had been reading.) If none of the first snapshot's
-/// video is left, or what is left starts where the first snapshot's file
-/// would already have stopped showing video (`ClipSource::presented_end`),
-/// or the buffer has moved to RAM since, the save fails.
+/// snapshot. If none of the first snapshot's video is left, or what is
+/// left starts where the first snapshot's file would already have stopped
+/// showing video (`ClipSource::presented_end`), or the buffer has moved to
+/// RAM since, the save fails.
 ///
 /// `times` go into the MP4's `mvhd`, `tkhd` and `mdhd`: when it was saved.
 ///
@@ -629,7 +627,7 @@ mod tests {
     /// finds all of its clip overwritten mid-file fails: what is left in
     /// the buffer is all newer than the key press.
     #[test]
-    fn write_clip_starts_over_after_an_overwrite() {
+    fn a_save_whose_clip_is_all_overwritten_fails() {
         let dur = 100 * HNS_PER_SECOND;
         let store = MemStore::new(32 * BLK, 512);
         let buf = std::sync::Arc::new(Mutex::new(ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096))));
@@ -860,7 +858,7 @@ mod tests {
             empty.lock().unwrap().push(p);
         }
         empty.lock().unwrap().clear();
-        let e =write_clip(&empty, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, hook, || {
+        let e = write_clip(&empty, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, hook, || {
             Ok(Vec::new())
         })
         .unwrap_err();

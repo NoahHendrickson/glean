@@ -16,8 +16,12 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::app::SaveEvent;
+use super::clip_save::SaveEvent;
+use super::overlay::{NoticeKind, clip_detail, saving_detail};
 use crate::chime::Chime;
+
+/// A failed save's title, on its card and in the overlay.
+const NOT_SAVED: &str = "Clip not saved";
 
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,18 +32,33 @@ pub enum Card {
     Failed(String),
 }
 
+impl Card {
+    /// The card's title, text and kind: "Saving clip" once a clip's
+    /// content is settled, then the result in its place.
+    pub fn text(&self) -> (String, String, NoticeKind) {
+        match self {
+            Card::Working { path, count: 1 } => ("Saving clip".into(), saving_detail(path), NoticeKind::Working),
+            Card::Working { path, count } => (format!("Saving {count} clips"), saving_detail(path), NoticeKind::Working),
+            Card::Saved(path) => ("Clip saved".into(), clip_detail(path), NoticeKind::Done),
+            Card::Failed(e) => (NOT_SAVED.into(), e.clone(), NoticeKind::Error),
+        }
+    }
+}
+
 /// What to do for one event.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Step {
     /// The card's new content; `None` leaves it as it is.
     pub card: Option<Card>,
     pub sound: Option<Chime>,
-    /// An error to keep in the overlay's notice.
+    /// What to keep in the overlay's notice: a failed save's error.
     pub note: Option<String>,
     /// When to call `SaveCards::expire`.
     pub expire_at: Option<Instant>,
 }
 
+/// The saves the card follows, and how long its error stays. It models the
+/// card's time from the events it is given; it does not observe the card.
 pub struct SaveCards {
     /// How long an error card stays.
     error_for: Duration,
@@ -73,7 +92,7 @@ impl SaveCards {
                         Step {
                             card: Some(Card::Failed(e.clone())),
                             sound: started.then_some(Chime::ClipFailed),
-                            note: started.then_some(e),
+                            note: started.then(|| format!("{NOT_SAVED}: {e}")),
                             expire_at: Some(until),
                         }
                     }
@@ -130,6 +149,20 @@ mod tests {
         Step { card, ..Step::default() }
     }
 
+    /// What each card says.
+    #[test]
+    fn card_text() {
+        let path = PathBuf::from("Destiny2 2026-12-14 20-00-00.mp4");
+        let text = |title: &str, detail: &str, kind| (title.to_string(), detail.to_string(), kind);
+        let working = |count| Card::Working { path: path.clone(), count }.text();
+        assert_eq!(working(1), text("Saving clip", "Destiny2 · writing the file", NoticeKind::Working));
+        assert_eq!(working(2), text("Saving 2 clips", "Destiny2 · writing the file", NoticeKind::Working));
+        // No such file to read the length from: the game alone.
+        assert_eq!(Card::Saved(path.clone()).text(), text("Clip saved", "Destiny2", NoticeKind::Done));
+        let failed = Card::Failed("disk full".into());
+        assert_eq!(failed.text(), text("Clip not saved", "disk full", NoticeKind::Error));
+    }
+
     #[test]
     fn one_save_chimes_at_its_start_then_shows_its_result() {
         let t = Instant::now();
@@ -163,7 +196,7 @@ mod tests {
             Step {
                 card: Some(Card::Failed("disk full".into())),
                 sound: Some(Chime::ClipFailed),
-                note: Some("disk full".into()),
+                note: Some("Clip not saved: disk full".into()),
                 expire_at: Some(t + ERROR_FOR),
             }
         );

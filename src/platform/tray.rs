@@ -41,9 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::app::{self, App, SaveEvent};
-use super::overlay::{Action, Model, NoticeKind, Overlay, clip_detail, saving_detail, show_notice};
-use super::save_card::{Card, SaveCards, Step};
+use super::app::{self, App};
+use super::clip_save::SaveEvent;
+use super::overlay::{Action, Model, NoticeKind, Overlay, show_notice};
+use super::save_card::{SaveCards, Step};
 use super::updater;
 use crate::chime::Chime;
 use crate::config::{Hotkey, Key, NoticeCorner};
@@ -598,17 +599,6 @@ fn save_clip(hwnd: HWND) {
     });
 }
 
-/// The card's title, text and kind: "Saving clip" once a clip's content
-/// is settled, then the result in its place (`super::save_card`).
-fn card_text(card: &Card) -> (String, String, NoticeKind) {
-    match card {
-        Card::Working { path, count: 1 } => ("Saving clip".into(), saving_detail(path), NoticeKind::Working),
-        Card::Working { path, count } => (format!("Saving {count} clips"), saving_detail(path), NoticeKind::Working),
-        Card::Saved(path) => ("Clip saved".into(), clip_detail(path), NoticeKind::Done),
-        Card::Failed(e) => ("Clip not saved".into(), e.clone(), NoticeKind::Error),
-    }
-}
-
 fn save_event(hwnd: HWND, id: u64, event: SaveEvent) {
     let step = SAVE_CARDS.with(|c| c.borrow_mut().event(id, event, Instant::now()));
     save_step(hwnd, step);
@@ -620,11 +610,11 @@ fn save_step(hwnd: HWND, step: Step) {
     if let Some(sound) = step.sound {
         chime(sound);
     }
-    if let Some(e) = step.note {
-        with_state(|st| st.app.notice = Some(format!("Clip not saved: {e}")));
+    if let Some(note) = step.note {
+        with_state(|st| st.app.notice = Some(note));
     }
     if let Some(card) = step.card {
-        let (title, text, kind) = card_text(&card);
+        let (title, text, kind) = card.text();
         notify_as(hwnd, &title, &text, kind);
     }
     if let Some(at) = step.expire_at {
@@ -1137,24 +1127,4 @@ fn set_autostart(on: bool) -> Result<()> {
         let _ = RegCloseKey(key);
     }
     Ok(result?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    /// What each save card says (when they come and chime: `save_card`).
-    #[test]
-    fn save_cards() {
-        let path = PathBuf::from("Destiny2 2026-12-14 20-00-00.mp4");
-        let text = |title: &str, detail: &str, kind| (title.to_string(), detail.to_string(), kind);
-        let working = |count| card_text(&Card::Working { path: path.clone(), count });
-        assert_eq!(working(1), text("Saving clip", "Destiny2 · writing the file", NoticeKind::Working));
-        assert_eq!(working(2), text("Saving 2 clips", "Destiny2 · writing the file", NoticeKind::Working));
-        // No such file to read the length from: the game alone.
-        assert_eq!(card_text(&Card::Saved(path.clone())), text("Clip saved", "Destiny2", NoticeKind::Done));
-        let failed = Card::Failed("disk full".into());
-        assert_eq!(card_text(&failed), text("Clip not saved", "disk full", NoticeKind::Error));
-    }
 }

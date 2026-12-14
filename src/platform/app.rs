@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::audio::{AudioDevices, AudioNotices};
+use super::clip_save::{SaveEvent, write_clip_file};
 use super::disk;
 use super::game::Game;
 use super::overlay::{ClipEntry, Model, StorageInfo};
@@ -34,9 +35,9 @@ use crate::config::{Config, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::health::{Counter, Counts};
 use crate::holds;
-use crate::media::{AudioParams, HNS_PER_SECOND, TickSpan, VideoParams};
-use crate::mux::{MovieTimes, mp4_duration};
-use crate::replay::{ReplayBuffer, write_clip};
+use crate::media::{AudioParams, HNS_PER_SECOND, TickSpan};
+use crate::mux::mp4_duration;
+use crate::replay::ReplayBuffer;
 use crate::update::UpdateState;
 
 /// The write totals are logged this often.
@@ -301,44 +302,6 @@ pub struct App {
     /// Waiting to be shown; `tick` hands them to the tray. Shared with the
     /// startup recovery thread.
     notes: Arc<Mutex<Vec<Note>>>,
-}
-
-/// Result of a background save, delivered back to the UI thread.
-pub type SaveResult = Result<PathBuf, String>;
-
-/// What one clip save tells the UI thread, in this order: `Started` at
-/// most once, then always `Finished`. Both come from the save's worker
-/// thread, or `Finished` alone comes at once when the save is refused
-/// before it starts. Saves can overlap; each has its own events.
-#[derive(Debug)]
-pub enum SaveEvent {
-    /// The replay buffer has been snapshotted, so the clip's content is
-    /// settled, and the file for `path` is being written: the time for the
-    /// clip chime. Nothing captured from here on can be in this clip, from
-    /// RAM or the SSD, even if the save starts over (`replay::write_clip`).
-    Started { path: PathBuf },
-    /// The save ended.
-    Finished { result: SaveResult },
-}
-
-/// Reports one save's events.
-struct SaveFeedback<F: FnMut(SaveEvent)> {
-    report: F,
-}
-
-impl<F: FnMut(SaveEvent)> SaveFeedback<F> {
-    fn new(report: F) -> Self {
-        Self { report }
-    }
-
-    fn started(&mut self, path: PathBuf) {
-        (self.report)(SaveEvent::Started { path });
-    }
-
-    /// Takes the feedback: nothing is reported after the end.
-    fn finished(mut self, result: SaveResult) {
-        (self.report)(SaveEvent::Finished { result });
-    }
 }
 
 impl App {
@@ -635,15 +598,15 @@ impl App {
     /// Save the replay buffer. Snapshotting and writing happen on a worker
     /// thread; `report` runs there with the save's events (see
     /// `SaveEvent`), or here, with `Finished` alone, if the save is refused.
-    pub fn save_clip(&mut self, report: impl FnMut(SaveEvent) + Send + 'static) {
-        let feedback = SaveFeedback::new(report);
+    pub fn save_clip(&mut self, mut report: impl FnMut(SaveEvent) + Send + 'static) {
+        let mut refused = |e: String| report(SaveEvent::Finished { result: Err(e) });
         let Some(shared) = self.shared().cloned() else {
-            feedback.finished(Err("capture isn't running".into()));
+            refused("capture isn't running".into());
             return;
         };
         let seconds = self.cfg.replay.seconds as i64;
         if let Err(e) = self.ensure_output() {
-            feedback.finished(Err(format!("{e:#}")));
+            refused(format!("{e:#}"));
             return;
         }
         let path = self.new_path("");
@@ -651,7 +614,7 @@ impl App {
         // same second, then picks another.
         let tmp = recording::part_path(&path);
         if let Err(e) = std::fs::File::create_new(&tmp) {
-            feedback.finished(Err(format!("creating {}: {e}", tmp.display())));
+            refused(format!("creating {}: {e}", tmp.display()));
             return;
         }
         let audio = Self::audio_tracks(self.cfg.clip_layout().unwrap_or(TrackLayout::CLIP_DEFAULT));
@@ -673,7 +636,7 @@ impl App {
             // wait briefly before snapshotting so the clip's end has sound.
             std::thread::sleep(Duration::from_millis(500));
             let video = || shared.video.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let span = write_clip_file(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, &tmp, path, feedback);
+            let span = write_clip_file(&shared.ring, seconds * HNS_PER_SECOND, video, &audio, &tmp, path, report);
             // Diagnostics: why frames in this clip were held.
             if let Some(span) = span {
                 shared.log_held_frames("the saved clip", span);
@@ -1038,53 +1001,6 @@ impl App {
     }
 }
 
-/// A clip save's work, on its worker thread: writes the clip to `tmp`
-/// (truncating it) and renames it to `path`, reporting through `feedback`.
-/// Returns where the saved video lies in tick time, if it was saved.
-fn write_clip_file(
-    buffer: &Mutex<ReplayBuffer>,
-    duration: i64,
-    video: impl Fn() -> Option<VideoParams>,
-    audio: &[(u8, AudioParams)],
-    tmp: &Path,
-    path: PathBuf,
-    mut feedback: SaveFeedback<impl FnMut(SaveEvent)>,
-) -> Option<TickSpan> {
-    let result = (|| -> Result<(PathBuf, Option<TickSpan>)> {
-        // Streamed: from the SSD each payload is read from the file
-        // as the MP4 needs it, from RAM it is written straight from
-        // the buffer. Capture keeps running. A read that races an
-        // overwrite starts the file over (`File::create` truncates).
-        // The MP4's creation time: when it is saved.
-        let times = MovieTimes::at(SystemTime::now());
-        // The snapshot is taken: tell the user now, not when the file is
-        // written.
-        let snapshotted = || feedback.started(path.clone());
-        let (out, span) = write_clip(buffer, duration, video, audio, times, snapshotted, || {
-            let file = std::fs::File::create(tmp).with_context(|| format!("creating {}", tmp.display()))?;
-            Ok(std::io::BufWriter::with_capacity(8 << 20, file))
-        })?;
-        drop(out); // flushed; closes the file before the rename
-        std::fs::rename(tmp, &path)?;
-        Ok((path, span))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    match result {
-        Ok((p, span)) => {
-            log::info!("saved {}", p.display());
-            feedback.finished(Ok(p));
-            span
-        }
-        Err(e) => {
-            log::error!("save failed: {e:#}");
-            feedback.finished(Err(format!("{e:#}")));
-            None
-        }
-    }
-}
-
 /// Physical RAM in MB (8 GB if Windows won't say).
 pub fn system_ram_mb() -> u64 {
     let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -1253,171 +1169,5 @@ fn friendly_time(t: SystemTime) -> String {
         const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let m = MONTHS.get(local.wMonth.saturating_sub(1) as usize).unwrap_or(&"");
         format!("{m} {} {clock}", local.wDay)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::disk_ring::DiskOptions;
-    use crate::disk_ring::tests::{MemStore, audio_tracks, stats, stream, video_params};
-
-    /// A fresh, empty folder for one test's files.
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("glean-save-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn filled(buffer: ReplayBuffer) -> Mutex<ReplayBuffer> {
-        let buffer = Mutex::new(buffer);
-        for p in stream(240, 30, 300) {
-            buffer.lock().unwrap().push(p);
-        }
-        buffer
-    }
-
-    fn ram_buffer() -> Mutex<ReplayBuffer> {
-        filled(ReplayBuffer::in_memory(HNS_PER_SECOND, usize::MAX))
-    }
-
-    /// One save to `path`, on this thread; its events in order.
-    fn save(buffer: &Mutex<ReplayBuffer>, video: Option<VideoParams>, path: &Path) -> Vec<SaveEvent> {
-        let mut events = Vec::new();
-        let tmp = recording::part_path(path);
-        let feedback = SaveFeedback::new(|e| events.push(e));
-        write_clip_file(buffer, HNS_PER_SECOND, || video.clone(), &audio_tracks(), &tmp, path.to_path_buf(), feedback);
-        events
-    }
-
-    /// One save to `path`, on this thread: its events in order, each with
-    /// whether the file had been made yet when it came.
-    fn save_timed(buffer: &Mutex<ReplayBuffer>, path: &Path) -> Vec<(SaveEvent, bool)> {
-        let mut events = Vec::new();
-        let tmp = recording::part_path(path);
-        let feedback = SaveFeedback::new(|e| events.push((e, tmp.exists() || path.exists())));
-        write_clip_file(buffer, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), &tmp, path.to_path_buf(), feedback);
-        events
-    }
-
-    /// "Started", the chime's moment, comes once the buffer is snapshotted
-    /// and before the file is made, then "Finished" with the saved file;
-    /// from RAM and from the SSD alike.
-    #[test]
-    fn a_save_starts_before_its_file_is_written() {
-        let dir = folder("started");
-        let dur = 10 * HNS_PER_SECOND;
-        let ring = DiskRing::new(MemStore::new(256 * 4096, 512), dur, DiskOptions { block: 4096, queue_blocks: 4096 }, stats())
-            .unwrap();
-        let ssd = filled(ReplayBuffer::on_disk(dur, usize::MAX, ring));
-        for (name, buffer) in [("ram", &ram_buffer()), ("ssd", &ssd)] {
-            let path = dir.join(format!("Game {name} 2026-12-14 20-00-00.mp4"));
-            let events = save_timed(buffer, &path);
-            match &events[..] {
-                [(SaveEvent::Started { path: started }, false), (SaveEvent::Finished { result: Ok(saved) }, true)] => {
-                    assert!(started == &path && saved == &path, "{name}")
-                }
-                other => panic!("{name}: {other:?}"),
-            }
-            assert!(mp4_duration(&path).is_some(), "{name}");
-            assert!(!recording::part_path(&path).exists(), "{name}");
-        }
-        ssd.lock().unwrap().shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Feedback finished without a start, as `App::save_clip` does for a
-    /// refused save: the error alone. (`App` needs a running engine, so
-    /// its refusals aren't reached here.)
-    #[test]
-    fn feedback_finished_alone_reports_only_the_error() {
-        let mut events = Vec::new();
-        SaveFeedback::new(|e| events.push(e)).finished(Err("capture isn't running".into()));
-        match &events[..] {
-            [SaveEvent::Finished { result: Err(e) }] => assert_eq!(e, "capture isn't running"),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// A save that fails after it started ends with the error (its chime
-    /// came with "Started") and leaves no file behind.
-    #[test]
-    fn a_save_that_fails_after_it_started_reports_the_error() {
-        let dir = folder("failed");
-        // The file can't be made: its folder doesn't exist.
-        let path = dir.join("missing").join("Game 2026-12-14 20-00-00.mp4");
-        let events = save(&ram_buffer(), Some(video_params()), &path);
-        match &events[..] {
-            [SaveEvent::Started { .. }, SaveEvent::Finished { result: Err(e) }] => {
-                assert!(e.contains("creating"), "{e}")
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(!path.exists() && !recording::part_path(&path).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Nothing to save, as no video parameters yet or an empty buffer (a
-    /// pause cleared it): no "started", only the error, as before.
-    #[test]
-    fn a_save_with_nothing_recorded_reports_only_the_error() {
-        let dir = folder("nothing");
-        let path = dir.join("Game 2026-12-14 20-00-00.mp4");
-        let cleared = ram_buffer();
-        cleared.lock().unwrap().clear();
-        for (buffer, video) in [(&ram_buffer(), None), (&cleared, Some(video_params()))] {
-            match &save(buffer, video, &path)[..] {
-                [SaveEvent::Finished { result: Err(e) }] => assert!(e.contains("nothing recorded yet"), "{e}"),
-                other => panic!("{other:?}"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A second save while the first is still being written: both go
-    /// ahead, and each reports its own start and result, in order.
-    #[test]
-    fn overlapping_saves_each_report_their_own_events() {
-        let dir = folder("overlap");
-        let buffer = Arc::new(ram_buffer());
-        let both_started = Arc::new(std::sync::Barrier::new(2));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let threads: Vec<_> = (0..2)
-            .map(|i| {
-                let (buffer, both_started, tx) = (buffer.clone(), both_started.clone(), tx.clone());
-                let path = dir.join(format!("Game 2026-12-14 20-00-0{i}.mp4"));
-                std::thread::spawn(move || {
-                    let tmp = recording::part_path(&path);
-                    let feedback = SaveFeedback::new(move |e| {
-                        let started = matches!(e, SaveEvent::Started { .. });
-                        tx.send((i, e)).unwrap();
-                        // Neither save writes its file until both have
-                        // started: they overlap.
-                        if started {
-                            both_started.wait();
-                        }
-                    });
-                    write_clip_file(&buffer, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), &tmp, path, feedback);
-                })
-            })
-            .collect();
-        drop(tx);
-        for t in threads {
-            t.join().unwrap();
-        }
-        let events: Vec<(usize, SaveEvent)> = rx.iter().collect();
-        assert_eq!(events.len(), 4, "{events:?}");
-        assert!(events[..2].iter().all(|(_, e)| matches!(e, SaveEvent::Started { .. })), "{events:?}");
-        for i in 0..2 {
-            let mine: Vec<_> = events.iter().filter(|(j, _)| *j == i).map(|(_, e)| e).collect();
-            match &mine[..] {
-                [SaveEvent::Started { path: started }, SaveEvent::Finished { result: Ok(saved) }] => {
-                    assert!(started == saved && mp4_duration(saved).is_some())
-                }
-                other => panic!("save {i}: {other:?}"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

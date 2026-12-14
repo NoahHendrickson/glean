@@ -6,6 +6,7 @@ mod aac;
 mod app;
 mod audio;
 mod capture;
+mod clip_save;
 mod clock;
 mod crash;
 mod disk;

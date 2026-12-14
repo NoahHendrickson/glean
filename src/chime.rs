@@ -1,13 +1,14 @@
 //! The short chimes glean plays for a clip save and once a recording is
 //! saved, so a save is noticed even when the card is hidden behind other
-//! windows, and the sound of a clip save that failed after its chime. They are synthesised here as WAV files (two soft sine notes,
-//! about a third of a second), so nothing extra ships with the app.
+//! windows, and the sound of a clip save that failed after its chime.
+//! They are synthesised here as WAV files (two soft sine notes, about a
+//! third of a second), so nothing extra ships with the app.
 //!
 //! A chime never plays before the content of the file it announces is
 //! settled, so that file never contains it:
 //! - a clip's chime plays once, as soon as the replay buffer has been
-//!   snapshotted (`app::SaveEvent::Started`), from RAM and from the SSD
-//!   alike: the file holds only packets captured before that snapshot.
+//!   snapshotted (`clip_save::SaveEvent::Started`), from RAM and from the
+//!   SSD alike: the file holds only packets captured before that snapshot.
 //!   From RAM they are the snapshot's own packets; from the SSD a save
 //!   that starts over after an overwrite takes what is left of the same
 //!   snapshot, never newer packets (`replay::write_clip`). A save that
