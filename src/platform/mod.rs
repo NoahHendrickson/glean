@@ -1,4 +1,4 @@
-//! The Windows app: a tray icon, global hotkeys, the Alt+P overlay, and the
+//! The Windows app: a tray icon, global hotkeys, the Alt+O overlay, and the
 //! worker threads (video, audio, clip and recording writers). See
 //! ANTICHEAT.md for what this code must never do.
 
