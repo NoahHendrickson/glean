@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -34,7 +35,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, HICON, ICONINFO, SM_CXSMICON, WM_SETTINGCHANGE, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, IDI_APPLICATION, IDI_WARNING, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    KillTimer, MF_GRAYED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
     WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -42,13 +43,14 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use super::app::{self, App, SaveEvent};
 use super::overlay::{Action, Model, NoticeKind, Overlay, clip_detail, saving_detail, show_notice};
+use super::save_card::{Card, SaveCards, Step};
 use super::updater;
 use crate::chime::Chime;
 use crate::config::{Hotkey, Key, NoticeCorner};
 use crate::update::{CURRENT_VERSION, Release};
 
 const WM_TRAY: u32 = WM_APP + 1;
-/// A clip save's `SaveEvent`.
+/// A clip save's `SaveEvent`, with the save's id.
 const WM_SAVE_EVENT: u32 = WM_APP + 2;
 const WM_OVERLAY_ACTION: u32 = WM_APP + 3;
 /// An update check finished on its worker thread.
@@ -66,6 +68,9 @@ const CHECK_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
 /// SSD after a fallback, notes for the user, and the tray icon's state.
 const TIMER_TICK: usize = 2;
 const TICK_MS: u32 = 5_000;
+
+/// A clip save's error card has been up its time (`SaveCards::expire`).
+const TIMER_SAVE_CARD: usize = 3;
 
 const HK_SAVE: i32 = 1;
 const HK_RECORD: i32 = 2;
@@ -153,6 +158,10 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     /// The last model built, served if the overlay asks while STATE is busy.
     static LAST_MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+    /// The clip saves the card follows. Apart from STATE, so no event is
+    /// lost while STATE is busy; borrowed only to decide.
+    static SAVE_CARDS: RefCell<SaveCards> =
+        RefCell::new(SaveCards::new(Duration::from_millis(NoticeKind::Error.show_ms().into())));
 }
 
 /// Run `f` with the app state. Returns None if the state is already
@@ -517,7 +526,7 @@ fn chime(chime: Chime) {
     if !with_state(|st| st.app.cfg.notice.sound).unwrap_or(false) {
         return;
     }
-    static WAVS: OnceLock<[Box<[u8]>; 2]> = OnceLock::new();
+    static WAVS: OnceLock<[Box<[u8]>; Chime::ALL.len()]> = OnceLock::new();
     let wavs = WAVS.get_or_init(|| Chime::ALL.map(|c| c.wav().into_boxed_slice()));
     let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
     // SND_MEMORY takes the bytes through the string pointer.
@@ -572,12 +581,14 @@ fn balloon(hwnd: HWND, title: &str, text: &str, error: bool) {
 
 /// Saves a clip. Its events come back as `WM_SAVE_EVENT`, posted from the
 /// save's thread in order, so the card and the chime follow the save
-/// (`save_event`).
+/// (`save_event`), each with the save's id.
 fn save_clip(hwnd: HWND) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let target = hwnd.0 as isize;
     with_state(|st| {
         st.app.save_clip(move |event| {
-            let boxed = Box::into_raw(Box::new(event));
+            let boxed = Box::into_raw(Box::new((id, event)));
             unsafe {
                 if PostMessageW(Some(HWND(target as _)), WM_SAVE_EVENT, WPARAM(0), LPARAM(boxed as isize)).is_err() {
                     drop(Box::from_raw(boxed));
@@ -587,29 +598,41 @@ fn save_clip(hwnd: HWND) {
     });
 }
 
-/// The card for a save's event: "Saving clip" once the clip's content is
-/// settled, then the result in its place.
-fn save_card(event: &SaveEvent) -> (&'static str, String, NoticeKind) {
-    match event {
-        SaveEvent::Started { path } => ("Saving clip", saving_detail(path), NoticeKind::Working),
-        SaveEvent::Finished { result: Ok(path) } => ("Clip saved", clip_detail(path), NoticeKind::Done),
-        SaveEvent::Finished { result: Err(e) } => ("Clip not saved", e.clone(), NoticeKind::Error),
+/// The card's title, text and kind: "Saving clip" once a clip's content
+/// is settled, then the result in its place (`super::save_card`).
+fn card_text(card: &Card) -> (String, String, NoticeKind) {
+    match card {
+        Card::Working { path, count: 1 } => ("Saving clip".into(), saving_detail(path), NoticeKind::Working),
+        Card::Working { path, count } => (format!("Saving {count} clips"), saving_detail(path), NoticeKind::Working),
+        Card::Saved(path) => ("Clip saved".into(), clip_detail(path), NoticeKind::Done),
+        Card::Failed(e) => ("Clip not saved".into(), e.clone(), NoticeKind::Error),
     }
 }
 
-/// Whether a save's event is the moment for its chime: when it starts,
-/// once the clip's content is settled, so the chime is never in the clip
-/// it announces (`crate::chime`). Not at the end, so a save chimes once.
-fn save_chimes(event: &SaveEvent) -> bool {
-    matches!(event, SaveEvent::Started { .. })
+fn save_event(hwnd: HWND, id: u64, event: SaveEvent) {
+    let step = SAVE_CARDS.with(|c| c.borrow_mut().event(id, event, Instant::now()));
+    save_step(hwnd, step);
 }
 
-fn save_event(hwnd: HWND, event: SaveEvent) {
-    if save_chimes(&event) {
-        chime(Chime::ClipSaved);
+/// Carries out what `SaveCards` decided: the chime when a clip's content
+/// is settled, so it is never in the clip it announces (`crate::chime`).
+fn save_step(hwnd: HWND, step: Step) {
+    if let Some(sound) = step.sound {
+        chime(sound);
     }
-    let (title, text, kind) = save_card(&event);
-    notify_as(hwnd, title, &text, kind);
+    if let Some(e) = step.note {
+        with_state(|st| st.app.notice = Some(format!("Clip not saved: {e}")));
+    }
+    if let Some(card) = step.card {
+        let (title, text, kind) = card_text(&card);
+        notify_as(hwnd, &title, &text, kind);
+    }
+    if let Some(at) = step.expire_at {
+        let ms = at.saturating_duration_since(Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32;
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_SAVE_CARD, ms, None);
+        }
+    }
 }
 
 fn toggle_recording(hwnd: HWND) {
@@ -978,8 +1001,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_SAVE_EVENT => {
-            let event = unsafe { Box::from_raw(lparam.0 as *mut SaveEvent) };
-            save_event(hwnd, *event);
+            let (id, event) = *unsafe { Box::from_raw(lparam.0 as *mut (u64, SaveEvent)) };
+            save_event(hwnd, id, event);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SAVE_CARD => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SAVE_CARD);
+            }
+            let step = SAVE_CARDS.with(|c| c.borrow_mut().expire(Instant::now()));
+            save_step(hwnd, step);
             LRESULT(0)
         }
         WM_OVERLAY_ACTION => {
@@ -1113,21 +1144,17 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// "Saving clip" at the start, then the result in the same card. The
-    /// chime comes with the start only, for a clip from RAM or the SSD
-    /// alike, and not with the result, whatever it is.
+    /// What each save card says (when they come and chime: `save_card`).
     #[test]
     fn save_cards() {
         let path = PathBuf::from("Destiny2 2026-12-14 20-00-00.mp4");
-        let started = SaveEvent::Started { path: path.clone() };
-        assert_eq!(save_card(&started), ("Saving clip", "Destiny2 · writing the file".to_string(), NoticeKind::Working));
-        assert!(save_chimes(&started));
+        let text = |title: &str, detail: &str, kind| (title.to_string(), detail.to_string(), kind);
+        let working = |count| card_text(&Card::Working { path: path.clone(), count });
+        assert_eq!(working(1), text("Saving clip", "Destiny2 · writing the file", NoticeKind::Working));
+        assert_eq!(working(2), text("Saving 2 clips", "Destiny2 · writing the file", NoticeKind::Working));
         // No such file to read the length from: the game alone.
-        let saved = SaveEvent::Finished { result: Ok(path) };
-        assert_eq!(save_card(&saved), ("Clip saved", "Destiny2".to_string(), NoticeKind::Done));
-        assert!(!save_chimes(&saved));
-        let failed = SaveEvent::Finished { result: Err("disk full".into()) };
-        assert_eq!(save_card(&failed), ("Clip not saved", "disk full".to_string(), NoticeKind::Error));
-        assert!(!save_chimes(&failed));
+        assert_eq!(card_text(&Card::Saved(path.clone())), text("Clip saved", "Destiny2", NoticeKind::Done));
+        let failed = Card::Failed("disk full".into());
+        assert_eq!(card_text(&failed), text("Clip not saved", "disk full", NoticeKind::Error));
     }
 }

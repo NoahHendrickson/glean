@@ -76,7 +76,7 @@ pub enum NoticeKind {
 }
 
 impl NoticeKind {
-    fn show_ms(self) -> u32 {
+    pub fn show_ms(self) -> u32 {
         match self {
             NoticeKind::Done => SHOW_MS,
             NoticeKind::Working => SHOW_WORKING_MS,

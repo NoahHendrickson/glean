@@ -18,6 +18,7 @@ mod nvenc_sys;
 mod overlay;
 mod paths;
 mod recording;
+mod save_card;
 mod thumbs;
 mod tray;
 mod updater;

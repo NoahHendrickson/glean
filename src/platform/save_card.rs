@@ -1,0 +1,211 @@
+//! What the clip-save card and sounds do as saves start and finish,
+//! decided here without Windows calls; the tray carries it out. Saves can
+//! overlap (a double press), each with its own id, so the card follows all
+//! of them on the UI thread:
+//! - a save's start chimes and shows "Saving clip" (with how many are
+//!   being written when more than one is);
+//! - a success ends the working card only when it was the last save still
+//!   writing; until then the card stays "Saving clip";
+//! - an error is shown, and stays its normal time: neither a later start
+//!   nor a success replaces it until then, after which the card is
+//!   "Saving clip" again if saves are still writing. A save that fails
+//!   after its chime also plays the failure sound and leaves its error in
+//!   the overlay, since over a fullscreen game no card can be shown. One
+//!   refused before it started (no chime) only shows its error, as before.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use super::app::SaveEvent;
+use crate::chime::Chime;
+
+/// What the card shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Card {
+    /// Saves being written: the newest one's file, and how many.
+    Working { path: PathBuf, count: usize },
+    Saved(PathBuf),
+    Failed(String),
+}
+
+/// What to do for one event.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    /// The card's new content; `None` leaves it as it is.
+    pub card: Option<Card>,
+    pub sound: Option<Chime>,
+    /// An error to keep in the overlay's notice.
+    pub note: Option<String>,
+    /// When to call `SaveCards::expire`.
+    pub expire_at: Option<Instant>,
+}
+
+pub struct SaveCards {
+    /// How long an error card stays.
+    error_for: Duration,
+    /// Saves started and not finished, oldest first.
+    writing: Vec<(u64, PathBuf)>,
+    /// Until when the error card that is up must stay.
+    error_until: Option<Instant>,
+}
+
+impl SaveCards {
+    pub fn new(error_for: Duration) -> Self {
+        Self { error_for, writing: Vec::new(), error_until: None }
+    }
+
+    /// Save `id`'s event, at `now`.
+    pub fn event(&mut self, id: u64, event: SaveEvent, now: Instant) -> Step {
+        let held = self.error_until.is_some_and(|until| now < until);
+        match event {
+            SaveEvent::Started { path } => {
+                self.writing.push((id, path));
+                Step { card: (!held).then(|| self.working()).flatten(), sound: Some(Chime::ClipSaved), ..Step::default() }
+            }
+            SaveEvent::Finished { result } => {
+                let started = self.writing.iter().position(|(i, _)| *i == id).map(|at| self.writing.remove(at)).is_some();
+                match result {
+                    Ok(_) if held => Step::default(),
+                    Ok(path) => Step { card: Some(self.working().unwrap_or(Card::Saved(path))), ..Step::default() },
+                    Err(e) => {
+                        let until = now + self.error_for;
+                        self.error_until = Some(until);
+                        Step {
+                            card: Some(Card::Failed(e.clone())),
+                            sound: started.then_some(Chime::ClipFailed),
+                            note: started.then_some(e),
+                            expire_at: Some(until),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The error card's time is up (asked for by `Step::expire_at`).
+    pub fn expire(&mut self, now: Instant) -> Step {
+        match self.error_until {
+            Some(until) if now < until => Step { expire_at: Some(until), ..Step::default() },
+            Some(_) => {
+                self.error_until = None;
+                Step { card: self.working(), ..Step::default() }
+            }
+            None => Step::default(),
+        }
+    }
+
+    fn working(&self) -> Option<Card> {
+        let (_, path) = self.writing.last()?;
+        Some(Card::Working { path: path.clone(), count: self.writing.len() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ERROR_FOR: Duration = Duration::from_secs(8);
+
+    fn started(name: &str) -> SaveEvent {
+        SaveEvent::Started { path: PathBuf::from(name) }
+    }
+
+    fn saved(name: &str) -> SaveEvent {
+        SaveEvent::Finished { result: Ok(PathBuf::from(name)) }
+    }
+
+    fn failed(e: &str) -> SaveEvent {
+        SaveEvent::Finished { result: Err(e.into()) }
+    }
+
+    fn working(name: &str, count: usize) -> Option<Card> {
+        Some(Card::Working { path: PathBuf::from(name), count })
+    }
+
+    fn chime(card: Option<Card>) -> Step {
+        Step { card, sound: Some(Chime::ClipSaved), ..Step::default() }
+    }
+
+    fn card(card: Option<Card>) -> Step {
+        Step { card, ..Step::default() }
+    }
+
+    #[test]
+    fn one_save_chimes_at_its_start_then_shows_its_result() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        assert_eq!(cards.event(1, started("a"), t), chime(working("a", 1)));
+        assert_eq!(cards.event(1, saved("a"), t), card(Some(Card::Saved("a".into()))));
+    }
+
+    /// A starts, B starts, A finishes while B is still writing: the card
+    /// stays "Saving clip" until B is saved.
+    #[test]
+    fn a_success_does_not_end_another_saves_working_card() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        assert_eq!(cards.event(1, started("a"), t), chime(working("a", 1)));
+        assert_eq!(cards.event(2, started("b"), t), chime(working("b", 2)));
+        assert_eq!(cards.event(1, saved("a"), t), card(working("b", 1)));
+        assert_eq!(cards.event(2, saved("b"), t + ERROR_FOR), card(Some(Card::Saved("b".into()))));
+    }
+
+    /// A save that fails after its chime: the error, the failure sound,
+    /// and the error kept for the overlay.
+    #[test]
+    fn a_failure_after_the_chime_sounds_and_is_kept() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started("a"), t);
+        let step = cards.event(1, failed("disk full"), t);
+        assert_eq!(
+            step,
+            Step {
+                card: Some(Card::Failed("disk full".into())),
+                sound: Some(Chime::ClipFailed),
+                note: Some("disk full".into()),
+                expire_at: Some(t + ERROR_FOR),
+            }
+        );
+    }
+
+    /// A refused save (its `Finished` came without a `Started`) shows its
+    /// error, as before: no sound, nothing kept. A save starting during the
+    /// error's time, and another's success, leave the error up; after its
+    /// time the card is "Saving clip" again while a save is writing.
+    #[test]
+    fn an_error_stays_its_time_then_the_card_is_working_again() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started("a"), t);
+        let refused = cards.event(2, failed("capture isn't running"), t);
+        let error = Some(Card::Failed("capture isn't running".into()));
+        assert_eq!(refused, Step { card: error, expire_at: Some(t + ERROR_FOR), ..Step::default() });
+        // A queued start doesn't hide the error before it was seen.
+        assert_eq!(cards.event(3, started("c"), t + Duration::from_millis(100)), chime(None));
+        assert_eq!(cards.event(1, saved("a"), t + Duration::from_secs(2)), Step::default());
+        // A timer that fires early asks again.
+        let early = t + ERROR_FOR - Duration::from_millis(10);
+        assert_eq!(cards.expire(early), Step { expire_at: Some(t + ERROR_FOR), ..Step::default() });
+        assert_eq!(cards.expire(t + ERROR_FOR), card(working("c", 1)));
+        assert_eq!(cards.expire(t + ERROR_FOR), Step::default());
+        assert_eq!(cards.event(3, saved("c"), t + ERROR_FOR), card(Some(Card::Saved("c".into()))));
+    }
+
+    /// With nothing left writing when the error's time is up, the card is
+    /// left to go (it hides itself), and a success during that time isn't
+    /// shown. A later error replaces an earlier one at once.
+    #[test]
+    fn after_an_error_with_nothing_writing_the_card_is_left_alone() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started("a"), t);
+        cards.event(2, started("b"), t);
+        cards.event(1, failed("x"), t);
+        assert_eq!(cards.event(2, saved("b"), t + Duration::from_secs(1)), Step::default());
+        assert_eq!(cards.expire(t + ERROR_FOR), Step::default());
+        cards.event(3, failed("y"), t + ERROR_FOR);
+        let step = cards.event(4, failed("z"), t + ERROR_FOR + Duration::from_secs(1));
+        assert_eq!(step.card, Some(Card::Failed("z".into())));
+    }
+}
