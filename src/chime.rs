@@ -5,13 +5,13 @@
 //!
 //! A chime never plays before the content of the file it announces is
 //! settled, so that file never contains it:
-//! - a clip's chime plays as soon as the replay buffer has been
-//!   snapshotted, if the clip is saved from RAM: the snapshot holds the
-//!   very packets the file is written from, so nothing captured after it
-//!   can be in the clip. From the SSD a save can start over from a fresh
-//!   snapshot, with newer sound (`replay::write_clip`), so there the chime
-//!   waits until the file is written (`app::SaveEvent`). A save that fails
-//!   has no chime;
+//! - a clip's chime plays once, as soon as the replay buffer has been
+//!   snapshotted (`app::SaveEvent::Started`), from RAM and from the SSD
+//!   alike: the file holds only packets captured before that snapshot.
+//!   From RAM they are the snapshot's own packets; from the SSD a save
+//!   that starts over after an overwrite takes what is left of the same
+//!   snapshot, never newer packets (`replay::write_clip`). A save that
+//!   then fails has had its chime, and its card says "Clip not saved";
 //! - a recording's chime plays after the recording is stopped and its file
 //!   written.
 //!

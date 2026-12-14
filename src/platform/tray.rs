@@ -591,15 +591,21 @@ fn save_clip(hwnd: HWND) {
 /// settled, then the result in its place.
 fn save_card(event: &SaveEvent) -> (&'static str, String, NoticeKind) {
     match event {
-        SaveEvent::Started { path, .. } => ("Saving clip", saving_detail(path), NoticeKind::Working),
-        SaveEvent::Finished { result: Ok(path), .. } => ("Clip saved", clip_detail(path), NoticeKind::Done),
-        SaveEvent::Finished { result: Err(e), .. } => ("Clip not saved", e.clone(), NoticeKind::Error),
+        SaveEvent::Started { path } => ("Saving clip", saving_detail(path), NoticeKind::Working),
+        SaveEvent::Finished { result: Ok(path) } => ("Clip saved", clip_detail(path), NoticeKind::Done),
+        SaveEvent::Finished { result: Err(e) } => ("Clip not saved", e.clone(), NoticeKind::Error),
     }
 }
 
+/// Whether a save's event is the moment for its chime: when it starts,
+/// once the clip's content is settled, so the chime is never in the clip
+/// it announces (`crate::chime`). Not at the end, so a save chimes once.
+fn save_chimes(event: &SaveEvent) -> bool {
+    matches!(event, SaveEvent::Started { .. })
+}
+
 fn save_event(hwnd: HWND, event: SaveEvent) {
-    let (SaveEvent::Started { chime: ring, .. } | SaveEvent::Finished { chime: ring, .. }) = event;
-    if ring {
+    if save_chimes(&event) {
         chime(Chime::ClipSaved);
     }
     let (title, text, kind) = save_card(&event);
@@ -1107,16 +1113,21 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// "Saving clip" at the start, then the result in the same card.
+    /// "Saving clip" at the start, then the result in the same card. The
+    /// chime comes with the start only, for a clip from RAM or the SSD
+    /// alike, and not with the result, whatever it is.
     #[test]
     fn save_cards() {
         let path = PathBuf::from("Destiny2 2026-12-14 20-00-00.mp4");
-        let started = SaveEvent::Started { path: path.clone(), chime: true };
+        let started = SaveEvent::Started { path: path.clone() };
         assert_eq!(save_card(&started), ("Saving clip", "Destiny2 · writing the file".to_string(), NoticeKind::Working));
+        assert!(save_chimes(&started));
         // No such file to read the length from: the game alone.
-        let saved = SaveEvent::Finished { result: Ok(path), chime: false };
+        let saved = SaveEvent::Finished { result: Ok(path) };
         assert_eq!(save_card(&saved), ("Clip saved", "Destiny2".to_string(), NoticeKind::Done));
-        let failed = SaveEvent::Finished { result: Err("disk full".into()), chime: false };
+        assert!(!save_chimes(&saved));
+        let failed = SaveEvent::Finished { result: Err("disk full".into()) };
         assert_eq!(save_card(&failed), ("Clip not saved", "disk full".to_string(), NoticeKind::Error));
+        assert!(!save_chimes(&failed));
     }
 }

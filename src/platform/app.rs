@@ -313,38 +313,31 @@ pub type SaveResult = Result<PathBuf, String>;
 #[derive(Debug)]
 pub enum SaveEvent {
     /// The replay buffer has been snapshotted, so the clip's content is
-    /// settled, and the file for `path` is being written. `chime`: play
-    /// the clip chime now. Only when the snapshot is fixed
-    /// (`ClipSource::is_fixed`), so nothing heard from here on can be in
-    /// this clip.
-    Started { path: PathBuf, chime: bool },
-    /// The save ended. `chime`: play the clip chime now, because the clip
-    /// was saved and `Started` didn't play it.
-    Finished { result: SaveResult, chime: bool },
+    /// settled, and the file for `path` is being written: the time for the
+    /// clip chime. Nothing captured from here on can be in this clip, from
+    /// RAM or the SSD, even if the save starts over (`replay::write_clip`).
+    Started { path: PathBuf },
+    /// The save ended.
+    Finished { result: SaveResult },
 }
 
-/// Reports one save's events, with its one chime: at `Started` when the
-/// snapshot is fixed, otherwise once the file is written (as before the
-/// card moved to the key press), never for a save that failed.
+/// Reports one save's events.
 struct SaveFeedback<F: FnMut(SaveEvent)> {
     report: F,
-    chimed: bool,
 }
 
 impl<F: FnMut(SaveEvent)> SaveFeedback<F> {
     fn new(report: F) -> Self {
-        Self { report, chimed: false }
+        Self { report }
     }
 
-    fn started(&mut self, path: PathBuf, fixed: bool) {
-        self.chimed = fixed;
-        (self.report)(SaveEvent::Started { path, chime: fixed });
+    fn started(&mut self, path: PathBuf) {
+        (self.report)(SaveEvent::Started { path });
     }
 
     /// Takes the feedback: nothing is reported after the end.
     fn finished(mut self, result: SaveResult) {
-        let chime = result.is_ok() && !self.chimed;
-        (self.report)(SaveEvent::Finished { result, chime });
+        (self.report)(SaveEvent::Finished { result });
     }
 }
 
@@ -1045,7 +1038,6 @@ impl App {
     }
 }
 
-/// Physical RAM in MB (8 GB if Windows won't say).
 /// A clip save's work, on its worker thread: writes the clip to `tmp`
 /// (truncating it) and renames it to `path`, reporting through `feedback`.
 /// Returns where the saved video lies in tick time, if it was saved.
@@ -1067,7 +1059,7 @@ fn write_clip_file(
         let times = MovieTimes::at(SystemTime::now());
         // The snapshot is taken: tell the user now, not when the file is
         // written.
-        let snapshotted = |fixed| feedback.started(path.clone(), fixed);
+        let snapshotted = || feedback.started(path.clone());
         let (out, span) = write_clip(buffer, duration, video, audio, times, snapshotted, || {
             let file = std::fs::File::create(tmp).with_context(|| format!("creating {}", tmp.display()))?;
             Ok(std::io::BufWriter::with_capacity(8 << 20, file))
@@ -1093,6 +1085,7 @@ fn write_clip_file(
     }
 }
 
+/// Physical RAM in MB (8 GB if Windows won't say).
 pub fn system_ram_mb() -> u64 {
     let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     match unsafe { GlobalMemoryStatusEx(&mut status) } {
@@ -1298,76 +1291,55 @@ mod tests {
         events
     }
 
-    #[test]
-    fn each_save_chimes_once_and_only_if_saved() {
-        let run = |fixed: Option<bool>, result: SaveResult| {
-            let mut chimes = Vec::new();
-            let mut feedback = SaveFeedback::new(|e| {
-                chimes.push(match e {
-                    SaveEvent::Started { chime, .. } => ("started", chime),
-                    SaveEvent::Finished { chime, .. } => ("finished", chime),
-                })
-            });
-            if let Some(fixed) = fixed {
-                feedback.started(PathBuf::from("a.mp4"), fixed);
-            }
-            feedback.finished(result);
-            chimes
-        };
-        let ok = || Ok(PathBuf::from("a.mp4"));
-        let failed = || Err("disk full".to_string());
-        assert_eq!(run(Some(true), ok()), [("started", true), ("finished", false)]);
-        assert_eq!(run(Some(false), ok()), [("started", false), ("finished", true)]);
-        assert_eq!(run(Some(true), failed()), [("started", true), ("finished", false)]);
-        assert_eq!(run(Some(false), failed()), [("started", false), ("finished", false)]);
-        // Refused before it started: the error alone, no chime.
-        assert_eq!(run(None, failed()), [("finished", false)]);
+    /// One save to `path`, on this thread: its events in order, each with
+    /// whether the file had been made yet when it came.
+    fn save_timed(buffer: &Mutex<ReplayBuffer>, path: &Path) -> Vec<(SaveEvent, bool)> {
+        let mut events = Vec::new();
+        let tmp = recording::part_path(path);
+        let feedback = SaveFeedback::new(|e| events.push((e, tmp.exists() || path.exists())));
+        write_clip_file(buffer, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), &tmp, path.to_path_buf(), feedback);
+        events
     }
 
-    /// From RAM the snapshot is fixed: the chime comes with "started",
-    /// before the file is written, and not again.
+    /// "Started", the chime's moment, comes once the buffer is snapshotted
+    /// and before the file is made, then "Finished" with the saved file;
+    /// from RAM and from the SSD alike.
     #[test]
-    fn a_save_from_ram_chimes_when_it_starts() {
-        let dir = folder("ram");
-        let path = dir.join("Game 2026-12-14 20-00-00.mp4");
-        let events = save(&ram_buffer(), Some(video_params()), &path);
-        match &events[..] {
-            [
-                SaveEvent::Started { path: started, chime: true },
-                SaveEvent::Finished { result: Ok(saved), chime: false },
-            ] => assert!(started == &path && saved == &path),
-            other => panic!("{other:?}"),
-        }
-        assert!(mp4_duration(&path).is_some());
-        assert!(!recording::part_path(&path).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// From the SSD a save can start over from newer history, so the chime
-    /// waits for the file; the card still starts at the snapshot.
-    #[test]
-    fn a_save_from_the_ssd_chimes_when_it_is_written() {
-        let dir = folder("ssd");
-        let path = dir.join("Game 2026-12-14 20-00-00.mp4");
+    fn a_save_starts_before_its_file_is_written() {
+        let dir = folder("started");
         let dur = 10 * HNS_PER_SECOND;
         let ring = DiskRing::new(MemStore::new(256 * 4096, 512), dur, DiskOptions { block: 4096, queue_blocks: 4096 }, stats())
             .unwrap();
-        let buffer = filled(ReplayBuffer::on_disk(dur, usize::MAX, ring));
-        let events = save(&buffer, Some(video_params()), &path);
-        match &events[..] {
-            [
-                SaveEvent::Started { path: started, chime: false },
-                SaveEvent::Finished { result: Ok(saved), chime: true },
-            ] => assert!(started == &path && saved == &path),
-            other => panic!("{other:?}"),
+        let ssd = filled(ReplayBuffer::on_disk(dur, usize::MAX, ring));
+        for (name, buffer) in [("ram", &ram_buffer()), ("ssd", &ssd)] {
+            let path = dir.join(format!("Game {name} 2026-12-14 20-00-00.mp4"));
+            let events = save_timed(buffer, &path);
+            match &events[..] {
+                [(SaveEvent::Started { path: started }, false), (SaveEvent::Finished { result: Ok(saved) }, true)] => {
+                    assert!(started == &path && saved == &path, "{name}")
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+            assert!(mp4_duration(&path).is_some(), "{name}");
+            assert!(!recording::part_path(&path).exists(), "{name}");
         }
-        assert!(mp4_duration(&path).is_some());
-        buffer.lock().unwrap().shutdown();
+        ssd.lock().unwrap().shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A save that fails after it started ends with the error, no chime,
-    /// and leaves no file behind.
+    /// Refused before it started: the error alone.
+    #[test]
+    fn a_refused_save_reports_only_the_error() {
+        let mut events = Vec::new();
+        SaveFeedback::new(|e| events.push(e)).finished(Err("capture isn't running".into()));
+        match &events[..] {
+            [SaveEvent::Finished { result: Err(e) }] => assert_eq!(e, "capture isn't running"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A save that fails after it started ends with the error (its chime
+    /// came with "Started") and leaves no file behind.
     #[test]
     fn a_save_that_fails_after_it_started_reports_the_error() {
         let dir = folder("failed");
@@ -1375,7 +1347,7 @@ mod tests {
         let path = dir.join("missing").join("Game 2026-12-14 20-00-00.mp4");
         let events = save(&ram_buffer(), Some(video_params()), &path);
         match &events[..] {
-            [SaveEvent::Started { chime: true, .. }, SaveEvent::Finished { result: Err(e), chime: false }] => {
+            [SaveEvent::Started { .. }, SaveEvent::Finished { result: Err(e) }] => {
                 assert!(e.contains("creating"), "{e}")
             }
             other => panic!("{other:?}"),
@@ -1391,7 +1363,7 @@ mod tests {
         let path = dir.join("Game 2026-12-14 20-00-00.mp4");
         let events = save(&ram_buffer(), None, &path);
         match &events[..] {
-            [SaveEvent::Finished { result: Err(e), chime: false }] => assert!(e.contains("nothing recorded yet"), "{e}"),
+            [SaveEvent::Finished { result: Err(e) }] => assert!(e.contains("nothing recorded yet"), "{e}"),
             other => panic!("{other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1434,10 +1406,9 @@ mod tests {
         for i in 0..2 {
             let mine: Vec<_> = events.iter().filter(|(j, _)| *j == i).map(|(_, e)| e).collect();
             match &mine[..] {
-                [
-                    SaveEvent::Started { path: started, chime: true },
-                    SaveEvent::Finished { result: Ok(saved), chime: false },
-                ] => assert!(started == saved && mp4_duration(saved).is_some()),
+                [SaveEvent::Started { path: started }, SaveEvent::Finished { result: Ok(saved) }] => {
+                    assert!(started == saved && mp4_duration(saved).is_some())
+                }
                 other => panic!("save {i}: {other:?}"),
             }
         }
