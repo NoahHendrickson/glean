@@ -9,9 +9,13 @@
 //! - an error is shown, and stays its normal time: neither a later start
 //!   nor a success replaces it until then, after which the card is
 //!   "Saving clip" again if saves are still writing. A save that fails
-//!   after its chime also plays the failure sound and leaves its error in
-//!   the overlay, since over a fullscreen game no card can be shown. One
-//!   refused before it started (no chime) only shows its error, as before.
+//!   after its chime also plays the failure sound and leaves its error,
+//!   naming the clip, in the overlay, since over a fullscreen game no card
+//!   can be shown. One refused before it started (no chime) only shows its
+//!   error, as before;
+//! - the failure sound is not cut off: a start chime that would begin
+//!   while it still plays (for its whole length, `Chime::duration`) is
+//!   skipped, though its card still shows.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -66,33 +70,46 @@ pub struct SaveCards {
     writing: Vec<(u64, PathBuf)>,
     /// Until when the error card that is up must stay.
     error_until: Option<Instant>,
+    /// Until when the last failure sound plays.
+    failure_until: Option<Instant>,
 }
 
 impl SaveCards {
     pub fn new(error_for: Duration) -> Self {
-        Self { error_for, writing: Vec::new(), error_until: None }
+        Self { error_for, writing: Vec::new(), error_until: None, failure_until: None }
     }
 
     /// Save `id`'s event, at `now`.
     pub fn event(&mut self, id: u64, event: SaveEvent, now: Instant) -> Step {
         let held = self.error_until.is_some_and(|until| now < until);
         match event {
+            // Started twice: already followed.
+            SaveEvent::Started { .. } if self.writing.iter().any(|(i, _)| *i == id) => Step::default(),
             SaveEvent::Started { path } => {
                 self.writing.push((id, path));
-                Step { card: (!held).then(|| self.working()).flatten(), sound: Some(Chime::ClipSaved), ..Step::default() }
+                let failing = self.failure_until.is_some_and(|until| now < until);
+                let sound = (!failing).then_some(Chime::ClipSaved);
+                Step { card: (!held).then(|| self.working()).flatten(), sound, ..Step::default() }
             }
             SaveEvent::Finished { result } => {
-                let started = self.writing.iter().position(|(i, _)| *i == id).map(|at| self.writing.remove(at)).is_some();
+                let started = self.writing.iter().position(|(i, _)| *i == id).map(|at| self.writing.remove(at).1);
                 match result {
                     Ok(_) if held => Step::default(),
                     Ok(path) => Step { card: Some(self.working().unwrap_or(Card::Saved(path))), ..Step::default() },
                     Err(e) => {
                         let until = now + self.error_for;
                         self.error_until = Some(until);
+                        if started.is_some() {
+                            self.failure_until = Some(now + Chime::ClipFailed.duration());
+                        }
+                        let name = |path: PathBuf| match path.file_name() {
+                            Some(name) => name.to_string_lossy().into_owned(),
+                            None => path.display().to_string(),
+                        };
                         Step {
                             card: Some(Card::Failed(e.clone())),
-                            sound: started.then_some(Chime::ClipFailed),
-                            note: started.then(|| format!("{NOT_SAVED}: {e}")),
+                            sound: started.is_some().then_some(Chime::ClipFailed),
+                            note: started.map(|path| format!("{NOT_SAVED} ({}): {e}", name(path))),
                             expire_at: Some(until),
                         }
                     }
@@ -196,7 +213,7 @@ mod tests {
             Step {
                 card: Some(Card::Failed("disk full".into())),
                 sound: Some(Chime::ClipFailed),
-                note: Some("Clip not saved: disk full".into()),
+                note: Some("Clip not saved (a): disk full".into()),
                 expire_at: Some(t + ERROR_FOR),
             }
         );
@@ -240,5 +257,46 @@ mod tests {
         cards.event(3, failed("y"), t + ERROR_FOR);
         let step = cards.event(4, failed("z"), t + ERROR_FOR + Duration::from_secs(1));
         assert_eq!(step.card, Some(Card::Failed("z".into())));
+    }
+
+    /// A save's start right after another's failure sound began doesn't
+    /// chime over it, while the sound lasts; its card still shows (once
+    /// the error's time is up). After the sound, starts chime again.
+    #[test]
+    fn a_start_chime_never_cuts_off_the_failure_sound() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started("a"), t);
+        assert_eq!(cards.event(1, failed("x"), t).sound, Some(Chime::ClipFailed));
+        let during = t + Chime::ClipFailed.duration() - Duration::from_millis(1);
+        assert_eq!(cards.event(2, started("b"), during), Step::default());
+        assert_eq!(cards.expire(t + ERROR_FOR), card(working("b", 1)));
+        let after = t + Chime::ClipFailed.duration();
+        assert_eq!(cards.event(3, started("c"), after), chime(working("c", 2)));
+        // A refused save plays no failure sound, so it holds back nothing.
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, failed("capture isn't running"), t);
+        assert_eq!(cards.event(2, started("b"), t), chime(None));
+    }
+
+    /// A second start for a save already followed changes nothing.
+    #[test]
+    fn a_repeated_start_is_ignored() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started("a"), t);
+        assert_eq!(cards.event(1, started("a"), t), Step::default());
+        assert_eq!(cards.event(1, saved("a"), t), card(Some(Card::Saved("a".into()))));
+    }
+
+    /// The kept error names its clip, so a later good save can't be taken
+    /// for it.
+    #[test]
+    fn the_kept_error_names_its_clip() {
+        let t = Instant::now();
+        let mut cards = SaveCards::new(ERROR_FOR);
+        cards.event(1, started(r"C:\Clips\Destiny2 2026-12-14 20-00-00.mp4"), t);
+        let note = cards.event(1, failed("disk full"), t).note;
+        assert_eq!(note.as_deref(), Some("Clip not saved (Destiny2 2026-12-14 20-00-00.mp4): disk full"));
     }
 }

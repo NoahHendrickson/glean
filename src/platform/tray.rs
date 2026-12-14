@@ -5,8 +5,8 @@
 //! Windows hotkey API; nothing hooks the keyboard.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -592,12 +592,20 @@ fn save_clip(hwnd: HWND) {
             let boxed = Box::into_raw(Box::new((id, event)));
             unsafe {
                 if PostMessageW(Some(HWND(target as _)), WM_SAVE_EVENT, WPARAM(0), LPARAM(boxed as isize)).is_err() {
-                    drop(Box::from_raw(boxed));
+                    let (id, event) = *Box::from_raw(boxed);
+                    // An end must arrive, or the save stays "writing".
+                    if matches!(event, SaveEvent::Finished { .. }) {
+                        UNPOSTED.lock().unwrap_or_else(PoisonError::into_inner).push((id, event));
+                    }
                 }
             }
         })
     });
 }
+
+/// Save ends that couldn't be posted (a full message queue); `tick`'s
+/// timer hands them to `save_event`.
+static UNPOSTED: Mutex<Vec<(u64, SaveEvent)>> = Mutex::new(Vec::new());
 
 fn save_event(hwnd: HWND, id: u64, event: SaveEvent) {
     let step = SAVE_CARDS.with(|c| c.borrow_mut().event(id, event, Instant::now()));
@@ -1021,6 +1029,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TICK => {
+            let unposted = std::mem::take(&mut *UNPOSTED.lock().unwrap_or_else(PoisonError::into_inner));
+            for (id, event) in unposted {
+                save_event(hwnd, id, event);
+            }
             tick(hwnd);
             LRESULT(0)
         }

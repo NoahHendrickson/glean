@@ -35,6 +35,11 @@ pub enum Chime {
 impl Chime {
     pub const ALL: [Chime; 3] = [Chime::ClipSaved, Chime::RecordingSaved, Chime::ClipFailed];
 
+    /// How long the chime plays: the length of its WAV.
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs_f32(LENGTH_S)
+    }
+
     /// The chime as a complete WAV file: 48 kHz, mono, 16-bit.
     pub fn wav(self) -> Vec<u8> {
         // G5 and D6, a fifth apart: bright but soft.
@@ -116,6 +121,7 @@ mod tests {
             let samples: Vec<i16> = w[44..].as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c)).collect();
             let secs = samples.len() as f32 / RATE as f32;
             assert!((0.3..0.4).contains(&secs), "{secs}");
+            assert!((chime.duration().as_secs_f32() - secs).abs() < 0.001, "{secs}");
             let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
             assert!(peak > 2_000 && peak < (i16::MAX as f32 * 0.25) as u16, "{peak}");
             // Starts and ends at silence: no clicks.
