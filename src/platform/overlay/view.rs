@@ -160,6 +160,11 @@ pub enum Kind {
         detail: Option<String>,
         mark: Mark,
     },
+    /// The feedback form's text box, drawn from the panel's state at paint
+    /// time (see `textbox.rs`).
+    TextBox {
+        placeholder: &'static str,
+    },
 }
 
 /// What a dropdown row shows in its 16 DIP column before the label.
@@ -174,36 +179,38 @@ pub enum Mark {
 
 /// Collects items, applying the current scroll offset and viewport.
 #[derive(Default)]
-struct Builder {
-    items: Vec<Item>,
+pub(super) struct Builder {
+    pub(super) items: Vec<Item>,
     clip: Option<Rect>,
     dy: f32,
     /// Where the open dropdown's button is on screen, for its list.
     dropdown_anchor: Option<Rect>,
     /// Rows the open dropdown's list has room for.
     dropdown_rows: Option<usize>,
+    /// Where the bug button is, for the feedback form under it.
+    pub(super) feedback_anchor: Option<Rect>,
 }
 
 impl Builder {
-    fn push(&mut self, rect: Rect, id: Option<Id>, enabled: bool, kind: Kind) {
+    pub(super) fn push(&mut self, rect: Rect, id: Option<Id>, enabled: bool, kind: Kind) {
         self.items.push(Item { rect: rect.offset_y(self.dy), clip: self.clip, id, enabled, kind });
     }
 
-    fn label(&mut self, rect: Rect, text: impl Into<String>, font: Font, align: Align, color: Color) {
+    pub(super) fn label(&mut self, rect: Rect, text: impl Into<String>, font: Font, align: Align, color: Color) {
         self.push(rect, None, true, Kind::Label { text: text.into(), font, align, color });
     }
 
-    fn fill(&mut self, rect: Rect, radius: f32, color: Color) {
+    pub(super) fn fill(&mut self, rect: Rect, radius: f32, color: Color) {
         self.push(rect, None, true, Kind::Fill { color, radius });
     }
 
     /// Enter a scroll viewport: items are offset by `-scroll` and clipped.
-    fn scrolled(&mut self, viewport: Rect, scroll: f32) {
+    pub(super) fn scrolled(&mut self, viewport: Rect, scroll: f32) {
         self.clip = Some(viewport);
         self.dy = -scroll;
     }
 
-    fn unscrolled(&mut self) {
+    pub(super) fn unscrolled(&mut self) {
         self.clip = None;
         self.dy = 0.0;
     }
@@ -211,7 +218,7 @@ impl Builder {
 
 // Control metrics, from Clipster's stylesheet.
 /// Height of buttons, fields and segmented controls.
-const CONTROL_H: f32 = 32.0;
+pub(super) const CONTROL_H: f32 = 32.0;
 /// Button padding plus its 1px border, each side.
 const BUTTON_INSET: f32 = 11.0;
 /// Gap between a button's dot, icon, label and key hint.
@@ -245,6 +252,10 @@ const CARD_OVERLAY_INSET: f32 = 6.0;
 
 /// The header (logo, status, close) and its bottom hairline.
 const HEADER_H: f32 = 64.0;
+/// The top of the header's buttons, and where the feedback form starts:
+/// 4 DIPs under the bug button.
+const HEADER_BUTTON_Y: f32 = HEADER_H / 2.0 - 16.0;
+pub(super) const FORM_TOP: f32 = HEADER_BUTTON_Y + CONTROL_H + 4.0;
 /// Space between the header, the notice banner and the tabs, and below
 /// the tabs.
 const TABS_GAP: f32 = 16.0;
@@ -307,7 +318,7 @@ const CAPTURE_HINT: &str = "Press the new combination. Esc cancels.";
 /// Space kept between a dropdown list and its button, and the panel edge.
 const MENU_GAP: f32 = 4.0;
 
-fn button(text: &Text, label: &str, hint: Option<&str>, style: ButtonStyle, dot: Option<Color>, icon: Option<Icon>) -> (f32, Kind) {
+pub(super) fn button(text: &Text, label: &str, hint: Option<&str>, style: ButtonStyle, dot: Option<Color>, icon: Option<Icon>) -> (f32, Kind) {
     let font = if style == ButtonStyle::Link { Font::ControlMedium } else { Font::Control };
     let label_w = text.measure(label, font);
     let hint = hint.filter(|h| !h.is_empty()).map(|h| (h.to_string(), text.measure(h, Font::SmallMedium)));
@@ -322,16 +333,27 @@ fn button(text: &Text, label: &str, hint: Option<&str>, style: ButtonStyle, dot:
 }
 
 /// Lays out a segmented control at (x, y) and returns its width.
-fn segmented(b: &mut Builder, text: &Text, x: f32, y: f32, choices: Vec<(Id, String, bool)>) -> f32 {
-    let widths: Vec<f32> = choices.iter().map(|(_, s, _)| text.measure(s, Font::Control) + 2.0 * SEG_INSET).collect();
-    let total = 2.0 * SEG_PAD + widths.iter().sum::<f32>() + SEG_GAP * widths.len().saturating_sub(1) as f32;
+pub(super) fn segmented(b: &mut Builder, text: &Text, x: f32, y: f32, choices: Vec<(Id, String, bool)>, enabled: bool) -> f32 {
+    let widths: Vec<f32> = choices.iter().map(|(_, s, _)| segment_w(text, s)).collect();
+    let labels: Vec<&str> = choices.iter().map(|(_, s, _)| s.as_str()).collect();
+    let total = segmented_width(text, &labels);
     b.fill(Rect::new(x, y, total, CONTROL_H), SEG_RADIUS, CARD);
     let mut sx = x + SEG_PAD;
     for ((id, label, selected), w) in choices.into_iter().zip(widths) {
-        b.push(Rect::new(sx, y + SEG_PAD, w, CONTROL_H - 2.0 * SEG_PAD), Some(id), true, Kind::Segment { label, selected });
+        b.push(Rect::new(sx, y + SEG_PAD, w, CONTROL_H - 2.0 * SEG_PAD), Some(id), enabled, Kind::Segment { label, selected });
         sx += w + SEG_GAP;
     }
     total
+}
+
+fn segment_w(text: &Text, label: &str) -> f32 {
+    text.measure(label, Font::Control) + 2.0 * SEG_INSET
+}
+
+/// How wide `segmented` draws these labels.
+pub(super) fn segmented_width(text: &Text, labels: &[&str]) -> f32 {
+    let widths: f32 = labels.iter().map(|s| segment_w(text, s)).sum();
+    2.0 * SEG_PAD + widths + SEG_GAP * labels.len().saturating_sub(1) as f32
 }
 
 /// A status chip: an optional dot or icon, then text runs in their colours.
@@ -391,6 +413,7 @@ impl Panel {
         };
         // Last, so they draw over everything and the list is hit first.
         self.build_dropdown_list(&mut b, text);
+        self.build_feedback(&mut b, text);
         self.build_tooltip(&mut b, text);
         (b.items, scroll_max, b.dropdown_rows)
     }
@@ -401,6 +424,7 @@ impl Panel {
             Id::PauseReplay => Some(vec![if self.model.replay_on { "Pause replay" } else { "Resume replay" }.into()]),
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
+            Id::Feedback => Some(vec!["Send feedback or report a bug".into()]),
             Id::UpdateLink => {
                 let mut lines = vec!["Downloads the update and restarts glean.".to_string()];
                 if let Some(first) = self.model.update.install_error_line() {
@@ -417,7 +441,7 @@ impl Panel {
     /// after keyboard navigation: below it, or above when there is no room,
     /// within the panel. None while a dropdown is open.
     fn build_tooltip(&self, b: &mut Builder, text: &Text) {
-        if self.dropdown.is_some() {
+        if self.dropdown.is_some() || self.feedback.open {
             return;
         }
         let keyboard = self.focus.filter(|_| self.focus_visible);
@@ -517,7 +541,7 @@ impl Panel {
         b.label(name, "glean", Font::ControlMedium, Align::Leading, TEXT);
 
         // The close button's icon lines up with content at PAD.
-        let close = Rect::new(w - PAD + GRID - CONTROL_H, mid - 16.0, CONTROL_H, CONTROL_H);
+        let close = Rect::new(w - PAD + GRID - CONTROL_H, HEADER_BUTTON_Y, CONTROL_H, CONTROL_H);
         b.push(close, Some(Id::Close), true, Kind::IconButton { icon: Icon::Close, framed: false });
 
         // The settings menu: start with Windows, the clips folder, updates.
@@ -527,14 +551,18 @@ impl Panel {
             b.dropdown_anchor = Some(gear);
         }
         b.push(gear, Some(Id::Select(Select::Menu)), true, Kind::IconButton { icon: Icon::Settings, framed: false });
+        // Feedback and bug reports (`feedback_form.rs`).
+        let bug = Rect { x: gear.x - 4.0 - CONTROL_H, ..gear };
+        b.feedback_anchor = Some(bug);
+        b.push(bug, Some(Id::Feedback), true, Kind::IconButton { icon: Icon::Bug, framed: false });
 
         // Once a new version is known: "Update to X.Y.Z", which installs
         // it. During a recording it is faded, with the reason after it;
         // while the update downloads, the status instead.
-        let mut right = gear.x - 2.0 * GRID;
+        let mut right = bug.x - 2.0 * GRID;
         if let Some(release) = &self.model.update.available {
             let blocked = self.install_blocked();
-            let mut x = gear.x - GRID;
+            let mut x = bug.x - GRID;
             if self.model.update.downloading {
                 let s = blocked.unwrap_or_default();
                 let sw = text.measure(&s, Font::ControlMedium) + 1.0;
@@ -608,7 +636,7 @@ impl Panel {
             .into_iter()
             .map(|(tab, label)| (Id::Tab(tab), label.to_string(), self.tab == tab))
             .collect();
-        segmented(b, text, PAD, y, tabs);
+        segmented(b, text, PAD, y, tabs, true);
         y + CONTROL_H + TABS_GAP
     }
 
@@ -1079,7 +1107,8 @@ impl Panel {
                 enabled: item.enabled,
             };
             self.paint_item(t, text, thumbs, item, state);
-            if state.focus {
+            // The text box shows focus with its own border.
+            if state.focus && !matches!(item.kind, Kind::TextBox { .. }) {
                 // A 1px ring with a 1px gap, like `outline: 1px;
                 // outline-offset: 1px`: the stroke is centred 1.5 out.
                 let (shape, radius) = match item.kind {
@@ -1330,6 +1359,10 @@ impl Panel {
                 let dx = lx + lw + MENU_DETAIL_GAP;
                 t.text(text, detail, Rect { x: dx, w: (end - dx).max(0.0), ..r }, Font::Caption, Align::Trailing, fg_detail);
             }
+            Kind::TextBox { placeholder } => {
+                let focused = self.focus == item.id;
+                self.feedback.text.paint(t, text, r, placeholder, focused, s);
+            }
             Kind::CardButton { card, label, danger } => {
                 if !self.card_active(*card) {
                     return;
@@ -1355,11 +1388,11 @@ impl Panel {
 }
 
 #[derive(Clone, Copy)]
-struct State {
-    hover: bool,
-    pressed: bool,
-    focus: bool,
-    enabled: bool,
+pub(super) struct State {
+    pub(super) hover: bool,
+    pub(super) pressed: bool,
+    pub(super) focus: bool,
+    pub(super) enabled: bool,
 }
 
 /// A raised face's fill for the state.
@@ -1412,13 +1445,13 @@ fn checkbox(t: &Target, r: Rect, on: bool, highlighted: bool, s: State) {
 }
 
 /// The sunken-looking (but flat) background of an input field.
-fn field_well(t: &Target, r: Rect, hover: bool) {
+pub(super) fn field_well(t: &Target, r: Rect, hover: bool) {
     t.fill_round(r, RADIUS, Color::white(if hover { 0.12 } else { 0.08 }));
 }
 
 /// The focused-field border: 1px of focus colour at 70%, and a soft 2px
 /// ring outside it (`box-shadow: 0 0 0 2px`).
-fn focus_border(t: &Target, r: Rect) {
+pub(super) fn focus_border(t: &Target, r: Rect) {
     t.stroke_round(r.outset(1.0), RADIUS + 1.0, 2.0, FOCUS.with_alpha(0.18));
     t.border(r, RADIUS, FOCUS.with_alpha(0.7));
 }
@@ -1505,13 +1538,14 @@ fn paint_button(
     }
 }
 
-/// A thin indicator in the panel's right gutter (6 DIPs from the edge of a
-/// panel `panel_w` wide) when a viewport's content overflows.
-fn scrollbar(b: &mut Builder, panel_w: f32, viewport: Rect, content_h: f32, scroll: f32, scroll_max: f32) {
+/// A thin indicator in the right gutter of what scrolls (6 DIPs in from
+/// `right`, its right edge: the panel's or the feedback form's) when a
+/// viewport's content overflows.
+pub(super) fn scrollbar(b: &mut Builder, right: f32, viewport: Rect, content_h: f32, scroll: f32, scroll_max: f32) {
     if scroll_max <= 0.0 || content_h <= 0.0 {
         return;
     }
-    let track = Rect::new(panel_w - 10.0, viewport.y + GRID, 4.0, (viewport.h - 2.0 * GRID).max(0.0));
+    let track = Rect::new(right - 10.0, viewport.y + GRID, 4.0, (viewport.h - 2.0 * GRID).max(0.0));
     let thumb_h = (track.h * viewport.h / content_h).clamp(24.0_f32.min(track.h), track.h);
     let y = track.y + (track.h - thumb_h) * (scroll / scroll_max);
     b.fill(Rect { y, h: thumb_h, ..track }, 2.0, Color::white(0.18));

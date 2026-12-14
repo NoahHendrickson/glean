@@ -20,7 +20,10 @@ use crate::media::VideoCodec;
 use crate::rate_control::{QualityOption, RateControl};
 use crate::update::Tone;
 
-use super::format::{self, Mods};
+use super::feedback_form::{FeedbackForm, Part};
+use super::format::{
+    self, Mods, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_RETURN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+};
 use super::render::Text;
 use super::view::{Item, Kind};
 use super::{Action, Model};
@@ -58,18 +61,6 @@ pub const MAX_CHOICES: [u32; 5] = [100, 150, 200, 300, 400];
 pub const LENGTH_RANGE: (u32, u32) = (5, 1800);
 /// The replay length field holds at most this many characters.
 const LENGTH_MAX_CHARS: usize = 12;
-
-const VK_BACK: u16 = 0x08;
-const VK_TAB: u16 = 0x09;
-const VK_RETURN: u16 = 0x0D;
-const VK_ESCAPE: u16 = 0x1B;
-const VK_SPACE: u16 = 0x20;
-const VK_END: u16 = 0x23;
-const VK_HOME: u16 = 0x24;
-const VK_UP: u16 = 0x26;
-pub(super) const VK_DOWN: u16 = 0x28;
-const VK_SNAPSHOT: u16 = 0x2C;
-const VK_F4: u16 = 0x73;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -344,6 +335,10 @@ pub enum Id {
     /// "Update to X.Y.Z" in the header, once an update is known: installs
     /// it, like the menu's updates row.
     UpdateLink,
+    /// The bug button in the header, which opens the feedback form.
+    Feedback,
+    /// A control in the feedback form (`feedback_form.rs`).
+    Form(Part),
 }
 
 impl Id {
@@ -361,6 +356,11 @@ pub enum Effect {
     Send(Action),
     PickFolder,
     Close,
+    /// Read the clipboard's text into the feedback form (`form_paste`).
+    Paste,
+    Copy(String),
+    /// Cut the feedback form's selection to the clipboard (`form_cut`).
+    Cut,
 }
 
 pub enum Status {
@@ -387,7 +387,7 @@ pub struct Panel {
     pub focus: Option<Id>,
     /// Draw the focus ring only after keyboard navigation, as Windows does.
     pub focus_visible: bool,
-    pointer: Option<(f32, f32)>,
+    pub(super) pointer: Option<(f32, f32)>,
     /// Per-tab scroll offset, and the maximum computed by the last layout.
     pub scroll: [f32; 2],
     pub scroll_max: [f32; 2],
@@ -425,10 +425,14 @@ pub struct Panel {
     /// When an update check last finished while the panel was open. "Up
     /// to date" shows for a few seconds after it, then goes away.
     check_finished: Option<Instant>,
+    /// The feedback form behind the bug button. Its draft and sends are
+    /// the app's (`Model::feedback`), so they outlive the overlay.
+    pub feedback: FeedbackForm,
 }
 
 impl Panel {
     pub fn new(model: Model, size: (f32, f32)) -> Self {
+        let feedback = FeedbackForm::new(&model.feedback);
         Self {
             autostart_sent: None,
             model,
@@ -457,6 +461,7 @@ impl Panel {
             save_at: None,
             sent: None,
             install_armed_at: None,
+            feedback,
         }
     }
 
@@ -937,10 +942,7 @@ impl Panel {
         if matches!(self.status, Some(Status::Info(_))) && self.status_at.is_some_and(|at| at.elapsed() >= SAVED_FOR) {
             self.status = None;
         }
-        // Not while something is half-done: a hotkey field listening, a
-        // length being typed, a list open. Those save once finished.
-        let busy = self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some();
-        if self.save_at.is_some_and(|at| now >= at) && !busy {
+        if self.save_at.is_some_and(|at| now >= at) && !self.save_held() {
             self.save(&mut out);
         }
         // Never reported back: the app couldn't save them (its notice says
@@ -951,20 +953,38 @@ impl Panel {
             }
             self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
         }
+        self.feedback_tick(&mut out);
         out
     }
 
-    /// The overlay is closing: release the global hotkeys if a field still
-    /// holds them, and save what's pending (a length still being typed is
-    /// kept only if it's valid).
+    /// Not while something is half-done: a hotkey field listening, a length
+    /// being typed, a list open. Nor while the feedback form is open: saving
+    /// registers the global hotkeys again, which the form keeps suspended.
+    /// Those save once finished.
+    pub(super) fn save_held(&self) -> bool {
+        self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some() || self.feedback.open
+    }
+
+    /// Saves a pending change now, unless something holds it (`save_held`).
+    pub(super) fn save_now(&mut self, out: &mut Vec<Effect>) {
+        if self.save_at.is_some() && !self.save_held() {
+            self.save(out);
+        }
+    }
+
+    /// The overlay is closing: save what's pending (a length still being
+    /// typed is kept only if it's valid), then release the global hotkeys if
+    /// a field or the feedback form still holds them, so the app registers
+    /// them once.
     pub fn on_close(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
-        self.set_capture(None, &mut out);
+        self.keep_feedback(&mut out);
         self.dropdown = None;
         self.commit_length(false);
         if self.save_at.is_some() {
             self.save(&mut out);
         }
+        self.set_capture(None, &mut out);
         out
     }
 
@@ -996,6 +1016,7 @@ impl Panel {
     }
 
     pub fn relayout(&mut self, text: &Text) {
+        self.prepare_feedback(text);
         let (mut items, scroll_max, rows) = self.build(text);
         // The open picker's visible rows depend on where its button is; if
         // the highlight ended up outside them, scroll the list and lay out
@@ -1039,6 +1060,10 @@ impl Panel {
             .rev()
             .filter(|i| i.enabled && i.rect.contains(x, y) && i.clip.is_none_or(|c| c.contains(x, y)))
             .find_map(|i| i.id);
+        // So is the feedback form, with its button.
+        if self.feedback.open {
+            return id.filter(|i| matches!(i, Id::Form(_) | Id::Feedback));
+        }
         // An open dropdown is modal: only its rows and its own button
         // respond.
         match (self.dropdown, id) {
@@ -1049,9 +1074,17 @@ impl Panel {
         }
     }
 
+    /// The point is on an open list's or the feedback form's surface.
+    pub(super) fn on_popover(&self, x: f32, y: f32) -> bool {
+        self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y))
+    }
+
     /// Returns true if the hover changed and the panel needs a repaint.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = Some((x, y));
+        if self.feedback.open && self.form_mouse_move(x, y) {
+            return true;
+        }
         let hover = self.hit(x, y);
         let changed = hover != self.hover;
         self.hover = hover;
@@ -1075,11 +1108,13 @@ impl Panel {
         let mut out = Vec::new();
         self.pointer = Some((x, y));
         let id = self.hit(x, y);
+        if self.feedback.open {
+            return self.form_mouse_down(x, y, id);
+        }
         // A click outside an open picker only closes it; one on the list's
         // padding does nothing.
         if self.dropdown.is_some() && id.is_none() {
-            let on_list = self.items.iter().any(|i| matches!(i.kind, Kind::Popover { .. }) && i.rect.contains(x, y));
-            if on_list {
+            if self.on_popover(x, y) {
                 self.pressed = None;
                 return out;
             }
@@ -1109,6 +1144,7 @@ impl Panel {
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Vec<Effect> {
+        self.feedback.text.end_drag();
         let id = self.hit(x, y);
         let pressed = self.pressed.take();
         match id {
@@ -1119,6 +1155,14 @@ impl Panel {
 
     /// `notches` is positive when the wheel turns away from the user.
     pub fn wheel(&mut self, notches: f32) {
+        // With the form open the wheel scrolls what it is over: the body,
+        // or the text box. Nothing behind the form moves.
+        if self.feedback.open {
+            if !self.form_wheel(notches, WHEEL_STEP) && self.over_form(Part::Text) {
+                self.feedback.text.wheel(notches);
+            }
+            return;
+        }
         // While a picker is open the wheel scrolls its list, a row a notch.
         if let Some(d) = self.dropdown {
             let count = self.choices(d.select).len();
@@ -1134,6 +1178,20 @@ impl Panel {
 
     /// Returns None when the key isn't used, so `ui.rs` can pass it on.
     pub fn key_down(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.open {
+            return Some(self.form_key(vk, mods, false));
+        }
+        let out = self.panel_key(vk, mods);
+        if self.feedback.open {
+            // This press opened the form: its character and its repeats
+            // aren't typed into it.
+            self.feedback.opening_key = Some(vk);
+        }
+        out
+    }
+
+    /// A key going down with the feedback form closed.
+    fn panel_key(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
         let mut out = Vec::new();
         if let Some(field) = self.capture {
             // While listening, every key belongs to the capture: Esc
@@ -1209,6 +1267,9 @@ impl Panel {
     /// held key would otherwise toggle the checkbox over and over, or open
     /// the menu from the header and then install from it.
     pub fn key_repeat(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.open {
+            return Some(self.form_key(vk, mods, true));
+        }
         match vk {
             VK_RETURN | VK_SPACE => Some(Vec::new()),
             _ => self.key_down(vk, mods),
@@ -1217,6 +1278,9 @@ impl Panel {
 
     /// Returns effects if the key was used.
     pub fn key_up(&mut self, vk: u16, mods: Mods) -> Option<Vec<Effect>> {
+        if self.feedback.opening_key == Some(vk) {
+            self.feedback.opening_key = None;
+        }
         match self.capture {
             Some(field) if vk == VK_SNAPSHOT => {
                 let mut out = Vec::new();
@@ -1229,6 +1293,10 @@ impl Panel {
 
     /// A typed character (WM_CHAR). Returns true if it was used.
     pub fn char_input(&mut self, c: char) -> bool {
+        if self.feedback.open {
+            self.form_char(c);
+            return true;
+        }
         let Some(text) = &mut self.length_edit else { return false };
         // A leading space is dropped: Space opens the field from the
         // keyboard, and its WM_CHAR arrives right after.
@@ -1244,11 +1312,22 @@ impl Panel {
         self.hover.is_some()
     }
 
+    /// The pointer is over the feedback form's text box.
+    pub fn wants_ibeam(&self) -> bool {
+        self.hover == Some(Id::Form(Part::Text))
+    }
+
     /// Start or stop listening for a hotkey, telling the app to suspend or
     /// restore its global hotkeys on the transitions only.
     fn set_capture(&mut self, capture: Option<HotkeyField>, out: &mut Vec<Effect>) {
         self.capture = capture;
-        let want = capture.is_some();
+        self.sync_hotkeys(out);
+    }
+
+    /// Suspended while a hotkey field listens or the feedback form is open,
+    /// so neither typing nor a captured combination fires a global hotkey.
+    pub(super) fn sync_hotkeys(&mut self, out: &mut Vec<Effect>) {
+        let want = self.capture.is_some() || self.feedback.open;
         if want != self.hotkeys_suspended {
             self.hotkeys_suspended = want;
             out.push(Effect::Send(Action::SuspendHotkeys(want)));
@@ -1314,13 +1393,17 @@ impl Panel {
         self.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
     }
 
-    fn move_focus(&mut self, forward: bool) {
+    /// The next or previous control in the order laid out. While the
+    /// feedback form is open, only its own controls.
+    pub(super) fn move_focus(&mut self, forward: bool) {
         self.focus_visible = true;
+        let form = self.feedback.open;
         let mut order: Vec<Id> = Vec::new();
         for item in &self.items {
             if let Some(id) = item.id
                 && item.enabled
                 && !matches!(id, Id::Choice(..))
+                && (!form || matches!(id, Id::Form(_)))
                 && !order.contains(&id)
             {
                 order.push(id);
@@ -1342,6 +1425,10 @@ impl Panel {
     fn scroll_into_view(&mut self, id: Id) {
         let Some(item) = self.items.iter().find(|i| i.id == Some(id)) else { return };
         let (Some(clip), rect) = (item.clip, item.rect) else { return };
+        // A form item scrolls the form's body, never what is behind it.
+        if matches!(id, Id::Form(_)) {
+            return self.scroll_body_to(rect, clip);
+        }
         let t = self.tab.index();
         let margin = 8.0;
         if rect.y < clip.y {
@@ -1415,6 +1502,8 @@ impl Panel {
                 self.hotkey_error = duplicate_hotkeys(self.settings());
             }
             Id::UpdateLink => self.install(&mut out),
+            Id::Feedback => self.toggle_feedback(&mut out),
+            Id::Form(part) => self.form_activate(part, &mut out),
         }
         out
     }
@@ -1670,6 +1759,67 @@ mod tests {
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(!sends_settings(&p.tick()), "saved while the field was open");
         assert!(sends_settings(&p.on_close()));
+    }
+
+    #[test]
+    fn no_save_while_the_feedback_form_is_open_and_closing_it_saves() {
+        let mut p = panel(Config::default());
+        p.activate(Id::Choice(Select::MaxBitrate, 2));
+        // The form opens within the autosave delay, which then passes.
+        let opened = p.activate(Id::Feedback);
+        assert!(sends(&opened, |a| matches!(a, Action::SuspendHotkeys(true))));
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!sends_settings(&p.tick()), "applied while the form keeps the hotkeys suspended");
+        assert!(p.save_pending());
+        // Closing the form saves, then restores the hotkeys.
+        let mut closed = Vec::new();
+        p.close_feedback(&mut closed);
+        assert!(matches!(closed.first(), Some(Effect::Send(Action::ApplySettings(_)))));
+        assert!(matches!(closed.last(), Some(Effect::Send(Action::SuspendHotkeys(false)))));
+        assert!(!p.save_pending());
+    }
+
+    /// The app registers the hotkeys on `SuspendHotkeys(false)`, and on a
+    /// successful `ApplySettings` only while they aren't suspended.
+    #[test]
+    fn every_way_of_closing_the_form_restores_the_hotkeys_once() {
+        use super::super::feedback_form::SENT_FOR;
+        use crate::feedback::Phase;
+        type Close = fn(&mut Panel) -> Vec<Effect>;
+        let routes: [(&str, Close); 4] = [
+            ("Cancel", |p| p.activate(Id::Form(Part::Cancel))),
+            ("Escape", |p| p.key_down(VK_ESCAPE, Mods::default()).unwrap()),
+            ("closed after sending", |p| {
+                p.feedback.sends.phase = Phase::Sent { number: None, shown: Some(Instant::now() - SENT_FOR) };
+                p.tick()
+            }),
+            ("overlay closed", |p| p.on_close()),
+        ];
+        for (route, close) in routes {
+            for valid in [true, false] {
+                let mut p = panel(Config::default());
+                if valid {
+                    p.activate(Id::Choice(Select::MaxBitrate, 2));
+                } else {
+                    // A change the overlay refuses to send.
+                    let save = Config::default().hotkeys.save_clip;
+                    p.edit(|c| c.hotkeys.record = save);
+                }
+                assert!(sends(&p.activate(Id::Feedback), |a| matches!(a, Action::SuspendHotkeys(true))));
+                p.save_at = Some(Instant::now() - Duration::from_millis(1));
+                let out = close(&mut p);
+                let at = |f: fn(&Action) -> bool| -> Vec<usize> {
+                    out.iter().enumerate().filter(|(_, e)| matches!(e, Effect::Send(a) if f(a))).map(|(i, _)| i).collect()
+                };
+                let restored = at(|a| matches!(a, Action::SuspendHotkeys(false)));
+                let applied = at(|a| matches!(a, Action::ApplySettings(_)));
+                assert_eq!(restored.len(), 1, "{route}, valid {valid}: restored {} times", restored.len());
+                assert_eq!(applied.len(), usize::from(valid), "{route}, valid {valid}");
+                assert!(applied.iter().all(|&i| i < restored[0]), "{route}: applied after the hotkeys came back");
+                assert!(at(|a| matches!(a, Action::SuspendHotkeys(true))).is_empty(), "{route}");
+                assert!(!p.feedback.open, "{route}");
+            }
+        }
     }
 
     #[test]

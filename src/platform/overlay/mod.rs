@@ -10,20 +10,28 @@
 //! `Action`s. The overlay owns no state beyond its UI.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::feedback::{Draft, Feedback, Report};
 use crate::max_bitrate::Running;
 use crate::update::UpdateState;
 
+mod clipboard;
 mod dialogs;
+mod feedback_form;
+mod feedback_input;
 mod format;
 mod notice;
 mod panel;
 mod render;
 mod shadow;
 #[cfg(test)]
+mod feedback_testing;
+#[cfg(test)]
 mod shots;
+mod textbox;
+mod textwrap;
 mod theme;
 mod thumbnails;
 mod ui;
@@ -121,6 +129,8 @@ pub struct Model {
     /// Update checks: the last result, work in progress, and the update on
     /// offer, if any.
     pub update: UpdateState,
+    /// The feedback form's draft between overlays and the latest send.
+    pub feedback: Feedback,
 }
 
 /// A quiet model for tests: replay on with nothing buffered, no clips or
@@ -147,7 +157,19 @@ fn test_model(settings: Config) -> Model {
         storage: StorageInfo::default(),
         audio_devices: AudioDevices::default(),
         update: UpdateState::default(),
+        feedback: Feedback::default(),
     }
+}
+
+/// The app's side of a send, as the tray does it: send `id` of `text`,
+/// pressed at `started`, began (unless it is already the latest), and ended
+/// with `outcome` if there is one. False if the outcome was dropped.
+#[cfg(test)]
+fn app_send(model: &mut Model, id: u64, started: std::time::Instant, text: &str, outcome: Option<crate::feedback::Outcome>) -> bool {
+    if model.feedback.send.as_ref().is_none_or(|s| s.id != id) {
+        model.feedback.begin(id, started, text);
+    }
+    outcome.is_none_or(|o| model.feedback.finish(id, o))
 }
 
 /// A release for tests: only the version is set.
@@ -189,6 +211,12 @@ pub enum Action {
     /// Download, verify and install the offered update, then restart
     /// glean. Only ever sent from a click on "Update to X.Y.Z".
     InstallUpdate,
+    /// Send a feedback report on a worker thread: send `id`, pressed at
+    /// `started`. Its outcome comes back to `Model::feedback`.
+    SendReport { id: u64, started: Instant, report: Box<Report> },
+    /// The overlay is closing: keep the feedback form's draft, and note the
+    /// latest send whose outcome it showed (`Feedback::keep`).
+    KeepFeedback { draft: Box<Draft>, seen: Option<u64> },
     /// The window was destroyed (closed itself or was closed). The app
     /// drops its handle; ignore it if a newer overlay is already open.
     Closed,

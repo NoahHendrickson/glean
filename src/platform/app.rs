@@ -40,6 +40,7 @@ use crate::max_bitrate::Running;
 use crate::media::{AudioParams, HNS_PER_SECOND, TickSpan};
 use crate::mux::mp4_duration;
 use crate::replay::ReplayBuffer;
+use crate::feedback::Feedback;
 use crate::update::UpdateState;
 
 /// The write totals are logged this often.
@@ -317,6 +318,8 @@ pub struct App {
     pending: Option<Config>,
     /// Update checks and the offered update, for the overlay and tray.
     pub update: UpdateState,
+    /// The feedback form's draft and its latest send, for the overlay.
+    pub feedback: Feedback,
     /// Bytes written to the SSD buffer, this session and today.
     write_stats: Arc<WriteStats>,
     last_summary: Instant,
@@ -374,6 +377,7 @@ impl App {
             saves_in_flight: Arc::new(AtomicUsize::new(0)),
             pending: None,
             update: UpdateState::default(),
+            feedback: Feedback::default(),
             write_stats,
             last_summary: Instant::now(),
             last_buffer_notice: None,
@@ -1043,6 +1047,7 @@ impl App {
             },
             audio_devices: self.audio_devices(),
             update: self.update.clone(),
+            feedback: self.feedback.clone(),
         }
     }
 

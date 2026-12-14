@@ -11,6 +11,7 @@ pub mod busy;
 pub mod chime;
 pub mod config;
 pub mod disk_ring;
+pub mod feedback;
 pub mod frame_wait;
 pub mod health;
 pub mod holds;

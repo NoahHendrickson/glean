@@ -48,6 +48,7 @@ use super::save_card::{SaveCards, Step};
 use super::updater;
 use crate::chime::Chime;
 use crate::config::NoticeCorner;
+use crate::feedback::{MSG_GENERIC, Outcome, Report};
 use crate::hotkey::{Hotkey, Key};
 use crate::update::{CURRENT_VERSION, Release};
 
@@ -59,6 +60,8 @@ const WM_OVERLAY_ACTION: u32 = WM_APP + 3;
 const WM_UPDATE_CHECKED: u32 = WM_APP + 4;
 /// An update download finished (verified, or failed).
 const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 5;
+/// A feedback report's send finished: its id and outcome.
+const WM_FEEDBACK_SENT: u32 = WM_APP + 6;
 
 /// The background update check: first about 30 s after startup, so it
 /// never competes with starting capture, then once a day.
@@ -154,6 +157,9 @@ struct State {
     /// The tray icon is in the notification area. Adding it fails while
     /// Explorer isn't ready (at sign-in, say): `tick` tries again.
     icon_added: bool,
+    /// The overlay has the global hotkeys suspended (`SuspendHotkeys`):
+    /// they are registered when it restores them, not before.
+    hotkeys_suspended: bool,
 }
 
 thread_local! {
@@ -208,6 +214,7 @@ pub fn run(app: App, updated: bool) -> Result<()> {
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 problem: None,
                 icon_added: false,
+                hotkeys_suspended: false,
             })
         });
         // Capture and hotkeys run without the icon; `tick` keeps trying.
@@ -756,6 +763,7 @@ fn overlay_action(hwnd: HWND, action: Action) {
         // The overlay is capturing a new hotkey: release ours so the keypress
         // reaches it instead of triggering the action.
         Action::SuspendHotkeys(true) => {
+            with_state(|st| st.hotkeys_suspended = true);
             for id in [HK_SAVE, HK_RECORD, HK_OVERLAY] {
                 unsafe {
                     let _ = UnregisterHotKey(Some(hwnd), id);
@@ -763,15 +771,26 @@ fn overlay_action(hwnd: HWND, action: Action) {
             }
             log::info!("hotkeys suspended for capture");
         }
-        Action::SuspendHotkeys(false) => register_hotkeys(hwnd),
+        Action::SuspendHotkeys(false) => {
+            with_state(|st| st.hotkeys_suspended = false);
+            register_hotkeys(hwnd);
+        }
         Action::OpenClipsFolder => open_clips_folder(),
         Action::SetAutostart(on) => change_autostart(hwnd, on),
         Action::CheckForUpdates => check_for_updates(hwnd, false),
         Action::InstallUpdate => install_update(hwnd),
+        Action::SendReport { id, started, report } => send_report(hwnd, id, started, *report),
+        Action::KeepFeedback { draft, seen } => {
+            with_state(|st| st.app.feedback.keep(*draft, seen));
+        }
         Action::ApplySettings(cfg) => {
             match with_state(|st| st.app.apply_settings(*cfg)) {
                 Some(Ok(())) => {
-                    register_hotkeys(hwnd);
+                    // While the overlay holds them suspended, restoring them
+                    // registers the new ones: once.
+                    if with_state(|st| st.hotkeys_suspended) == Some(false) {
+                        register_hotkeys(hwnd);
+                    }
                     update_tip(hwnd);
                 }
                 Some(Err(e)) => {
@@ -796,6 +815,18 @@ fn post_boxed<T: Send + 'static>(target: isize, msg: u32, value: T) {
         if PostMessageW(Some(HWND(target as _)), msg, WPARAM(0), LPARAM(boxed as isize)).is_err() {
             drop(Box::from_raw(boxed));
         }
+    }
+}
+
+/// Sends a feedback report on a worker thread, which posts its outcome
+/// back here. If it can't be posted (the app is quitting), the form's
+/// deadline ends the wait.
+fn send_report(hwnd: HWND, id: u64, started: Instant, report: Report) {
+    with_state(|st| st.app.feedback.begin(id, started, &report.text));
+    let target = hwnd.0 as isize;
+    if let Err(e) = super::feedback::spawn(report, move |outcome| post_boxed(target, WM_FEEDBACK_SENT, (id, outcome))) {
+        log::error!("feedback: couldn't start the worker thread: {e}");
+        with_state(|st| st.app.feedback.finish(id, Outcome::Failed(MSG_GENERIC.into())));
     }
 }
 
@@ -1042,6 +1073,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_UPDATE_DOWNLOADED => {
             let result = unsafe { Box::from_raw(lparam.0 as *mut Downloaded) };
             install_downloaded(hwnd, *result);
+            LRESULT(0)
+        }
+        WM_FEEDBACK_SENT => {
+            let sent = unsafe { Box::from_raw(lparam.0 as *mut (u64, Outcome)) };
+            let (id, outcome) = *sent;
+            if with_state(|st| st.app.feedback.finish(id, outcome)) == Some(false) {
+                log::info!("feedback: the outcome of an older send was dropped");
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TICK => {

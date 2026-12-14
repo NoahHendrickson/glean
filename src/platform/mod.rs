@@ -10,6 +10,7 @@ mod clip_save;
 mod clock;
 mod crash;
 mod disk;
+mod feedback;
 mod game;
 mod http;
 mod logger;
