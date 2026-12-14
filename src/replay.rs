@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::disk_ring::{DiskClip, DiskRing, ReadError};
+use crate::disk_ring::{ClipEnd, DiskClip, DiskRing, ReadError};
 use crate::media::{AudioParams, Packet, StreamId, TickSpan, VideoParams};
-use crate::mux::{Clip, MovieTimes, write_mp4};
+use crate::mux::{Clip, MovieTimes, presented_video_end, write_mp4};
 use crate::ring::ReplayRing;
 
 /// How often to try the SSD again after it failed or was refused.
@@ -211,6 +211,18 @@ impl ReplayBuffer {
         }
     }
 
+    /// The clip of the last `duration` HNS that ended at `end` (from
+    /// `ClipSource::end`), taken again: what is left of it in its SSD ring
+    /// (`DiskRing::clip_until`), with nothing captured after it. `None` if
+    /// that ring no longer holds the buffer (it moved to RAM, perhaps on to
+    /// a new SSD ring since): everything buffered now came after the clip.
+    pub fn clip_until(&self, duration: i64, end: &ClipEnd) -> Option<ClipSource> {
+        match &self.mode {
+            Mode::Disk(disk) => disk.clip_until(duration, end).map(ClipSource::Disk),
+            Mode::Memory(_) | Mode::Warming { .. } => None,
+        }
+    }
+
     pub fn status(&self) -> BufferStatus {
         match &self.mode {
             Mode::Memory(ring) => BufferStatus {
@@ -327,6 +339,25 @@ impl ClipSource {
         }
     }
 
+    /// Where the file `write_mp4` makes of the clip stops showing video, in
+    /// tick time, as the muxer works it out (`mux::presented_video_end`).
+    pub fn presented_end(&self, video: &VideoParams, audio: &[(u8, AudioParams)]) -> Result<i64> {
+        match self {
+            ClipSource::Ready(packets) => presented_video_end(video, audio, packets),
+            ClipSource::Disk(clip) => presented_video_end(video, audio, clip.entries()),
+        }
+    }
+
+    /// Where a clip from the SSD ended, to take it again with
+    /// `ReplayBuffer::clip_until`. `None` from RAM: the clip holds the
+    /// packets themselves, so it is never taken again.
+    pub fn end(&self) -> Option<ClipEnd> {
+        match self {
+            ClipSource::Ready(_) => None,
+            ClipSource::Disk(clip) => Some(clip.end()),
+        }
+    }
+
     /// Writes the clip as an MP4: from RAM straight out of the packets'
     /// shared buffers, from the SSD through a few blocks of cache.
     pub fn write_mp4<W: Write>(
@@ -349,12 +380,31 @@ impl ClipSource {
 /// codec configuration matches them); payloads are read and written after,
 /// so capture never waits on the save.
 ///
-/// A read that races an overwrite of the clip's oldest packets is noticed
-/// as soon as the block is read. The save then starts again from a fresh
-/// snapshot, with a new writer from `create` (which must start the file
-/// over, e.g. by truncating it), up to three times in all.
+/// A read that races an overwrite of the clip's oldest packets (SSD only)
+/// is noticed as soon as the block is read. The save then starts again,
+/// with a new writer from `create` (which must start the file over, e.g.
+/// by truncating it), up to three times in all, from what is left of the
+/// first snapshot (`ReplayBuffer::clip_until`): the same packets less the
+/// overwritten ones, so the file starts later, still on a keyframe, and
+/// ends where the first snapshot ended in every stream, as a save that
+/// did not start over does (except that a trailing packet with an empty
+/// payload can be dropped; see `ClipEnd`). Every try is written with the
+/// video parameters read with the first snapshot. A retried save is
+/// shorter than `duration` by what was overwritten; it never holds
+/// anything captured after the first snapshot. If none of the first
+/// snapshot's video is left, or what is left starts where the first
+/// snapshot's file would already have stopped showing video
+/// (`ClipSource::presented_end`), or would show video more than 1 ms past
+/// that (it lost the audio that cut the first file short), or the buffer
+/// has moved to RAM since, the save fails.
 ///
 /// `times` go into the MP4's `mvhd`, `tkhd` and `mdhd`: when it was saved.
+///
+/// `snapshotted` runs once, after the first snapshot is taken (with the
+/// buffer unlocked) and before anything is written; not at all if there is
+/// nothing to save. From then on the content of the file is settled:
+/// nothing captured after that moment can be in it. Nothing to save means
+/// no video parameters yet, or an empty buffer (it is cleared on a pause).
 ///
 /// Returns the writer and where the saved video lies in tick time (see
 /// `ClipSource::video_span`).
@@ -364,14 +414,32 @@ pub fn write_clip<W: Write>(
     video: impl Fn() -> Option<VideoParams>,
     audio: &[(u8, AudioParams)],
     times: MovieTimes,
+    snapshotted: impl FnOnce(),
     mut create: impl FnMut() -> Result<W>,
 ) -> Result<(W, Option<TickSpan>)> {
-    for _ in 0..3 {
-        let (source, params) = {
-            let buffer = buffer.lock().unwrap();
-            (buffer.clip(duration), video())
-        };
-        let params = params.context("nothing recorded yet")?;
+    let lost = "the replay buffer overwrote or cleared the clip while it was being read";
+    let (mut source, params) = {
+        let buffer = buffer.lock().unwrap();
+        (buffer.clip(duration), video())
+    };
+    let params = params.context("nothing recorded yet")?;
+    // An empty snapshot (the buffer was just cleared, by a pause say) has
+    // nothing to save.
+    if source.video_span().is_none() {
+        bail!("nothing recorded yet");
+    }
+    // Where the first snapshot ended, to take it again.
+    let end = source.end();
+    snapshotted();
+    // Where the first snapshot's file would stop showing video, to check a
+    // retry against. Only a save from the SSD is ever retried.
+    let presented_end = match end {
+        Some(_) => Some(source.presented_end(&params, audio)?),
+        None => None,
+    };
+    let mut tries = 0;
+    loop {
+        tries += 1;
         let mut out = create()?;
         let Err(e) = source.write_mp4(&mut out, &params, audio, times) else {
             return Ok((out, source.video_span()));
@@ -379,20 +447,48 @@ pub fn write_clip<W: Write>(
         match e.downcast_ref::<ReadError>() {
             Some(ReadError::Overwritten) => {
                 log::warn!("replay buffer: the clip's oldest packets were overwritten while reading; reading again");
+                if tries == 3 {
+                    bail!("the replay buffer kept overwriting the clip while it was being read");
+                }
             }
             // The ring is marked failed; the next packet moves to RAM.
             Some(ReadError::Io(e)) => bail!("reading the replay buffer file failed: {e}"),
             None => return Err(e),
         }
+        let left = end.as_ref().and_then(|end| buffer.lock().unwrap().clip_until(duration, end));
+        source = match (left, presented_end) {
+            (Some(left), Some(presented_end)) if still_shown(&left, presented_end, &params, audio)? => left,
+            _ => bail!(lost),
+        };
     }
-    bail!("the replay buffer kept overwriting the clip while it was being read")
+}
+
+/// Whether what is left of a clip, taken again after an overwrite, still
+/// starts before `presented_end`, where the first snapshot's file would
+/// have stopped showing video, and its own file would stop showing video
+/// no more than 1 ms (the file's rounding) past it. If not (or no video is
+/// left) it is lost: it would hold only silent picture that file never
+/// showed, or picture past it because its audio was overwritten.
+fn still_shown(
+    left: &ClipSource,
+    presented_end: i64,
+    video: &VideoParams,
+    audio: &[(u8, AudioParams)],
+) -> Result<bool> {
+    if !left.video_span().is_some_and(|v| v.start < presented_end) {
+        return Ok(false);
+    }
+    let ms = crate::media::HNS_PER_SECOND / 1000;
+    Ok(left.presented_end(video, audio)? <= presented_end + ms)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::disk_ring::DiskOptions;
-    use crate::disk_ring::tests::{MemStore, SAVED, audio_tracks, ram_mp4, stats, stream, video_params};
+    use crate::disk_ring::tests::{
+        AAC, FRAME, MemStore, SAVED, audio_tracks, lagged_stream, ram_mp4, stats, stream, video_params,
+    };
     use crate::media::HNS_PER_SECOND;
     use std::sync::atomic::Ordering;
 
@@ -496,11 +592,57 @@ mod tests {
         m.lock().unwrap().shutdown();
     }
 
-    /// Saving from the SSD streams the same file as from RAM, and a save
-    /// that finds its oldest blocks overwritten mid-file starts over from a
-    /// fresh snapshot in a fresh file.
+    /// One save of the last `dur` with the test codecs, into a `Vec`. What
+    /// it did goes to `steps`, in order: "snapshot" from the snapshot
+    /// hook, "create" for each new file.
+    fn save_steps(
+        buf: &Mutex<ReplayBuffer>,
+        dur: i64,
+        steps: &mut Vec<&'static str>,
+    ) -> Result<(Vec<u8>, Option<TickSpan>)> {
+        save_with(buf, dur, || Some(video_params()), steps)
+    }
+
+    /// `save_steps` with the video parameters from `video`.
+    fn save_with(
+        buf: &Mutex<ReplayBuffer>,
+        dur: i64,
+        video: impl Fn() -> Option<VideoParams>,
+        steps: &mut Vec<&'static str>,
+    ) -> Result<(Vec<u8>, Option<TickSpan>)> {
+        let steps = std::cell::RefCell::new(steps);
+        write_clip(
+            buf,
+            dur,
+            video,
+            &audio_tracks(),
+            SAVED,
+            || steps.borrow_mut().push("snapshot"),
+            || {
+                steps.borrow_mut().push("create");
+                Ok(Vec::new())
+            },
+        )
+    }
+
+    /// At the store's next read, `late` is pushed into `buf` and written
+    /// out, as if capture ran on while the save read the file.
+    fn push_at_next_read(store: &MemStore, buf: &std::sync::Arc<Mutex<ReplayBuffer>>, late: Vec<Packet>) {
+        let weak = std::sync::Arc::downgrade(buf);
+        *store.on_read.lock().unwrap() = Some(Box::new(move || {
+            let buf = weak.upgrade().unwrap();
+            for p in late {
+                buf.lock().unwrap().push(p);
+            }
+            wait_written(&buf);
+        }));
+    }
+
+    /// Saving from the SSD streams the same file as from RAM. A save that
+    /// finds all of its clip overwritten mid-file fails: what is left in
+    /// the buffer is all newer than the key press.
     #[test]
-    fn write_clip_starts_over_after_an_overwrite() {
+    fn a_save_whose_clip_is_all_overwritten_fails() {
         let dur = 100 * HNS_PER_SECOND;
         let store = MemStore::new(32 * BLK, 512);
         let buf = std::sync::Arc::new(Mutex::new(ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096))));
@@ -510,43 +652,373 @@ mod tests {
             buf.lock().unwrap().push(p.clone());
         }
         wait_written(&buf);
-        let (video, audio) = (video_params(), audio_tracks());
-        let save = |creates: &mut usize| {
-            write_clip(&buf, dur, || Some(video.clone()), &audio, SAVED, || {
-                *creates += 1;
-                Ok(Vec::new())
-            })
-            .map(|(out, _)| out)
-        };
-        // Nothing interferes: one file, the same as from RAM.
-        let mut creates = 0;
+        // Nothing interferes: one file, the same as from RAM, and the hook
+        // runs before the file is made.
+        let mut steps = Vec::new();
         let want = ram_mp4(&buf.lock().unwrap().clip(dur).read().unwrap());
-        assert!(save(&mut creates).unwrap() == want);
-        assert_eq!(creates, 1);
+        assert!(save_steps(&buf, dur, &mut steps).unwrap().0 == want);
+        assert_eq!(steps, ["snapshot", "create"]);
         // The SSD's index places the video where its packets do.
         let source = buf.lock().unwrap().clip(dur);
         let packets = buf.lock().unwrap().clip(dur).read().unwrap();
         assert!(source.video_span().is_some());
         assert_eq!(source.video_span(), ClipSource::Ready(packets).video_span());
 
-        // At the save's first read from the file, the stream laps the file.
-        let weak = std::sync::Arc::downgrade(&buf);
-        let late = late.to_vec();
+        // At the save's first read from the file, the stream laps the file
+        // several times over: nothing of the first snapshot is left, and
+        // the save fails instead of saving newer history.
+        push_at_next_read(&store, &buf, late.to_vec());
+        let mut steps = Vec::new();
+        let e = save_steps(&buf, dur, &mut steps).unwrap_err();
+        assert!(e.to_string().contains("overwrote or cleared the clip"), "{e:#}");
+        assert_eq!(steps, ["snapshot", "create"]);
+        assert!(store.on_read.lock().unwrap().is_none(), "the hook didn't run");
+        assert!(buf.lock().unwrap().status().on_disk);
+        buf.lock().unwrap().shutdown();
+    }
+
+    /// The last pts in `packets` of each stream.
+    fn last_pts(packets: &[Packet]) -> Vec<(StreamId, i64)> {
+        let mut last: Vec<(StreamId, i64)> = Vec::new();
+        for p in packets {
+            match last.iter_mut().find(|(s, _)| *s == p.stream) {
+                Some((_, pts)) => *pts = (*pts).max(p.pts),
+                None => last.push((p.stream, p.pts)),
+            }
+        }
+        last.sort_by_key(|(s, _)| match s {
+            StreamId::Video => -1,
+            StreamId::Audio(t) => i32::from(*t),
+        });
+        last
+    }
+
+    /// A save that finds its oldest blocks overwritten mid-file starts over
+    /// in a fresh file from what is left of its first snapshot: it starts
+    /// later, on a keyframe, and ends where the first snapshot ended in
+    /// every stream, although packets were appended in between. The audio
+    /// arrives 300 ms behind the video, so at the snapshot it ends earlier
+    /// than the video, and the audio appended afterwards includes sound
+    /// from before the video's end: none of it may be in the file.
+    #[test]
+    fn a_retried_save_ends_where_its_first_snapshot_ended() {
+        let dur = 100 * HNS_PER_SECOND;
+        let store = MemStore::new(64 * BLK, 512);
+        let buf = std::sync::Arc::new(Mutex::new(ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096))));
+        let lag = 3 * HNS_PER_SECOND / 10;
+        let packets = lagged_stream(800, 30, 300, lag);
+        // About 46 blocks of the file's 64 before the save, 28 more while
+        // it reads: the oldest dozen are overwritten, not the rest.
+        let split = packets.iter().position(|p| p.stream == StreamId::Video && p.pts == 500 * FRAME).unwrap();
+        let (early, late) = packets.split_at(split);
+        for p in early {
+            buf.lock().unwrap().push(p.clone());
+        }
+        wait_written(&buf);
+        // What the save's first snapshot holds (read before the hook is set).
+        let first = buf.lock().unwrap().clip(dur).read().unwrap();
+        let first_video_end = first.iter().filter(|p| p.stream == StreamId::Video).map(|p| p.pts + p.duration).max();
+        let first_audio_end = first.iter().filter(|p| p.stream != StreamId::Video).map(|p| p.pts + p.duration).max();
+        assert!(first_video_end.unwrap() - first_audio_end.unwrap() >= lag / 2, "the ends should differ");
+
+        push_at_next_read(&store, &buf, late.to_vec());
+        let mut steps = Vec::new();
+        let (got, span) = save_steps(&buf, dur, &mut steps).unwrap();
+        // Started over once; the hook still ran only once, before the
+        // first file was made.
+        assert_eq!(steps, ["snapshot", "create", "create"], "the save should have started over once");
+        assert!(store.on_read.lock().unwrap().is_none(), "the hook didn't run");
+
+        // The buffer now starts at a later keyframe, and goes on past the
+        // first snapshot in every stream.
+        let now = buf.lock().unwrap().clip(dur).read().unwrap();
+        let front = now[0].clone();
+        assert!(front.stream == StreamId::Video && front.keyframe);
+        assert!(front.pts > first[0].pts, "nothing was overwritten");
+        let (before, after) = (last_pts(&first), last_pts(&now));
+        assert_eq!(before.len(), 3);
+        assert!(before.iter().zip(&after).all(|(b, a)| b.0 == a.0 && a.1 > b.1), "{before:?} {after:?}");
+
+        // The file is the first snapshot from that keyframe on, by the
+        // ring's rules: video from the keyframe in arrival order, audio
+        // ending after it.
+        let k = first.iter().position(|p| p.stream == StreamId::Video && p.pts == front.pts).unwrap();
+        let want: Vec<Packet> = first
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| match p.stream {
+                StreamId::Video => *i >= k,
+                StreamId::Audio(_) => p.pts + p.duration > front.pts,
+            })
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert!(want[0].stream == StreamId::Video && want[0].keyframe, "the file must start on a keyframe");
+        assert_eq!(last_pts(&want), before, "the file must end where the first snapshot did, in every stream");
+        assert!(got == ram_mp4(&want));
+        assert_eq!(span, Some(TickSpan { start: front.pts, end: first_video_end.unwrap() }));
+        assert!(buf.lock().unwrap().status().on_disk);
+        buf.lock().unwrap().shutdown();
+    }
+
+    /// A retry whose first keyframe left starts after the first snapshot's
+    /// audio has ended fails: the file would have been cut at that audio's
+    /// end, so the retry would hold only silent video it never showed.
+    #[test]
+    fn a_retry_with_only_video_past_the_clips_end_fails() {
+        let dur = 100 * HNS_PER_SECOND;
+        let store = MemStore::new(64 * BLK, 512);
+        let buf = std::sync::Arc::new(Mutex::new(ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096))));
+        let lag = 3 * HNS_PER_SECOND / 10;
+        // As above, with more appended while the save reads: all but the
+        // video after the audio's end is overwritten.
+        let packets = lagged_stream(1150, 30, 300, lag);
+        let split = packets.iter().position(|p| p.stream == StreamId::Video && p.pts == 500 * FRAME).unwrap();
+        let (early, late) = packets.split_at(split);
+        for p in early {
+            buf.lock().unwrap().push(p.clone());
+        }
+        wait_written(&buf);
+        let first = buf.lock().unwrap().clip(dur);
+        let (end, presented_end) = (first.end().unwrap(), first.presented_end(&video_params(), &audio_tracks()).unwrap());
+        let first = first.read().unwrap();
+        let audio_end = first.iter().filter(|p| p.stream != StreamId::Video).map(|p| p.pts + p.duration).max();
+        // In whole ms, as the file says it.
+        let ms = HNS_PER_SECOND / 1000;
+        assert!((presented_end - audio_end.unwrap()).abs() <= ms, "the file is cut at the audio's end");
+
+        push_at_next_read(&store, &buf, late.to_vec());
+        let mut steps = Vec::new();
+        let e = save_steps(&buf, dur, &mut steps).unwrap_err();
+        assert!(e.to_string().contains("overwrote or cleared the clip"), "{e:#}");
+        assert_eq!(steps, ["snapshot", "create"], "the retry must not make a file");
+        // The case at hand: video of the first snapshot is left, but all of
+        // it after where that file would have ended.
+        let left = buf.lock().unwrap().clip_until(dur, &end).unwrap();
+        let span = left.video_span().expect("some of the first snapshot's video is left");
+        assert!(span.start >= presented_end && span.end > span.start, "{span:?} {presented_end}");
+        buf.lock().unwrap().shutdown();
+    }
+
+    /// The setup of `a_retried_save_ends_where_its_first_snapshot_ended`:
+    /// an SSD buffer, and what capture appends while a save reads, which
+    /// overwrites the oldest dozen blocks of the save's clip.
+    fn overwritten_mid_save(dur: i64) -> (std::sync::Arc<MemStore>, std::sync::Arc<Mutex<ReplayBuffer>>, Vec<Packet>) {
+        let store = MemStore::new(64 * BLK, 512);
+        let buf = std::sync::Arc::new(Mutex::new(ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096))));
+        let packets = lagged_stream(800, 30, 300, 3 * HNS_PER_SECOND / 10);
+        let split = packets.iter().position(|p| p.stream == StreamId::Video && p.pts == 500 * FRAME).unwrap();
+        let (early, late) = packets.split_at(split);
+        for p in early {
+            buf.lock().unwrap().push(p.clone());
+        }
+        wait_written(&buf);
+        (store, buf, late.to_vec())
+    }
+
+    /// A retried save is written with the video parameters read with its
+    /// first snapshot, although the encoder's have changed since: the
+    /// packets are the first snapshot's.
+    #[test]
+    fn a_retry_keeps_the_first_snapshots_video_parameters() {
+        let dur = 100 * HNS_PER_SECOND;
+        let (store, buf, late) = overwritten_mid_save(dur);
+        let end = buf.lock().unwrap().clip(dur).end().unwrap();
+        push_at_next_read(&store, &buf, late);
+        let reads = std::cell::Cell::new(0);
+        let video = || {
+            reads.set(reads.get() + 1);
+            let changed = VideoParams { width: 640, height: 360, ..video_params() };
+            Some(if reads.get() == 1 { video_params() } else { changed })
+        };
+        let mut steps = Vec::new();
+        let (got, _) = save_with(&buf, dur, video, &mut steps).unwrap();
+        assert_eq!(steps, ["snapshot", "create", "create"], "the save should have started over once");
+        let left = buf.lock().unwrap().clip_until(dur, &end).unwrap().read().unwrap();
+        assert!(got == ram_mp4(&left), "the retry must be written with the first snapshot's parameters");
+        buf.lock().unwrap().shutdown();
+    }
+
+    /// A resolution change while a save reads clears the buffer and its
+    /// video parameters (as `retire_encoder` does): nothing of the first
+    /// snapshot is left, so the retry fails as lost.
+    #[test]
+    fn a_retry_after_the_encoder_was_retired_is_lost() {
+        let dur = 100 * HNS_PER_SECOND;
+        let (store, buf, late) = overwritten_mid_save(dur);
+        let retired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (weak, flag) = (std::sync::Arc::downgrade(&buf), retired.clone());
         *store.on_read.lock().unwrap() = Some(Box::new(move || {
             let buf = weak.upgrade().unwrap();
             for p in late {
                 buf.lock().unwrap().push(p);
             }
             wait_written(&buf);
+            buf.lock().unwrap().clear();
+            flag.store(true, Ordering::SeqCst);
         }));
-        let mut creates = 0;
-        let got = save(&mut creates).unwrap();
-        assert_eq!(creates, 2, "the save should have started over once");
+        let mut steps = Vec::new();
+        let video = || (!retired.load(Ordering::SeqCst)).then(video_params);
+        let e = save_with(&buf, dur, video, &mut steps).unwrap_err();
+        assert!(e.to_string().contains("overwrote or cleared the clip"), "{e:#}");
+        assert_eq!(steps, ["snapshot", "create"], "the retry must not make a file");
         assert!(store.on_read.lock().unwrap().is_none(), "the hook didn't run");
-        // The second try is the newest history, whole.
-        assert!(got == ram_mp4(&buf.lock().unwrap().clip(dur).read().unwrap()));
-        assert!(buf.lock().unwrap().status().on_disk);
         buf.lock().unwrap().shutdown();
+    }
+
+    /// A retry whose first keyframe left lies after the end of the audio
+    /// but inside the rounding of the first file's cut keeps none of the
+    /// audio (it all ends at or before that keyframe), so its file would
+    /// show silent video well past where the first one stopped: it is lost.
+    #[test]
+    fn a_retry_that_lost_its_audio_is_not_shown() {
+        let video = VideoParams { fps: 60, ..video_params() };
+        // The keyframe at frame 90 at 1499.8 ms, the audio's end at 1499.6
+        // ms: the first file is cut at the audio's end, which it rounds to
+        // 1500 ms, past that keyframe.
+        let keyframe = 14_998_000;
+        let frame = |k: i64| if k == 90 { keyframe } else { k * HNS_PER_SECOND / 60 };
+        let packet = |stream, pts: i64, end: i64, keyframe| Packet {
+            stream,
+            pts,
+            duration: end - pts,
+            keyframe,
+            data: vec![0u8; 50].into(),
+        };
+        let mut packets: Vec<Packet> =
+            (0..120).map(|k| packet(StreamId::Video, frame(k), frame(k + 1), k % 30 == 0)).collect();
+        let aac = |j: i64| if j == 69 { 14_996_000 - AAC } else { j * AAC };
+        packets.extend((0..70).map(|j| packet(StreamId::Audio(0), aac(j), aac(j) + AAC, true)));
+        let presented_end = ClipSource::Ready(packets.clone()).presented_end(&video, &audio_tracks()).unwrap();
+        assert_eq!(presented_end, 15_000_000);
+        // What is left from that keyframe on, by the ring's rules: no audio.
+        let from = |start: i64| {
+            let left = packets.iter().filter(|p| match p.stream {
+                StreamId::Video => p.pts >= start,
+                StreamId::Audio(_) => p.pts + p.duration > start,
+            });
+            ClipSource::Ready(left.cloned().collect())
+        };
+        let left = from(keyframe);
+        assert!(left.video_span().unwrap().start < presented_end, "it starts before the cut");
+        assert!(left.presented_end(&video, &audio_tracks()).unwrap() > presented_end + HNS_PER_SECOND / 10);
+        assert!(!still_shown(&left, presented_end, &video, &audio_tracks()).unwrap());
+        // From the keyframe at 1000 ms the audio is kept and so is the cut.
+        assert!(still_shown(&from(frame(60)), presented_end, &video, &audio_tracks()).unwrap());
+    }
+
+    /// A save from RAM is never taken again, so where its file would stop
+    /// showing video is never worked out: video parameters the muxer
+    /// refuses fail the save only when it writes, after the snapshot hook.
+    #[test]
+    fn a_save_from_ram_reports_its_snapshot_before_building_tracks() {
+        let buf = Mutex::new(ReplayBuffer::in_memory(HNS_PER_SECOND, usize::MAX));
+        for p in stream(240, 30, 300) {
+            buf.lock().unwrap().push(p);
+        }
+        let mismatched = VideoParams { codec: crate::media::VideoCodec::Hevc, ..video_params() };
+        let mut steps = Vec::new();
+        let e = save_with(&buf, HNS_PER_SECOND, || Some(mismatched.clone()), &mut steps).unwrap_err();
+        assert!(e.to_string().contains("codec configuration"), "{e:#}");
+        assert_eq!(steps, ["snapshot", "create"]);
+    }
+
+    /// Where the file stops showing video is the muxer's own figure, in its
+    /// whole ms. At 60 fps, video ending at 2499.99 ms and audio at 1499.8
+    /// ms are just over a second apart in ticks but exactly a second in the
+    /// file, so the file is cut at 1500 ms; what is left from the keyframe
+    /// at 1999.992 ms on would be only silent picture past that.
+    #[test]
+    fn the_presented_end_is_where_the_file_stops_showing_video() {
+        let ms = HNS_PER_SECOND / 1000;
+        let video = VideoParams { fps: 60, ..video_params() };
+        let frame = |k: i64| match k {
+            120 => 19_999_920,
+            150 => 24_999_900,
+            k => k * HNS_PER_SECOND / 60,
+        };
+        let packet = |stream, pts: i64, end: i64, keyframe| Packet {
+            stream,
+            pts,
+            duration: end - pts,
+            keyframe,
+            data: vec![0u8; 50].into(),
+        };
+        let mut packets: Vec<Packet> =
+            (0..150).map(|k| packet(StreamId::Video, frame(k), frame(k + 1), k % 30 == 0)).collect();
+        let aac = |j: i64| if j == 69 { 14_998_000 - AAC } else { j * AAC };
+        packets.extend((0..70).map(|j| packet(StreamId::Audio(0), aac(j), aac(j) + AAC, true)));
+        let first = ClipSource::Ready(packets.clone());
+        assert_eq!(first.video_span().map(|v| v.end), Some(24_999_900));
+        let presented_end = first.presented_end(&video, &audio_tracks()).unwrap();
+        assert_eq!(presented_end, 1500 * ms);
+        // The file says so too.
+        let mut file = Vec::new();
+        let audio = audio_tracks();
+        write_mp4(&mut file, &Clip { video: &video, audio: &audio, packets: &packets, times: SAVED }).unwrap();
+        let shown = crate::mux::read_duration(&mut std::io::Cursor::new(&file)).unwrap();
+        assert_eq!(shown, Duration::from_millis(1500));
+        // From the keyframe at 1999.992 ms: no audio ends after it.
+        let k = packets.iter().position(|p| p.pts == 19_999_920).unwrap();
+        let left = ClipSource::Ready(packets[k..150].to_vec());
+        assert!(!still_shown(&left, presented_end, &video, &audio).unwrap());
+        // From the keyframe at 1000 ms (with the audio ending after it, as
+        // the ring keeps it) it is still shown; from 1500 ms not.
+        let kept = |p: &&Packet| p.stream == StreamId::Video || p.pts + p.duration > frame(60);
+        let from_1000_ms = ClipSource::Ready(packets[60..].iter().filter(kept).cloned().collect());
+        assert!(still_shown(&from_1000_ms, presented_end, &video, &audio).unwrap());
+        assert!(!still_shown(&ClipSource::Ready(packets[90..150].to_vec()), presented_end, &video, &audio).unwrap());
+    }
+
+    /// Taking a clip again never reaches past where it first ended: not
+    /// after more packets, not after a clear, and not once the buffer has
+    /// left that SSD ring.
+    #[test]
+    fn clip_until_holds_nothing_newer_than_the_first_snapshot() {
+        let dur = 100 * HNS_PER_SECOND;
+        let store = MemStore::new(256 * BLK, 512);
+        let mut buf = ReplayBuffer::on_disk(dur, usize::MAX, disk(&store, dur, 4096));
+        let packets = lagged_stream(600, 30, 300, HNS_PER_SECOND / 5);
+        let (early, late) = packets.split_at(packets.len() / 2);
+        for p in early {
+            buf.push(p.clone());
+        }
+        let first = buf.clip(dur);
+        let end = first.end().unwrap();
+        let first = first.read().unwrap();
+        // Nothing changed: the same clip.
+        let again = buf.clip_until(dur, &end).unwrap().read().unwrap();
+        assert_eq!(again.len(), first.len());
+        assert!(again.iter().zip(&first).all(|(a, b)| a.stream == b.stream && a.pts == b.pts && a.data == b.data));
+        // More packets, none overwriting: still the same clip, while a
+        // fresh one goes on.
+        for p in late {
+            buf.push(p.clone());
+        }
+        let again = buf.clip_until(dur, &end).unwrap().read().unwrap();
+        assert_eq!(last_pts(&again), last_pts(&first));
+        assert_eq!(again.len(), first.len());
+        assert!(buf.clip(dur).read().unwrap().len() > first.len());
+        // Cleared: nothing of it is left, whatever came after.
+        buf.clear();
+        for p in stream(300, 30, 300) {
+            buf.push(p);
+        }
+        assert!(buf.clip_until(dur, &end).unwrap().video_span().is_none());
+        // From RAM a clip is never taken again.
+        let ram = ReplayBuffer::in_memory(dur, usize::MAX);
+        assert!(ram.clip(dur).end().is_none());
+        // Moved to RAM: everything there is newer.
+        let end = buf.clip(dur).end().unwrap();
+        store.fail_writes.store(true, Ordering::SeqCst);
+        for p in stream(3000, 30, 300) {
+            buf.push(p);
+            if !buf.status().on_disk {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        assert!(!buf.status().on_disk, "never fell back");
+        assert!(buf.clip_until(dur, &end).is_none());
     }
 
     fn wait_written(buf: &Mutex<ReplayBuffer>) {
@@ -562,10 +1034,27 @@ mod tests {
         for p in stream(240, 30, 300) {
             buf.lock().unwrap().push(p);
         }
-        let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), SAVED, || Ok(Vec::new())).unwrap_err();
+        let snapshots = std::cell::Cell::new(0);
+        let hook = || snapshots.set(snapshots.get() + 1);
+        let e = write_clip(&buf, HNS_PER_SECOND, || None, &audio_tracks(), SAVED, hook, || Ok(Vec::new())).unwrap_err();
         assert!(e.to_string().contains("nothing recorded yet"), "{e:#}");
+        assert_eq!(snapshots.get(), 0, "nothing to save: no snapshot reported");
+        // Parameters but an empty buffer (cleared by a pause): the same.
+        let empty = Mutex::new(ReplayBuffer::in_memory(HNS_PER_SECOND, usize::MAX));
+        for p in stream(240, 30, 300) {
+            empty.lock().unwrap().push(p);
+        }
+        empty.lock().unwrap().clear();
+        let e = write_clip(&empty, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, hook, || {
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("nothing recorded yet"), "{e:#}");
+        assert_eq!(snapshots.get(), 0, "nothing to save: no snapshot reported");
         let (out, span) =
-            write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, || Ok(Vec::new())).unwrap();
+            write_clip(&buf, HNS_PER_SECOND, || Some(video_params()), &audio_tracks(), SAVED, hook, || Ok(Vec::new()))
+                .unwrap();
+        assert_eq!(snapshots.get(), 1);
         let clip = buf.lock().unwrap().clip(HNS_PER_SECOND).read().unwrap();
         assert!(out == ram_mp4(&clip));
         // The span runs from the first video frame to the end of the last.

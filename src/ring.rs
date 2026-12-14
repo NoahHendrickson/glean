@@ -242,13 +242,40 @@ impl<E: RingEntry> ReplayRing<E> {
     /// If less than `duration` is buffered, returns everything from the first
     /// keyframe.
     pub fn snapshot(&self, duration: i64) -> Vec<E> {
-        if self.packets.is_empty() {
+        self.snapshot_of(self.packets.len(), self.newest_end, duration)
+    }
+
+    /// Max of pts + duration over everything pushed (`i64::MIN` when
+    /// nothing has been since the last `clear`).
+    pub fn newest_end(&self) -> i64 {
+        self.newest_end
+    }
+
+    /// The clip `snapshot(duration)` chose when the ring's newest end was
+    /// `newest_end` and its next entry was to start at stream position
+    /// `pos` (disk buffers), from the entries it still holds: only those
+    /// whose payload starts before `pos`. Positions only grow in arrival
+    /// order, so every entry pushed since then starts at or after `pos`,
+    /// and those before it are a prefix of the ring. The start is chosen
+    /// against `newest_end` as it was then; if that keyframe has been
+    /// evicted since, the clip starts at the oldest keyframe left, as
+    /// `snapshot` does when less is buffered.
+    pub fn snapshot_before(&self, duration: i64, newest_end: i64, pos: u64) -> Vec<E> {
+        let count = self.packets.partition_point(|p| p.pos() < pos);
+        self.snapshot_of(count, newest_end, duration)
+    }
+
+    /// `snapshot` over the ring's first `count` entries, whose newest end
+    /// is `newest_end`.
+    fn snapshot_of(&self, count: usize, newest_end: i64, duration: i64) -> Vec<E> {
+        if count == 0 {
             return Vec::new();
         }
-        let want_start = self.newest_end.saturating_sub(duration);
+        let packets = self.packets.range(..count);
+        let want_start = newest_end.saturating_sub(duration);
         // Latest keyframe at or before want_start; else the earliest keyframe.
         let mut start: Option<(usize, i64)> = None;
-        for (i, p) in self.packets.iter().enumerate() {
+        for (i, p) in packets.clone().enumerate() {
             if p.stream() == StreamId::Video && p.keyframe() {
                 match start {
                     None => start = Some((i, p.pts())),
@@ -261,7 +288,7 @@ impl<E: RingEntry> ReplayRing<E> {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (i, p) in self.packets.iter().enumerate() {
+        for (i, p) in packets.enumerate() {
             match p.stream() {
                 StreamId::Video if i >= start_idx => out.push(p.clone()),
                 // Audio is interleaved by arrival, not strictly by pts, so
