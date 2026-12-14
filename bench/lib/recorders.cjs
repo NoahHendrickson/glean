@@ -94,10 +94,9 @@ function settings(profile, clips, optional) {
 
 // ---- Reverie as a program on the PC ------------------------------------------
 
-// Every running program named `exe` (reverie.exe unless given): [{ pid, path }].
-// `path` is empty for one this account can't look into (one running as
-// administrator, say).
-function runningReveries(exe = 'reverie.exe') {
+// Every running program named `exe`: [{ pid, path }]. `path` is empty for
+// one this account can't look into (one running as administrator, say).
+function running(exe) {
     const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
         `Get-CimInstance Win32_Process -Filter "Name='${exe}'" | ForEach-Object { "$($_.ProcessId)|$($_.ExecutablePath)" }`],
     { encoding: 'utf8', windowsHide: true });
@@ -107,9 +106,11 @@ function runningReveries(exe = 'reverie.exe') {
     });
 }
 
+const runningReveries = () => running('reverie.exe');
+
 // glean, Reverie's name until 0.5.0, running: [{ pid, path }]. It holds
 // the lock Reverie also takes, so a Reverie under test would not start.
-const runningGleans = () => runningReveries('glean.exe');
+const runningGleans = () => running('glean.exe');
 
 // True when the owner's Reverie is in the middle of a recording.
 function ownerRecording() {
