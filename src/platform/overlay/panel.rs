@@ -447,6 +447,10 @@ pub struct Panel {
     /// While the volume slider's thumb is dragged: where on the thumb it
     /// was taken, from its centre, so it doesn't jump under the pointer.
     pub volume_grab: Option<f32>,
+    /// The key whose press last moved the volume slider. Letting that key
+    /// go is what plays the new level, so a key some other control took
+    /// is never heard here.
+    volume_stepped: Option<u16>,
 }
 
 impl Panel {
@@ -482,6 +486,7 @@ impl Panel {
             install_armed_at: None,
             feedback,
             volume_grab: None,
+            volume_stepped: None,
         }
     }
 
@@ -1115,8 +1120,16 @@ impl Panel {
             return Redraw::Paint;
         }
         if self.volume_grab.is_some() {
-            self.hover = self.hit(x, y);
-            return if self.drag_volume(x) { Redraw::Layout } else { Redraw::None };
+            let hover = self.hit(x, y);
+            let moved = hover != self.hover;
+            self.hover = hover;
+            return if self.drag_volume(x) {
+                Redraw::Layout
+            } else if moved {
+                Redraw::Paint
+            } else {
+                Redraw::None
+            };
         }
         let hover = self.hit(x, y);
         let changed = hover != self.hover;
@@ -1332,8 +1345,14 @@ impl Panel {
             && self.is_present(Id::Volume)
     }
 
-    /// Moves the volume for a `volume_key`.
+    /// Moves the volume for a `volume_key`. The keyboard takes over from a
+    /// drag in progress, silently: the button let go afterwards must not
+    /// put the volume back under the pointer.
     fn step_volume(&mut self, vk: u16) {
+        self.volume_stepped = Some(vk);
+        if self.volume_grab.take().is_some() {
+            self.pressed = None;
+        }
         self.focus_visible = true;
         let v = self.settings().notice.volume;
         let next = match vk {
@@ -1404,10 +1423,13 @@ impl Panel {
         if self.feedback.opening_key == Some(vk) {
             self.feedback.opening_key = None;
         }
-        // The volume a key set is heard once it is let go, while the focus
-        // is still on the slider.
-        if self.volume_key(vk) {
-            return Some(self.preview_chime().into_iter().collect());
+        // The volume a key set is heard once that key is let go, while the
+        // focus is still on the slider.
+        if self.volume_stepped == Some(vk) {
+            self.volume_stepped = None;
+            if self.volume_key(vk) {
+                return Some(self.preview_chime().into_iter().collect());
+            }
         }
         match self.capture {
             Some(field) if vk == VK_SNAPSHOT => {
@@ -2772,7 +2794,7 @@ mod tests {
         assert_eq!(slider_shown(&p), (40, true));
         assert!(shows(&p, "40%") && !shows(&p, "67%"));
         // In steps of 1, silently.
-        assert_eq!(p.mouse_move(at(40) + 5.3, y), Redraw::None);
+        assert_eq!(p.mouse_move(at(40) + 5.3, y + 30.0), Redraw::None);
         // Outside the window too (the mouse is captured).
         p.mouse_leave();
         move_to(&mut p, &text, 5000.0, -200.0);
@@ -2839,6 +2861,55 @@ mod tests {
         p.mouse_move(at(90), y);
         assert!(previews(&p.mouse_up(at(90), y)).is_empty());
         assert_eq!(p.settings().notice.volume, 50);
+    }
+
+    #[test]
+    fn a_volume_key_takes_over_a_drag() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
+        p.mouse_down(at(67), y);
+        p.mouse_move(at(40), y);
+        // Home while the thumb is held: off, and it stays off when the
+        // button is let go where it was.
+        assert!(previews(&p.key_down(VK_HOME, Mods::default()).unwrap()).is_empty());
+        assert!(p.volume_grab.is_none());
+        assert!(previews(&p.key_up(VK_HOME, Mods::default()).unwrap()).is_empty());
+        assert!(previews(&p.mouse_up(at(40), y)).is_empty());
+        assert_eq!(p.settings().notice.volume, 0);
+    }
+
+    #[test]
+    fn a_held_thumb_over_another_control_is_painted_again() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (x, y) = (slider_x(r, 67), r.center_y());
+        p.mouse_down(x, y);
+        // Straight up onto the saved notice: the volume is the same, but
+        // what is under the pointer is not.
+        let above = p.rect_of(Id::Select(Select::Notice)).unwrap().center_y();
+        assert_eq!(p.mouse_move(x, above), Redraw::Paint);
+        assert_eq!(p.mouse_move(x, above), Redraw::None);
+        assert_eq!(p.settings().notice.volume, 67);
+    }
+
+    #[test]
+    fn a_volume_drag_says_saving_only_once_it_ends() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        let r = p.rect_of(Id::Volume).unwrap();
+        let (at, y) = (|v| slider_x(r, v), r.center_y());
+        p.mouse_down(at(67), y);
+        move_to(&mut p, &text, at(40), y);
+        assert!(!shows(&p, "Saving\u{2026}"), "held: nothing is being saved yet");
+        p.mouse_up(at(40), y);
+        p.relayout(&text);
+        assert!(shows(&p, "Saving\u{2026}"));
     }
 
     #[test]
@@ -2918,6 +2989,13 @@ mod tests {
         p.key_down(VK_TAB, Mods::default());
         assert_ne!(p.focus, Some(Id::Volume));
         assert!(p.key_up(VK_RIGHT, Mods::default()).is_none());
+        assert_eq!(p.settings().notice.volume, 25);
+
+        // A key another control had when it went down isn't heard here.
+        p.focus = Some(Id::Select(Select::Notice));
+        p.key_down(VK_END, Mods::default());
+        p.focus = Some(Id::Volume);
+        assert!(previews(&p.key_up(VK_END, Mods::default()).unwrap_or_default()).is_empty());
         assert_eq!(p.settings().notice.volume, 25);
 
         // Enter and Space do nothing to it; the arrows elsewhere aren't used.

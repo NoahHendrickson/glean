@@ -1119,7 +1119,10 @@ impl Panel {
         let status = match &self.status {
             Some(Status::Error(e)) => (e.clone(), RED),
             Some(Status::Info(i)) => (i.clone(), TEXT_SECONDARY),
-            None if self.save_pending() || self.saving() => ("Saving\u{2026}".to_string(), TEXT_TERTIARY),
+            // A volume drag holds its save until it ends (`save_held`).
+            None if self.saving() || (self.save_pending() && self.volume_grab.is_none()) => {
+                ("Saving\u{2026}".to_string(), TEXT_TERTIARY)
+            }
             None => return,
         };
         let tabs_y = top - TABS_GAP - CONTROL_H;
