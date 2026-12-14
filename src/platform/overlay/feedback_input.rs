@@ -173,6 +173,7 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
     use super::*;
@@ -187,9 +188,13 @@ mod tests {
     fn panel() -> (Panel, Text) {
         let text = Text::new().unwrap();
         let mut p = Panel::new(super::super::test_model(Config::default()), (PANEL_WIDTH, PANEL_HEIGHT));
-        p.feedback.system = Some(SystemInfo { os: "Windows 11 26300".into(), gpu: "GPU".into(), display: Some((2560, 1440, 240)) });
+        p.feedback.read_system = fixed_system;
         p.relayout(&text);
         (p, text)
+    }
+
+    fn fixed_system(_: &Config) -> SystemInfo {
+        SystemInfo { os: "Windows 11 26300".into(), gpu: "GPU".into(), display: Some((2560, 1440, 240)) }
     }
 
     fn suspends(out: &[Effect]) -> Vec<bool> {
@@ -274,6 +279,44 @@ mod tests {
         p.feedback_tick(&mut out);
         assert!(!p.feedback.open && matches!(p.feedback.phase, Phase::Editing));
         assert_eq!(suspends(&out), [false]);
+    }
+
+    /// Each call says the monitor runs at a higher rate than the last.
+    fn changing_system(_: &Config) -> SystemInfo {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let hz = 60 + CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        SystemInfo { os: "Windows 11 26300".into(), gpu: "GPU".into(), display: Some((2560, 1440, hz)) }
+    }
+
+    #[test]
+    fn one_snapshot_per_draft_is_listed_and_sent() {
+        let (mut p, text) = panel();
+        p.feedback.read_system = changing_system;
+        open(&mut p, &text);
+        let first = p.feedback.app.clone().expect("taken on open");
+        // The model moves on while the form is open: the list doesn't.
+        let mut m = super::super::test_model(Config::default());
+        m.capture_size = Some((1280, 720));
+        m.settings.video.fps = 144;
+        p.set_model(m.clone());
+        assert_eq!(p.feedback_app(), first);
+        type_text(&mut p, "it froze");
+        // Closed and opened again with the draft: the same snapshot.
+        p.key_down(VK_ESCAPE, Mods::default());
+        open(&mut p, &text);
+        assert_eq!(p.feedback.app.as_ref(), Some(&first));
+        let out = p.key_down(VK_RETURN, Mods { ctrl: true, ..Mods::default() }).unwrap();
+        let Some(Effect::SendReport(report, pending)) = out.into_iter().next() else { panic!("no report") };
+        assert_eq!(report.app, first, "the report carries what was listed");
+        *pending.lock().unwrap() = Some(Outcome::Sent { number: None });
+        p.feedback_tick(&mut Vec::new());
+        p.key_down(VK_ESCAPE, Mods::default());
+        // A new draft: a new snapshot, with the display read again.
+        open(&mut p, &text);
+        let second = p.feedback.app.clone().unwrap();
+        assert_ne!(second.display, first.display);
+        assert!(second.display.starts_with("1280x720 at "), "{}", second.display);
+        assert!(second.settings.contains(" 144 fps"), "{}", second.settings);
     }
 
     #[test]

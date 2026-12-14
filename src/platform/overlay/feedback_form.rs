@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use crate::config::Config;
 use crate::feedback::{AppInfo, COUNTER_FROM, MAX_TEXT, Outcome, Pending, ReportKind, SystemInfo};
 
 use super::panel::{Effect, Id, Panel};
@@ -76,8 +77,12 @@ pub struct FeedbackForm {
     pub phase: Phase,
     /// The exact values sent are listed.
     pub details: bool,
-    /// Read from Windows when the form first opens.
-    pub system: Option<SystemInfo>,
+    /// What is sent with this draft: taken when the form opens for a new
+    /// draft, and both listed and sent, so the two can't differ.
+    pub app: Option<AppInfo>,
+    /// Reads what Windows says about the PC for `app`. Tests pass fixed
+    /// values.
+    pub read_system: fn(&Config) -> SystemInfo,
 }
 
 thread_local! {
@@ -93,7 +98,8 @@ impl Default for FeedbackForm {
             text: TextBox::new(MAX_TEXT),
             phase: Phase::Editing,
             details: false,
-            system: None,
+            app: None,
+            read_system: crate::platform::feedback::system_info,
         }
     }
 }
@@ -161,8 +167,11 @@ impl Panel {
         self.dropdown = None;
         let f = &mut self.feedback;
         f.open = true;
-        if f.system.is_none() {
-            f.system = Some(crate::platform::feedback::system_info(&self.model.settings));
+        // A new draft: what Windows says now (the display mode can change
+        // between openings), with the settings now.
+        if f.app.is_none() || f.text.text().is_empty() {
+            let sys = (f.read_system)(&self.model.settings);
+            f.app = Some(AppInfo::new(&sys, &self.model.settings, self.model.capture_size));
         }
         if let Phase::Sent { shown, .. } = &mut f.phase {
             shown.get_or_insert_with(Instant::now);
@@ -183,6 +192,8 @@ impl Panel {
         self.focus = Some(Id::Feedback);
         self.pressed = None;
         self.sync_hotkeys(out);
+        // A settings change held while the form was open (`save_held`).
+        self.save_now(out);
     }
 
     /// The overlay is closing: keep the form for the next one.
@@ -203,6 +214,7 @@ impl Panel {
             match p.lock().ok().and_then(|mut s| s.take()) {
                 Some(Outcome::Sent { number }) => {
                     f.text.clear();
+                    f.app = None;
                     f.phase = Phase::Sent { number, shown: f.open.then(Instant::now) };
                 }
                 Some(Outcome::Failed(m)) => {
@@ -367,10 +379,10 @@ impl Panel {
         }
     }
 
-    /// What is sent with the text, as the form lists it.
+    /// What is sent with the text, as the form lists it: the snapshot taken
+    /// when the form opened (see `open_feedback`).
     pub(super) fn feedback_app(&self) -> AppInfo {
-        let sys = self.feedback.system.clone().unwrap_or_default();
-        AppInfo::new(&sys, &self.model.settings, self.model.capture_size)
+        self.feedback.app.clone().unwrap_or_else(|| AppInfo::new(&SystemInfo::default(), &self.model.settings, self.model.capture_size))
     }
 }
 

@@ -912,10 +912,7 @@ impl Panel {
         if matches!(self.status, Some(Status::Info(_))) && self.status_at.is_some_and(|at| at.elapsed() >= SAVED_FOR) {
             self.status = None;
         }
-        // Not while something is half-done: a hotkey field listening, a
-        // length being typed, a list open. Those save once finished.
-        let busy = self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some();
-        if self.save_at.is_some_and(|at| now >= at) && !busy {
+        if self.save_at.is_some_and(|at| now >= at) && !self.save_held() {
             self.save(&mut out);
         }
         // Never reported back: the app couldn't save them (its notice says
@@ -928,6 +925,21 @@ impl Panel {
         }
         self.feedback_tick(&mut out);
         out
+    }
+
+    /// Not while something is half-done: a hotkey field listening, a length
+    /// being typed, a list open. Nor while the feedback form is open: saving
+    /// registers the global hotkeys again, which the form keeps suspended.
+    /// Those save once finished.
+    pub(super) fn save_held(&self) -> bool {
+        self.capture.is_some() || self.length_edit.is_some() || self.dropdown.is_some() || self.feedback.open
+    }
+
+    /// Saves a pending change now, unless something holds it (`save_held`).
+    pub(super) fn save_now(&mut self, out: &mut Vec<Effect>) {
+        if self.save_at.is_some() && !self.save_held() {
+            self.save(out);
+        }
     }
 
     /// The overlay is closing: release the global hotkeys if a field still
@@ -1691,6 +1703,24 @@ mod tests {
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(!sends_settings(&p.tick()), "saved while the field was open");
         assert!(sends_settings(&p.on_close()));
+    }
+
+    #[test]
+    fn no_save_while_the_feedback_form_is_open_and_closing_it_saves() {
+        let mut p = panel(Config::default());
+        p.activate(Id::BitrateUp);
+        // The form opens within the autosave delay, which then passes.
+        let opened = p.activate(Id::Feedback);
+        assert!(sends(&opened, |a| matches!(a, Action::SuspendHotkeys(true))));
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!sends_settings(&p.tick()), "applied while the form keeps the hotkeys suspended");
+        assert!(p.save_pending());
+        // Closing the form restores the hotkeys, then saves.
+        let mut closed = Vec::new();
+        p.close_feedback(&mut closed);
+        assert!(matches!(closed.first(), Some(Effect::Send(Action::SuspendHotkeys(false)))));
+        assert!(matches!(closed.last(), Some(Effect::Send(Action::ApplySettings(_)))));
+        assert!(!p.save_pending());
     }
 
     #[test]

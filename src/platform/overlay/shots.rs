@@ -119,11 +119,11 @@ fn with_update(f: impl FnOnce(&mut UpdateState)) -> Model {
 
 /// Opens the feedback form, with fixed system details.
 fn open_feedback(p: &mut Panel, text: &super::render::Text) {
-    p.feedback.system = Some(SystemInfo {
+    p.feedback.read_system = |_| SystemInfo {
         os: "Windows 11 26300.7019".into(),
         gpu: "NVIDIA GeForce RTX 5090".into(),
         display: Some((2560, 1440, 240)),
-    });
+    };
     click(p, text, Id::Feedback);
 }
 
