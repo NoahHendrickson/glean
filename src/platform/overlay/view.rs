@@ -61,8 +61,8 @@ pub enum Kind {
         align: Align,
         color: Color,
     },
-    /// An icon on its own, not interactive, as big as its rectangle's
-    /// shorter side.
+    /// An icon on its own, not interactive, as big as fits its rectangle,
+    /// centred in it.
     Glyph {
         icon: Icon,
         color: Color,
@@ -240,6 +240,10 @@ const CARD_OVERLAY_INSET: f32 = 6.0;
 
 /// The header (logo, status, close) and its bottom hairline.
 const HEADER_H: f32 = 64.0;
+/// The logo in the header: the mark beside the wordmark, both scaled by
+/// the same factor from the design, so the mark is 16 tall (as the old
+/// logo was) and the word and the gap keep the design's proportions.
+const LOGO_H: f32 = 16.0;
 /// Space between the header, the notice banner and the tabs, and below
 /// the tabs.
 const TABS_GAP: f32 = 16.0;
@@ -511,10 +515,17 @@ impl Panel {
     fn build_header(&self, b: &mut Builder, text: &Text) -> f32 {
         let (w, _) = self.size;
         let mid = HEADER_H / 2.0;
-        b.push(Rect::new(PAD, mid - 12.0, 24.0, 24.0), None, true, Kind::Glyph { icon: Icon::Logo, color: TEXT });
-        let name_w = text.measure("glean", Font::ControlMedium);
-        let name = Rect::new(PAD + 24.0 + GRID, mid - 16.0, name_w + 1.0, CONTROL_H);
-        b.label(name, "glean", Font::ControlMedium, Align::Leading, TEXT);
+        // The mark's bottom edge and the word's baseline share a whole DIP,
+        // so the flat bottoms stay crisp at 125% and 150% too.
+        let [mark_w, mark_h] = Icon::Logo.view_box();
+        let [word_w, word_h] = Icon::Wordmark.view_box();
+        let k = LOGO_H / mark_h;
+        let base = mid + LOGO_H / 2.0;
+        let mark = Rect::new(PAD, base - LOGO_H, mark_w * k, LOGO_H);
+        b.push(mark, None, true, Kind::Glyph { icon: Icon::Logo, color: ACCENT });
+        let word_x = mark.right() + crate::icons::LOCKUP_GAP * k;
+        let name = Rect::new(word_x, base - crate::icons::WORDMARK_BASELINE * k, word_w * k, word_h * k);
+        b.push(name, None, true, Kind::Glyph { icon: Icon::Wordmark, color: ACCENT });
 
         // The close button's icon lines up with content at PAD.
         let close = Rect::new(w - PAD + GRID - CONTROL_H, mid - 16.0, CONTROL_H, CONTROL_H);
@@ -1113,10 +1124,7 @@ impl Panel {
                 }
             }
             Kind::Label { text: s, font, align, color } => t.text(text, s, r, *font, *align, *color),
-            Kind::Glyph { icon, color } => {
-                let size = r.w.min(r.h);
-                t.icon(*icon, r.x + (r.w - size) / 2.0, r.center_y() - size / 2.0, size, 2.0, *color);
-            }
+            Kind::Glyph { icon, color } => t.icon_in(*icon, r, 2.0, *color),
             Kind::Notice { lines } => {
                 t.fill_round(r, RADIUS, NOTICE);
                 t.border(r, RADIUS, ACCENT_BORDER);

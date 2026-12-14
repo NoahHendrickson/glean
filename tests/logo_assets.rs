@@ -4,13 +4,18 @@ use glean::icons::{Icon, coverage};
 use ico::{IconDir, IconDirEntry, IconImage, ResourceType};
 use std::{fs, io};
 
-// The overlay's green accent stays visible on light and dark backgrounds.
-const ACCENT: [u8; 3] = [0x1f, 0x9d, 0x57];
+// The overlay's accent (theme::ACCENT), the brand blue: visible on light
+// and dark backgrounds.
+const ACCENT: [u8; 3] = [0x04, 0xa2, 0xca];
 
+/// The mark centred in a square at its full width, as in the `.ico`.
 fn svg() -> String {
     let [r, g, b] = ACCENT;
+    let [w, h] = Icon::Logo.view_box();
+    let side = w.max(h);
+    let (x, y) = ((w - side) / 2.0, (h - side) / 2.0);
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {side} {side}">
   <path fill="#{r:02x}{g:02x}{b:02x}" fill-rule="evenodd" d="{}"/>
 </svg>
 "##,
@@ -20,10 +25,10 @@ fn svg() -> String {
 
 fn ico() -> io::Result<Vec<u8>> {
     let [r, g, b] = ACCENT;
-    let segments = Icon::Logo.segments();
+    let (segments, view_box) = (Icon::Logo.segments(), Icon::Logo.view_box());
     let mut dir = IconDir::new(ResourceType::Icon);
     for size in [16, 24, 32, 48, 64, 256] {
-        let rgba = coverage(&segments, size as usize)
+        let rgba = coverage(&segments, view_box, size as usize)
             .into_iter()
             .flat_map(|a| [r, g, b, a])
             .collect();

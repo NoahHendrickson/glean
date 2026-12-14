@@ -570,15 +570,22 @@ impl Target {
     /// An icon, `size` DIPs square, with its top-left at (x, y), stroked
     /// `stroke` units wide in its 24-unit box, or filled (`Icon::filled`).
     pub fn icon(&self, icon: Icon, x: f32, y: f32, size: f32, stroke: f32, c: Color) {
+        self.icon_in(icon, Rect::new(x, y, size, size), stroke, c);
+    }
+
+    /// An icon as big as fits in `r`, centred in it: a square icon in a
+    /// square, a wide one (the logo) at the full width of a square.
+    pub fn icon_in(&self, icon: Icon, r: Rect, stroke: f32, c: Color) {
         let Some(Some(geometry)) = self.icons.get(icon as usize) else { return };
-        // Scale the 24 x 24 path; the stroke scales with it, as in the SVG. The matrix is reached through a brush-properties struct
+        // Scale the path's box; the stroke scales with it, as in the SVG. The matrix is reached through a brush-properties struct
         // for the same reason `ellipse` builds points.
-        let k = size / 24.0;
+        let [w, h] = icon.view_box();
+        let k = (r.w / w).min(r.h / h);
         let mut m = D2D1_BRUSH_PROPERTIES::default();
         m.transform.m11 = k;
         m.transform.m22 = k;
-        m.transform.m31 = x;
-        m.transform.m32 = y;
+        m.transform.m31 = r.x + (r.w - w * k) / 2.0;
+        m.transform.m32 = r.y + (r.h - h * k) / 2.0;
         let mut identity = m.transform;
         (identity.m11, identity.m22, identity.m31, identity.m32) = (1.0, 1.0, 0.0, 0.0);
         unsafe {
