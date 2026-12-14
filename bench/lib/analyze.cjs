@@ -1,0 +1,193 @@
+'use strict';
+// Turns what a pass left on disk into metrics.
+//
+// A run folder holds what the source logged (player.json, frames.bin), the
+// resource samples (samples.csv, nvidia.csv), the recorder's log and
+// `run.json`, which names the clips. Nothing here needs the GPU or the
+// recorder: any pass can be scored again later, on any machine.
+//
+// Two kinds of bad news are kept apart. Something wrong with the PC (the
+// source was covered, another program was encoding) is a `problem`: the
+// pass can't be trusted and is not judged. Something wrong with what the
+// recorder did (no clip, a clip that won't decode, a source slowed down
+// while it recorded) is a metric with a hard limit: the pass is judged,
+// and fails.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const clip = require('./clip.cjs');
+const compare = require('./compare.cjs');
+const gleanlog = require('./gleanlog.cjs');
+const measure = require('./measure.cjs');
+const quality = require('./quality.cjs');
+const scene = require('./scene.cjs');
+const { METRICS } = require('./metrics.cjs');
+const { round } = require('./tools.cjs');
+
+// Smoothness, sync and (when asked) quality of one clip.
+async function analyzeClip(file, { player, sceneData, workDir, expectedStep, withQuality }) {
+    const info = await clip.probe(file);
+    const { frames, bytes, errors } = await clip.readFrames(file);
+    const fps = Math.round(info.video.fps);
+    const result = {
+        info,
+        playable: errors === '' ? 1 : 0,
+        decodeErrors: errors.slice(0, 500),
+        frames,
+        bitrateMbps: round((bytes * 8) / info.video.durationS / 1e6, 2),
+        bitrate: measure.bitrate(frames, fps),
+        smooth: measure.smoothness(frames, player, fps, expectedStep),
+        sync: info.audio.length ? measure.sync(frames, await clip.readAudio(file)) : { clicks: 0 },
+    };
+    if (withQuality) {
+        result.quality = await quality.score(file, frames, sceneData, workDir, quality.window(frames, fps));
+    }
+    return result;
+}
+
+// Scores one run folder. Returns its metrics (grouped names, no scenario
+// prefix yet), any reasons the run can't be trusted, and details.
+async function analyzeRun(runDir, sceneData) {
+    const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+    const player = clip.readPlayer(runDir);
+    const scenario = run.scenario;
+    const health = measure.sourceHealth(player, scenario.expectFps, run.inFront);
+    const problems = [...health.problems];
+    const metrics = {};
+    const details = { mode: run.mode, title: scenario.title || scenario.name };
+    // The registry in metrics.cjs is the list of what is reported: of
+    // `values`, the numbers it names for this group are kept.
+    const put = (group, values) => {
+        for (const [name, value] of Object.entries(values || {})) {
+            if (typeof value === 'number' && METRICS[`${group}.${name}`]) metrics[`${group}.${name}`] = value;
+        }
+    };
+
+    const spent = measure.cost(runDir, player, run.recorder ? run.recorder.name : null);
+    details.cost = spent;
+    if (run.mode === 'off') {
+        put('off', spent);
+        // With nothing recording, a slow source or a busy encoder is the PC's doing.
+        if (health.missedSeconds) problems.push(`with nothing recording, the source missed ${scenario.expectFps} fps in ${health.missedSeconds} of ${health.seconds} s`);
+        if (spent.encoderSessions > 0) problems.push('a video encoder session was open while nothing was recording');
+        return { metrics, problems, details };
+    }
+    // With the recorder running they are the recorder's, and are judged.
+    put('cost', { ...spent, sourceMissedSeconds: health.missedSeconds });
+    // Its window refused these commands; the clips they ask for are judged below.
+    if (health.undelivered.length) details.undelivered = health.undelivered;
+
+    const base = { player, sceneData, expectedStep: scenario.expectedStep };
+    // A clip that is missing or can't be read is a result (not playable),
+    // not a reason to lose the rest of the pass.
+    const read = async (kind, file, options) => {
+        try {
+            if (!file) throw new Error('no clip was saved');
+            return await analyzeClip(file, options);
+        } catch (error) {
+            metrics[`${kind}.playable`] = 0;
+            details[kind] = { failed: error.message };
+            return null;
+        }
+    };
+    const replay = scenario.save ? await read('replay', run.clips.replay, { ...base, workDir: path.join(runDir, 'quality'), withQuality: true }) : null;
+    if (replay) {
+        put('quality', { ...replay.quality, bitrateMbps: replay.bitrateMbps, peakSecondMbps: replay.bitrate.peakSecondMbps });
+        for (const name of scene.STRETCHES) put(name, { ...replay.quality.stretches[name], bitrateMbps: replay.bitrate.stretches[name] });
+        put('smooth', replay.smooth);
+        put('sync', replay.sync);
+        put('replay', { playable: replay.playable, ...measure.replayBounds(replay.frames, player, replay.info, 'save') });
+        details.replay = { info: replay.info, smooth: replay.smooth, sync: replay.sync, quality: replay.quality, bitrate: replay.bitrate, decodeErrors: replay.decodeErrors };
+        if (replay.info.video.width !== sceneData.width || replay.info.video.height !== sceneData.height) {
+            problems.push(`the replay is ${replay.info.video.width}x${replay.info.video.height}, not the scene's size`);
+        }
+    }
+    const recording = scenario.record ? await read('recording', run.clips.recording, { ...base, withQuality: false }) : null;
+    if (recording) {
+        put('recording', {
+            playable: recording.playable, ...recording.sync, ...recording.smooth,
+            ...measure.recordingBounds(recording.frames, player, recording.info, 'record-start', 'record-stop'),
+        });
+        details.recording = { info: recording.info, smooth: recording.smooth, sync: recording.sync, decodeErrors: recording.decodeErrors };
+    }
+
+    const logFile = path.join(runDir, 'glean.log');
+    if (fs.existsSync(logFile)) {
+        const log = gleanlog.read(logFile);
+        put('health', { ...(log.health || {}), logErrors: log.errors.length, logWarnings: log.warnings.length });
+        details.log = { ...log, saved: undefined, tail: undefined };
+        if (log.rejected) problems.push("the recorder rejected the benchmark's settings and ran on its defaults");
+    }
+    return { metrics, problems, details };
+}
+
+// Joins a scenario's recording-off run and recorder run: adds the
+// scenario's name to every metric and what recording cost over off.
+function combine(name, off, recorded) {
+    const metrics = {};
+    for (const part of [off, recorded]) {
+        if (!part) continue;
+        for (const [key, value] of Object.entries(part.metrics)) metrics[`${name}.${key}`] = value;
+    }
+    if (off && recorded) {
+        const a = off.metrics;
+        const b = recorded.metrics;
+        const over = (to, from, digits = 2) => {
+            if (typeof a[`off.${from}`] === 'number' && typeof b[`cost.${from}`] === 'number') {
+                metrics[`${name}.cost.${to}`] = round(b[`cost.${from}`] - a[`off.${from}`], digits);
+            }
+        };
+        over('gpuPctOverOff', 'gpuPct');
+        over('gpuPowerWOverOff', 'gpuPowerW', 1);
+        over('systemCpuPctOverOff', 'systemCpuPct');
+        const loss = (to, from) => {
+            if (a[`off.${from}`] > 0 && typeof b[`cost.${from}`] === 'number') {
+                metrics[`${name}.cost.${to}`] = round((100 * (a[`off.${from}`] - b[`cost.${from}`])) / a[`off.${from}`], 2);
+            }
+        };
+        loss('fpsLossPct', 'sourceFps');
+        loss('low1LossPct', 'sourceLow1Fps');
+    }
+    return metrics;
+}
+
+// Turns a captured pass (run.cjs's `capture`) into `result.json`. It runs
+// after the PC has been handed back, and can be run again later on a pass
+// whose clips were kept.
+async function score(passDir, sceneData, options, log) {
+    const captured = JSON.parse(fs.readFileSync(path.join(passDir, 'pass.json'), 'utf8'));
+    const metrics = {};
+    const scenarios = {};
+    const notes = [];
+    let version = null;
+    for (const [name, dirs] of Object.entries(captured.runs)) {
+        log(`scoring ${name}`);
+        const off = dirs.off ? await analyzeRun(path.join(passDir, dirs.off), sceneData) : null;
+        const recorded = dirs.recorded ? await analyzeRun(path.join(passDir, dirs.recorded), sceneData) : null;
+        Object.assign(metrics, combine(name, off, recorded));
+        scenarios[name] = { title: (recorded || off).details.title, off: off ? off.details : null, recorded: recorded ? recorded.details : null };
+        for (const part of [off, recorded]) {
+            for (const problem of part ? part.problems : []) notes.push(`${name}: ${problem}`);
+        }
+        if (recorded && recorded.details.log && recorded.details.log.version) version = recorded.details.log.version;
+    }
+    const { runs, ...header } = captured;
+    const result = {
+        ...header, target: { ...captured.target, version: version || captured.target.version || null },
+        valid: notes.length === 0, notes, metrics, scenarios,
+    };
+    fs.writeFileSync(path.join(passDir, 'result.json'), JSON.stringify(result, null, 2) + '\n');
+    // Clips are large (about 0.6 GB a pass). They are kept when asked, and
+    // whenever they are the evidence: the pass can't be trusted, or a hard
+    // limit is broken (a clip that won't decode, say).
+    const broken = compare.judge(metrics, null).summary.gate > 0;
+    if (!options.keepClips && result.valid && !broken) {
+        for (const entry of fs.readdirSync(passDir, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            for (const sub of ['clips', 'recorder', 'quality']) fs.rmSync(path.join(passDir, entry.name, sub), { recursive: true, force: true });
+        }
+    }
+    return result;
+}
+
+module.exports = { analyzeClip, analyzeRun, combine, score };

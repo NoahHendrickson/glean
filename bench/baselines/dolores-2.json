@@ -1,0 +1,1206 @@
+{
+  "schema": 1,
+  "createdAt": "2026-12-13T05:10:34.272Z",
+  "runs": 3,
+  "suite": "standard",
+  "replayOnly": false,
+  "target": {
+    "kind": "glean",
+    "path": "C:\\Tools\\rewind\\glean.exe",
+    "sha256": "1998320e29691821b124464f10600b30161da2be7c8cf314f3f08d68c752749e",
+    "sizeBytes": 2432000,
+    "version": "0.4.3"
+  },
+  "env": {
+    "machine": "Dolores-2",
+    "os": "Windows_NT 10.0.26300",
+    "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
+    "ramGiB": 31.2,
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "driver": "621.47",
+    "display": {
+      "width": 2560,
+      "height": 1440,
+      "hz": 240
+    },
+    "ffmpeg": "ffmpeg version N-121294-g1a02412170-20251002 Copyright (c) 2000-2025 the FFmpeg developers",
+    "node": "v24.14.1"
+  },
+  "profile": {
+    "codec": "av1",
+    "fps": 120,
+    "bitrateMbps": 150,
+    "replaySeconds": 20
+  },
+  "tool": {
+    "sceneSha256": "f4b09a7fba3cab3da4ee836f6257c9363afa488c7cf97931a678384b4c3d7890",
+    "sourceSha256": "ee1c09c06282795ce4a7007ec99438dd4499c7f3ab275110545cbbd8a62c26d2",
+    "loads": {
+      "steady": 2500
+    },
+    "timing": {
+      "WARMUP": 6,
+      "COST": 20,
+      "RECORDING": 12
+    }
+  },
+  "metrics": {
+    "pace240.cost.encoderPct": {
+      "median": 8.05,
+      "mean": 8.0867,
+      "sd": 0.1097,
+      "min": 8,
+      "max": 8.21,
+      "n": 3,
+      "values": [
+        8.05,
+        8.21,
+        8
+      ]
+    },
+    "pace240.cost.encoderSessions": {
+      "median": 1,
+      "mean": 1,
+      "sd": 0,
+      "min": 1,
+      "max": 1,
+      "n": 3,
+      "values": [
+        1,
+        1,
+        1
+      ]
+    },
+    "pace240.cost.fpsLossPct": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.cost.gpuClockMHz": {
+      "median": 2940,
+      "mean": 2941,
+      "sd": 2.6458,
+      "min": 2939,
+      "max": 2944,
+      "n": 3,
+      "values": [
+        2944,
+        2939,
+        2940
+      ]
+    },
+    "pace240.cost.gpuPct": {
+      "median": 39.21,
+      "mean": 39.2933,
+      "sd": 0.171,
+      "min": 39.18,
+      "max": 39.49,
+      "n": 3,
+      "values": [
+        39.21,
+        39.18,
+        39.49
+      ]
+    },
+    "pace240.cost.gpuPctOverOff": {
+      "median": 6.85,
+      "mean": 6.8267,
+      "sd": 0.1168,
+      "min": 6.7,
+      "max": 6.93,
+      "n": 3,
+      "values": [
+        6.93,
+        6.85,
+        6.7
+      ]
+    },
+    "pace240.cost.gpuPowerW": {
+      "median": 250.1,
+      "mean": 250.2,
+      "sd": 0.2646,
+      "min": 250,
+      "max": 250.5,
+      "n": 3,
+      "values": [
+        250.5,
+        250,
+        250.1
+      ]
+    },
+    "pace240.cost.gpuPowerWOverOff": {
+      "median": 19.8,
+      "mean": 19.8,
+      "sd": 0.4,
+      "min": 19.4,
+      "max": 20.2,
+      "n": 3,
+      "values": [
+        20.2,
+        19.4,
+        19.8
+      ]
+    },
+    "pace240.cost.low1LossPct": {
+      "median": 3.18,
+      "mean": 3.3167,
+      "sd": 0.2994,
+      "min": 3.11,
+      "max": 3.66,
+      "n": 3,
+      "values": [
+        3.18,
+        3.11,
+        3.66
+      ]
+    },
+    "pace240.cost.recorderCpuCores": {
+      "median": 0.0393,
+      "mean": 0.0374,
+      "sd": 0.0157,
+      "min": 0.0208,
+      "max": 0.0521,
+      "n": 3,
+      "values": [
+        0.0208,
+        0.0393,
+        0.0521
+      ]
+    },
+    "pace240.cost.recorderGpu3dPct": {
+      "median": 3.01,
+      "mean": 2.9967,
+      "sd": 0.0416,
+      "min": 2.95,
+      "max": 3.03,
+      "n": 3,
+      "values": [
+        3.01,
+        2.95,
+        3.03
+      ]
+    },
+    "pace240.cost.recorderGpuCopyPct": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.cost.recorderGpuEncodePct": {
+      "median": 24.77,
+      "mean": 24.8333,
+      "sd": 0.1185,
+      "min": 24.76,
+      "max": 24.97,
+      "n": 3,
+      "values": [
+        24.97,
+        24.76,
+        24.77
+      ]
+    },
+    "pace240.cost.recorderPrivateMiB": {
+      "median": 424.9,
+      "mean": 424.8,
+      "sd": 0.5568,
+      "min": 424.2,
+      "max": 425.3,
+      "n": 3,
+      "values": [
+        424.9,
+        425.3,
+        424.2
+      ]
+    },
+    "pace240.cost.recorderWorkingMiB": {
+      "median": 185.9,
+      "mean": 185.8667,
+      "sd": 0.0577,
+      "min": 185.8,
+      "max": 185.9,
+      "n": 3,
+      "values": [
+        185.9,
+        185.8,
+        185.9
+      ]
+    },
+    "pace240.cost.sourceFps": {
+      "median": 239.97,
+      "mean": 239.97,
+      "sd": 0,
+      "min": 239.97,
+      "max": 239.97,
+      "n": 3,
+      "values": [
+        239.97,
+        239.97,
+        239.97
+      ]
+    },
+    "pace240.cost.sourceLateFrames": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.cost.sourceLow1Fps": {
+      "median": 216.8,
+      "mean": 216.16,
+      "sd": 1.3218,
+      "min": 214.64,
+      "max": 217.04,
+      "n": 3,
+      "values": [
+        216.8,
+        217.04,
+        214.64
+      ]
+    },
+    "pace240.cost.sourceMissedSeconds": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.cost.sourceP99Ms": {
+      "median": 4.553,
+      "mean": 4.555,
+      "sd": 0.0062,
+      "min": 4.55,
+      "max": 4.562,
+      "n": 3,
+      "values": [
+        4.553,
+        4.562,
+        4.55
+      ]
+    },
+    "pace240.cost.systemCpuPct": {
+      "median": 7.12,
+      "mean": 7.8333,
+      "sd": 1.4484,
+      "min": 6.88,
+      "max": 9.5,
+      "n": 3,
+      "values": [
+        9.5,
+        6.88,
+        7.12
+      ]
+    },
+    "pace240.cost.systemCpuPctOverOff": {
+      "median": 0.39,
+      "mean": 1.06,
+      "sd": 1.915,
+      "min": -0.43,
+      "max": 3.22,
+      "n": 3,
+      "values": [
+        3.22,
+        0.39,
+        -0.43
+      ]
+    },
+    "pace240.easy.bitrateMbps": {
+      "median": 148.48,
+      "mean": 148.3667,
+      "sd": 0.9053,
+      "min": 147.41,
+      "max": 149.21,
+      "n": 3,
+      "values": [
+        147.41,
+        148.48,
+        149.21
+      ]
+    },
+    "pace240.easy.darkPsnrY": {
+      "median": 52.048,
+      "mean": 52.0667,
+      "sd": 0.0767,
+      "min": 52.001,
+      "max": 52.151,
+      "n": 3,
+      "values": [
+        52.001,
+        52.048,
+        52.151
+      ]
+    },
+    "pace240.easy.detailPsnrY": {
+      "median": 49.574,
+      "mean": 49.5927,
+      "sd": 0.1917,
+      "min": 49.411,
+      "max": 49.793,
+      "n": 3,
+      "values": [
+        49.411,
+        49.574,
+        49.793
+      ]
+    },
+    "pace240.easy.psnrY": {
+      "median": 50.104,
+      "mean": 50.1043,
+      "sd": 0.1615,
+      "min": 49.943,
+      "max": 50.266,
+      "n": 3,
+      "values": [
+        49.943,
+        50.104,
+        50.266
+      ]
+    },
+    "pace240.easy.ssim": {
+      "median": 0.9999,
+      "mean": 0.9999,
+      "sd": 0,
+      "min": 0.9999,
+      "max": 0.9999,
+      "n": 3,
+      "values": [
+        0.99993,
+        0.99993,
+        0.99993
+      ]
+    },
+    "pace240.easy.vmaf": {
+      "median": 98.544,
+      "mean": 98.5373,
+      "sd": 0.0454,
+      "min": 98.489,
+      "max": 98.579,
+      "n": 3,
+      "values": [
+        98.489,
+        98.579,
+        98.544
+      ]
+    },
+    "pace240.easy.vmafP05": {
+      "median": 97.638,
+      "mean": 97.7113,
+      "sd": 0.1965,
+      "min": 97.562,
+      "max": 97.934,
+      "n": 3,
+      "values": [
+        97.562,
+        97.934,
+        97.638
+      ]
+    },
+    "pace240.hard.bitrateMbps": {
+      "median": 149.27,
+      "mean": 149.4833,
+      "sd": 0.4046,
+      "min": 149.23,
+      "max": 149.95,
+      "n": 3,
+      "values": [
+        149.95,
+        149.23,
+        149.27
+      ]
+    },
+    "pace240.hard.darkPsnrY": {
+      "median": 44.32,
+      "mean": 44.322,
+      "sd": 0.0231,
+      "min": 44.3,
+      "max": 44.346,
+      "n": 3,
+      "values": [
+        44.32,
+        44.3,
+        44.346
+      ]
+    },
+    "pace240.hard.detailPsnrY": {
+      "median": 34.694,
+      "mean": 34.745,
+      "sd": 0.1368,
+      "min": 34.641,
+      "max": 34.9,
+      "n": 3,
+      "values": [
+        34.694,
+        34.641,
+        34.9
+      ]
+    },
+    "pace240.hard.psnrY": {
+      "median": 31.763,
+      "mean": 31.771,
+      "sd": 0.024,
+      "min": 31.752,
+      "max": 31.798,
+      "n": 3,
+      "values": [
+        31.752,
+        31.763,
+        31.798
+      ]
+    },
+    "pace240.hard.ssim": {
+      "median": 0.9945,
+      "mean": 0.9945,
+      "sd": 0,
+      "min": 0.9945,
+      "max": 0.9946,
+      "n": 3,
+      "values": [
+        0.99451,
+        0.99452,
+        0.99456
+      ]
+    },
+    "pace240.hard.vmaf": {
+      "median": 99.989,
+      "mean": 99.9037,
+      "sd": 0.1487,
+      "min": 99.732,
+      "max": 99.99,
+      "n": 3,
+      "values": [
+        99.989,
+        99.99,
+        99.732
+      ]
+    },
+    "pace240.hard.vmafP05": {
+      "median": 100,
+      "mean": 100,
+      "sd": 0,
+      "min": 100,
+      "max": 100,
+      "n": 3,
+      "values": [
+        100,
+        100,
+        100
+      ]
+    },
+    "pace240.health.logErrors": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.health.logWarnings": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.off.gpuPct": {
+      "median": 32.33,
+      "mean": 32.4667,
+      "sd": 0.2811,
+      "min": 32.28,
+      "max": 32.79,
+      "n": 3,
+      "values": [
+        32.28,
+        32.33,
+        32.79
+      ]
+    },
+    "pace240.off.gpuPowerW": {
+      "median": 230.3,
+      "mean": 230.4,
+      "sd": 0.1732,
+      "min": 230.3,
+      "max": 230.6,
+      "n": 3,
+      "values": [
+        230.3,
+        230.6,
+        230.3
+      ]
+    },
+    "pace240.off.sourceFps": {
+      "median": 239.97,
+      "mean": 239.9667,
+      "sd": 0.0058,
+      "min": 239.96,
+      "max": 239.97,
+      "n": 3,
+      "values": [
+        239.97,
+        239.97,
+        239.96
+      ]
+    },
+    "pace240.off.sourceLow1Fps": {
+      "median": 223.91,
+      "mean": 223.57,
+      "sd": 0.6684,
+      "min": 222.8,
+      "max": 224,
+      "n": 3,
+      "values": [
+        223.91,
+        224,
+        222.8
+      ]
+    },
+    "pace240.off.sourceP99Ms": {
+      "median": 4.422,
+      "mean": 4.4287,
+      "sd": 0.0133,
+      "min": 4.42,
+      "max": 4.444,
+      "n": 3,
+      "values": [
+        4.422,
+        4.42,
+        4.444
+      ]
+    },
+    "pace240.off.systemCpuPct": {
+      "median": 6.49,
+      "mean": 6.7733,
+      "sd": 0.6808,
+      "min": 6.28,
+      "max": 7.55,
+      "n": 3,
+      "values": [
+        6.28,
+        6.49,
+        7.55
+      ]
+    },
+    "pace240.quality.bitrateMbps": {
+      "median": 149.99,
+      "mean": 150.1,
+      "sd": 0.2536,
+      "min": 149.92,
+      "max": 150.39,
+      "n": 3,
+      "values": [
+        149.92,
+        149.99,
+        150.39
+      ]
+    },
+    "pace240.quality.darkPsnrY": {
+      "median": 46.643,
+      "mean": 46.6553,
+      "sd": 0.0276,
+      "min": 46.636,
+      "max": 46.687,
+      "n": 3,
+      "values": [
+        46.643,
+        46.636,
+        46.687
+      ]
+    },
+    "pace240.quality.darkSsim": {
+      "median": 0.9795,
+      "mean": 0.9795,
+      "sd": 0.0001,
+      "min": 0.9794,
+      "max": 0.9797,
+      "n": 3,
+      "values": [
+        0.97947,
+        0.97943,
+        0.97967
+      ]
+    },
+    "pace240.quality.detailPsnrY": {
+      "median": 37.556,
+      "mean": 37.6123,
+      "sd": 0.1356,
+      "min": 37.514,
+      "max": 37.767,
+      "n": 3,
+      "values": [
+        37.556,
+        37.514,
+        37.767
+      ]
+    },
+    "pace240.quality.detailSsim": {
+      "median": 0.9802,
+      "mean": 0.9804,
+      "sd": 0.0006,
+      "min": 0.98,
+      "max": 0.9811,
+      "n": 3,
+      "values": [
+        0.98021,
+        0.97996,
+        0.98112
+      ]
+    },
+    "pace240.quality.grainPsnrY": {
+      "median": 37.675,
+      "mean": 37.6767,
+      "sd": 0.0057,
+      "min": 37.672,
+      "max": 37.683,
+      "n": 3,
+      "values": [
+        37.672,
+        37.683,
+        37.675
+      ]
+    },
+    "pace240.quality.grainSsim": {
+      "median": 0.9725,
+      "mean": 0.9725,
+      "sd": 0,
+      "min": 0.9725,
+      "max": 0.9726,
+      "n": 3,
+      "values": [
+        0.9725,
+        0.97255,
+        0.97249
+      ]
+    },
+    "pace240.quality.guessedFrames": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.quality.hudPsnrY": {
+      "median": 23.607,
+      "mean": 23.6003,
+      "sd": 0.0208,
+      "min": 23.577,
+      "max": 23.617,
+      "n": 3,
+      "values": [
+        23.577,
+        23.617,
+        23.607
+      ]
+    },
+    "pace240.quality.hudSsim": {
+      "median": 0.9712,
+      "mean": 0.9711,
+      "sd": 0.0002,
+      "min": 0.9709,
+      "max": 0.9712,
+      "n": 3,
+      "values": [
+        0.9709,
+        0.97117,
+        0.97117
+      ]
+    },
+    "pace240.quality.peakSecondMbps": {
+      "median": 159.87,
+      "mean": 160.2,
+      "sd": 3.8456,
+      "min": 156.53,
+      "max": 164.2,
+      "n": 3,
+      "values": [
+        156.53,
+        159.87,
+        164.2
+      ]
+    },
+    "pace240.quality.psnrY": {
+      "median": 34.71,
+      "mean": 34.7153,
+      "sd": 0.0254,
+      "min": 34.693,
+      "max": 34.743,
+      "n": 3,
+      "values": [
+        34.693,
+        34.71,
+        34.743
+      ]
+    },
+    "pace240.quality.ssim": {
+      "median": 0.9972,
+      "mean": 0.9972,
+      "sd": 0,
+      "min": 0.9972,
+      "max": 0.9972,
+      "n": 3,
+      "values": [
+        0.99722,
+        0.99723,
+        0.99724
+      ]
+    },
+    "pace240.quality.vmaf": {
+      "median": 99.24,
+      "mean": 99.2213,
+      "sd": 0.0748,
+      "min": 99.139,
+      "max": 99.285,
+      "n": 3,
+      "values": [
+        99.24,
+        99.285,
+        99.139
+      ]
+    },
+    "pace240.quality.vmafMin": {
+      "median": 89.849,
+      "mean": 89.673,
+      "sd": 0.6414,
+      "min": 88.962,
+      "max": 90.208,
+      "n": 3,
+      "values": [
+        89.849,
+        90.208,
+        88.962
+      ]
+    },
+    "pace240.quality.vmafP05": {
+      "median": 97.683,
+      "mean": 97.7647,
+      "sd": 0.1745,
+      "min": 97.646,
+      "max": 97.965,
+      "n": 3,
+      "values": [
+        97.646,
+        97.965,
+        97.683
+      ]
+    },
+    "pace240.recording.audioMinusVideoMs": {
+      "median": -0.33,
+      "mean": -0.33,
+      "sd": 0,
+      "min": -0.33,
+      "max": -0.33,
+      "n": 3,
+      "values": [
+        -0.33,
+        -0.33,
+        -0.33
+      ]
+    },
+    "pace240.recording.durationErrorMs": {
+      "median": -174.69,
+      "mean": -171.17,
+      "sd": 9.6065,
+      "min": -178.52,
+      "max": -160.3,
+      "n": 3,
+      "values": [
+        -178.52,
+        -174.69,
+        -160.3
+      ]
+    },
+    "pace240.recording.endGapMs": {
+      "median": 187.2,
+      "mean": 180.43,
+      "sd": 11.917,
+      "min": 166.67,
+      "max": 187.42,
+      "n": 3,
+      "values": [
+        187.42,
+        187.2,
+        166.67
+      ]
+    },
+    "pace240.recording.lagLastMs": {
+      "median": -10.25,
+      "mean": -10.2133,
+      "sd": 0.247,
+      "min": -10.44,
+      "max": -9.95,
+      "n": 3,
+      "values": [
+        -10.44,
+        -9.95,
+        -10.25
+      ]
+    },
+    "pace240.recording.lagMeanMs": {
+      "median": -10.14,
+      "mean": -11.12,
+      "sd": 1.7322,
+      "min": -13.12,
+      "max": -10.1,
+      "n": 3,
+      "values": [
+        -13.12,
+        -10.1,
+        -10.14
+      ]
+    },
+    "pace240.recording.playable": {
+      "median": 1,
+      "mean": 1,
+      "sd": 0,
+      "min": 1,
+      "max": 1,
+      "n": 3,
+      "values": [
+        1,
+        1,
+        1
+      ]
+    },
+    "pace240.recording.repeatPct": {
+      "median": 0,
+      "mean": 0.2587,
+      "sd": 0.448,
+      "min": 0,
+      "max": 0.776,
+      "n": 3,
+      "values": [
+        0,
+        0.776,
+        0
+      ]
+    },
+    "pace240.recording.startLatencyMs": {
+      "median": -4.06,
+      "mean": -4.0867,
+      "sd": 4.1001,
+      "min": -8.2,
+      "max": 0,
+      "n": 3,
+      "values": [
+        -8.2,
+        -4.06,
+        0
+      ]
+    },
+    "pace240.recording.uniqueFps": {
+      "median": 120.001,
+      "mean": 119.6767,
+      "sd": 0.5618,
+      "min": 119.028,
+      "max": 120.001,
+      "n": 3,
+      "values": [
+        120.001,
+        119.028,
+        120.001
+      ]
+    },
+    "pace240.replay.audioMinusVideoMs": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.replay.durationS": {
+      "median": 20.628,
+      "mean": 20.632,
+      "sd": 0.0154,
+      "min": 20.619,
+      "max": 20.649,
+      "n": 3,
+      "values": [
+        20.649,
+        20.619,
+        20.628
+      ]
+    },
+    "pace240.replay.playable": {
+      "median": 1,
+      "mean": 1,
+      "sd": 0,
+      "min": 1,
+      "max": 1,
+      "n": 3,
+      "values": [
+        1,
+        1,
+        1
+      ]
+    },
+    "pace240.replay.tailGapMs": {
+      "median": -287.47,
+      "mean": -286.2033,
+      "sd": 2.4852,
+      "min": -287.8,
+      "max": -283.34,
+      "n": 3,
+      "values": [
+        -287.8,
+        -287.47,
+        -283.34
+      ]
+    },
+    "pace240.smooth.backwards": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.smooth.cadenceMeanAbsMs": {
+      "median": 0.526,
+      "mean": 0.6837,
+      "sd": 0.4832,
+      "min": 0.299,
+      "max": 1.226,
+      "n": 3,
+      "values": [
+        0.526,
+        0.299,
+        1.226
+      ]
+    },
+    "pace240.smooth.cadenceP99AbsMs": {
+      "median": 8.334,
+      "mean": 8.2967,
+      "sd": 0.1252,
+      "min": 8.157,
+      "max": 8.399,
+      "n": 3,
+      "values": [
+        8.157,
+        8.334,
+        8.399
+      ]
+    },
+    "pace240.smooth.invalidMarkers": {
+      "median": 0,
+      "mean": 0,
+      "sd": 0,
+      "min": 0,
+      "max": 0,
+      "n": 3,
+      "values": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pace240.smooth.longestHoldMs": {
+      "median": 16.67,
+      "mean": 16.67,
+      "sd": 0,
+      "min": 16.67,
+      "max": 16.67,
+      "n": 3,
+      "values": [
+        16.67,
+        16.67,
+        16.67
+      ]
+    },
+    "pace240.smooth.onCadencePct": {
+      "median": 90.149,
+      "mean": 90.0467,
+      "sd": 7.336,
+      "min": 82.66,
+      "max": 97.331,
+      "n": 3,
+      "values": [
+        90.149,
+        97.331,
+        82.66
+      ]
+    },
+    "pace240.smooth.ptsIrregular": {
+      "median": 1,
+      "mean": 1.3333,
+      "sd": 0.5774,
+      "min": 1,
+      "max": 2,
+      "n": 3,
+      "values": [
+        1,
+        1,
+        2
+      ]
+    },
+    "pace240.smooth.repeatPct": {
+      "median": 1.334,
+      "mean": 2.3713,
+      "sd": 2.5299,
+      "min": 0.525,
+      "max": 5.255,
+      "n": 3,
+      "values": [
+        0.525,
+        1.334,
+        5.255
+      ]
+    },
+    "pace240.smooth.tsDriftMsPerMin": {
+      "median": -12.39,
+      "mean": -13.0717,
+      "sd": 7.3582,
+      "min": -20.747,
+      "max": -6.078,
+      "n": 3,
+      "values": [
+        -20.747,
+        -12.39,
+        -6.078
+      ]
+    },
+    "pace240.smooth.tsErrorP99Ms": {
+      "median": 5.769,
+      "mean": 6.038,
+      "sd": 0.525,
+      "min": 5.702,
+      "max": 6.643,
+      "n": 3,
+      "values": [
+        5.702,
+        5.769,
+        6.643
+      ]
+    },
+    "pace240.smooth.uniqueFps": {
+      "median": 118.375,
+      "mean": 117.1237,
+      "sd": 3.0481,
+      "min": 113.649,
+      "max": 119.347,
+      "n": 3,
+      "values": [
+        119.347,
+        118.375,
+        113.649
+      ]
+    },
+    "pace240.sync.clicks": {
+      "median": 21,
+      "mean": 21,
+      "sd": 0,
+      "min": 21,
+      "max": 21,
+      "n": 3,
+      "values": [
+        21,
+        21,
+        21
+      ]
+    },
+    "pace240.sync.lagDriftMsPerMin": {
+      "median": 12.34,
+      "mean": 12.0533,
+      "sd": 7.5541,
+      "min": 4.36,
+      "max": 19.46,
+      "n": 3,
+      "values": [
+        19.46,
+        12.34,
+        4.36
+      ]
+    },
+    "pace240.sync.lagLastMs": {
+      "median": -8.64,
+      "mean": -9.0833,
+      "sd": 1.1039,
+      "min": -10.34,
+      "max": -8.27,
+      "n": 3,
+      "values": [
+        -10.34,
+        -8.27,
+        -8.64
+      ]
+    },
+    "pace240.sync.lagMeanMs": {
+      "median": -12.12,
+      "mean": -11.89,
+      "sd": 1.816,
+      "min": -13.58,
+      "max": -9.97,
+      "n": 3,
+      "values": [
+        -13.58,
+        -9.97,
+        -12.12
+      ]
+    },
+    "pace240.sync.lagSdMs": {
+      "median": 1.96,
+      "mean": 1.98,
+      "sd": 0.5803,
+      "min": 1.41,
+      "max": 2.57,
+      "n": 3,
+      "values": [
+        2.57,
+        1.41,
+        1.96
+      ]
+    }
+  }
+}

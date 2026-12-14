@@ -1,0 +1,123 @@
+// BenchSource sample: logs CPU, RAM and each watched process's CPU time,
+// memory and share of the GPU's engines. The columns are read back by
+// bench/lib/measure.cjs (see PROCESS_COLUMNS there).
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+static partial class Program
+{
+    class Watched
+    {
+        public string Name;
+        public int Pid;
+        public Process Process;
+        public List<PerformanceCounter> Engines = new List<PerformanceCounter>();
+        public List<string> EngineTypes = new List<string>();
+    }
+
+    static long FileTime(Native.FILETIME t) { return ((long)t.High << 32) | t.Low; }
+
+    static void FindEngines(Watched w)
+    {
+        try
+        {
+            PerformanceCounterCategory category = new PerformanceCounterCategory("GPU Engine");
+            string prefix = "pid_" + w.Pid + "_";
+            foreach (string instance in category.GetInstanceNames())
+            {
+                if (!instance.StartsWith(prefix)) continue;
+                int at = instance.IndexOf("engtype_");
+                if (at < 0) continue;
+                PerformanceCounter counter = new PerformanceCounter("GPU Engine", "Utilization Percentage", instance, true);
+                counter.NextValue();
+                w.Engines.Add(counter);
+                w.EngineTypes.Add(instance.Substring(at + 8));
+            }
+        }
+        catch (Exception) { }
+    }
+
+    static int Sample(Dictionary<string, List<string>> options)
+    {
+        string outFile = Text(options, "out", null);
+        int interval = Number(options, "interval-ms", 1000);
+        int seconds = Number(options, "seconds", 600);
+        if (outFile == null) throw new BenchError("sample needs --out");
+        List<Watched> watched = new List<Watched>();
+        if (options.ContainsKey("pid"))
+        {
+            foreach (string spec in options["pid"])
+            {
+                string[] parts = spec.Split('=');
+                Watched w = new Watched();
+                w.Name = parts[0];
+                w.Pid = int.Parse(parts[1], Inv);
+                try { w.Process = Process.GetProcessById(w.Pid); } catch (ArgumentException) { throw new BenchError("No process " + w.Pid); }
+                FindEngines(w);
+                watched.Add(w);
+            }
+        }
+        using (StreamWriter file = new StreamWriter(outFile))
+        {
+            StringBuilder header = new StringBuilder("utcMs,systemCpuPct,availableMiB");
+            foreach (Watched w in watched)
+                header.Append(',').Append(w.Name).Append("CpuSec,").Append(w.Name).Append("WorkingMiB,").Append(w.Name).Append("PrivateMiB,")
+                    .Append(w.Name).Append("Gpu3dPct,").Append(w.Name).Append("GpuEncodePct,").Append(w.Name).Append("GpuCopyPct");
+            file.WriteLine(header);
+            Native.FILETIME idle, kernel, user;
+            Native.GetSystemTimes(out idle, out kernel, out user);
+            long lastIdle = FileTime(idle), lastTotal = FileTime(kernel) + FileTime(user);
+            Stopwatch clock = Stopwatch.StartNew();
+            int tick = 0;
+            while (clock.Elapsed.TotalSeconds < seconds)
+            {
+                tick++;
+                long due = (long)tick * interval - clock.ElapsedMilliseconds;
+                if (due > 0) Thread.Sleep((int)due);
+                Native.GetSystemTimes(out idle, out kernel, out user);
+                long nowIdle = FileTime(idle), nowTotal = FileTime(kernel) + FileTime(user);
+                double cpu = nowTotal == lastTotal ? 0 : 100.0 * (1 - (double)(nowIdle - lastIdle) / (nowTotal - lastTotal));
+                lastIdle = nowIdle; lastTotal = nowTotal;
+                Native.MEMORYSTATUSEX memory = new Native.MEMORYSTATUSEX();
+                memory.Length = (uint)Marshal.SizeOf(typeof(Native.MEMORYSTATUSEX));
+                Native.GlobalMemoryStatusEx(ref memory);
+                StringBuilder row = new StringBuilder();
+                row.Append(((DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds).ToString("F0", Inv)).Append(',')
+                    .Append(cpu.ToString("F2", Inv)).Append(',').Append((memory.AvailPhys / 1048576.0).ToString("F0", Inv));
+                bool gone = false;
+                foreach (Watched w in watched)
+                {
+                    w.Process.Refresh();
+                    if (w.Process.HasExited) { gone = true; break; }
+                    // Engines appear once the process first uses them.
+                    if (w.Engines.Count == 0 && tick % 5 == 1) FindEngines(w);
+                    double threeD = 0, encode = 0, copyEngine = 0;
+                    for (int i = 0; i < w.Engines.Count; i++)
+                    {
+                        float value;
+                        try { value = w.Engines[i].NextValue(); } catch (Exception) { continue; }
+                        if (w.EngineTypes[i] == "3D") threeD += value;
+                        else if (w.EngineTypes[i] == "VideoEncode") encode += value;
+                        else if (w.EngineTypes[i] == "Copy") copyEngine += value;
+                    }
+                    row.Append(',').Append(w.Process.TotalProcessorTime.TotalSeconds.ToString("F4", Inv))
+                        .Append(',').Append((w.Process.WorkingSet64 / 1048576.0).ToString("F1", Inv))
+                        .Append(',').Append((w.Process.PrivateMemorySize64 / 1048576.0).ToString("F1", Inv))
+                        .Append(',').Append(w.Engines.Count == 0 ? "" : threeD.ToString("F2", Inv))
+                        .Append(',').Append(w.Engines.Count == 0 ? "" : encode.ToString("F2", Inv))
+                        .Append(',').Append(w.Engines.Count == 0 ? "" : copyEngine.ToString("F2", Inv));
+                }
+                if (gone) break;
+                file.WriteLine(row);
+                file.Flush();
+            }
+        }
+        return 0;
+    }
+}
