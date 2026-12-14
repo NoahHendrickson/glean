@@ -338,8 +338,9 @@ trusted. Kept clips have the microphone on their second sound track.
 
 ## Limits worth knowing
 
-- Live runs so far are the standard suite with glean 0.4.3. Three things
-  are written and checked only offline: `--suite pace120`, `--recorder
+- Live runs so far are the standard suite, with glean 0.4.3, 0.4.5 and
+  builds of main after it. Three things are written and checked only
+  offline: `--suite pace120`, `--recorder
   nvidia`, and `--set` against a build that has rate-control settings.
   Expect the first run of each to need a look.
 - **The baseline is of glean 0.4.3, which holds a flat bit rate.** glean

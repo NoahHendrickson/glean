@@ -16,7 +16,7 @@ use std::sync::Arc;
 use glean::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, VideoParams};
 use glean::mux::aac::split_adts;
 use glean::mux::av1::split_temporal_units;
-use glean::mux::{Clip, Mp4Recorder, SampleConverter, write_mp4};
+use glean::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
 use glean::ring::ReplayRing;
 
 /// Pretend the stream was captured an arbitrary time after boot, like QPC.
@@ -142,7 +142,9 @@ fn bench_stream_through_ring_and_writers() {
         ring.push(p.clone());
     }
     let clip = ring.snapshot((REPLAY_SECONDS * HNS_PER_SECOND as f64) as i64);
-    write_mp4(std::fs::File::create(out.join("replay.mp4")).unwrap(), &Clip { video: &params, audio: &tracks, packets: &clip }).unwrap();
+    // The benchmark does not read the files' creation times.
+    let times = MovieTimes::at(std::time::UNIX_EPOCH);
+    write_mp4(std::fs::File::create(out.join("replay.mp4")).unwrap(), &Clip { video: &params, audio: &tracks, packets: &clip, times }).unwrap();
 
     // The recording: started and stopped while the stream runs. Stopped
     // like this, its sound ends `AUDIO_LAG` before its newest frame, and
@@ -153,7 +155,7 @@ fn bench_stream_through_ring_and_writers() {
     for p in &live[start..=stop] {
         recorder.push(p).unwrap();
     }
-    recorder.finish().unwrap();
+    recorder.finish(times).unwrap();
     let first_key = (RECORD_FROM..video.len()).find(|&i| video[i].keyframe).expect("a key frame after the recording starts");
 
     let _ = std::fs::remove_file(&obu);
