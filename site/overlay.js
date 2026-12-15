@@ -53,15 +53,23 @@
     return e.code === k.code && e.altKey === k.alt && e.ctrlKey === k.ctrl && e.shiftKey === k.shift && e.metaKey === k.meta;
   }
 
+  // Every key goes through here first, wherever the focus is. While the demo is open, a
+  // listening hotkey row takes the key, and the global hotkeys are suspended while the
+  // feedback form is open (panel.rs `sync_hotkeys`) or a text field has the focus: in a
+  // browser the same keys type (Option+O is "ø" on a Mac) or edit (Ctrl+A). Then the
+  // panel's own key, then the app's other global hotkeys.
   doc.addEventListener('keydown', (e) => {
-    if (!matches(e, pageKey)) return;
-    // While a hotkey row listens or the feedback form is open, the app suspends its
-    // global hotkeys, so the key goes to the panel instead (panel.rs `sync_hotkeys`).
-    if (demo && demo.isOpen() && demo.keysSuspended()) return;
-    e.preventDefault();
-    if (e.repeat) return;
-    toggle(doc.activeElement);
+    const open = demo && demo.isOpen();
+    if (open && demo.takesKey(e)) return;
+    if (matches(e, pageKey)) {
+      e.preventDefault();
+      if (!e.repeat) toggle(doc.activeElement);
+      return;
+    }
+    if (open) demo.hotkey(e);
   }, true);
+  // Print Screen only reports its release
+  doc.addEventListener('keyup', (e) => { if (demo && demo.isOpen()) demo.keyUp(e); }, true);
 
   // This script loads async, so the page may still be parsing when it runs
   function ready() {
@@ -1044,20 +1052,14 @@
       const note = h('div.rv-row-note.c-3', { role: 'status' });
       const box = h('div', { style: { display: 'flex', alignItems: 'center', minWidth: '0' } }, btn, reset, note);
       reset.style.marginLeft = '8px';
+      // The keys come from the page's own listener (`takesKey`), wherever the focus is.
+      // Safari leaves a clicked button unfocused, so focus it here: a click elsewhere then
+      // blurs it, which ends the listening as it does in other browsers.
       btn.addEventListener('click', () => {
         state.hotkeyError = null;
         state.capture = state.capture === field ? null : field;
+        if (state.capture) btn.focus({ preventScroll: true });
         refresh();
-      });
-      btn.addEventListener('keydown', (e) => {
-        if (state.capture !== field) return;
-        e.preventDefault();
-        e.stopPropagation();
-        captureKey(field, e);
-      });
-      btn.addEventListener('keyup', (e) => {
-        // Print Screen only reports its release
-        if (state.capture === field && e.code === 'PrintScreen') { e.preventDefault(); captureKey(field, e); }
       });
       btn.addEventListener('blur', () => { if (state.capture === field && !state.closing) { state.capture = null; refresh(); } });
       onUpdate(() => {
@@ -1723,7 +1725,7 @@
     // key; then an open list; then the form; Esc closes the panel last.
 
     root.addEventListener('keydown', (e) => {
-      if (state.capture) return; // the row has it
+      if (state.capture) return; // `takesKey` has it
       if (state.dropdown) return dropdownKey(e);
       if (e.key === 'Tab') return trapTab(e);
       if (e.key !== 'Escape') return;
@@ -1732,6 +1734,34 @@
       else if (state.lengthEdit != null) { state.lengthEdit = null; state.lengthError = null; panel.focus(); refresh(); }
       else close();
     });
+
+    // Keys the page's listener hands over first, wherever the focus is. A listening hotkey
+    // row takes every key (panel.rs `finish_capture`); the global hotkeys are suspended
+    // while the form is open or a text field has the focus.
+    function takesKey(e) {
+      if (state.capture) {
+        e.preventDefault();
+        e.stopPropagation();
+        captureKey(state.capture, e);
+        return true;
+      }
+      const a = doc.activeElement;
+      return state.form.open || (!!a && root.contains(a) && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA'));
+    }
+
+    function keyUp(e) {
+      if (state.capture && e.code === 'PrintScreen') { e.preventDefault(); captureKey(state.capture, e); }
+    }
+
+    // The app's other global hotkeys, with the keys as set now: Save clip and Start or
+    // stop recording. The app registers them without repeat (tray.rs `MOD_NOREPEAT`). A
+    // key the browser keeps for itself never gets here.
+    function hotkey(e) {
+      const act = matches(e, cfg.hotkeys.save) ? saveClip : matches(e, cfg.hotkeys.record) ? toggleRecording : null;
+      if (!act) return;
+      e.preventDefault();
+      if (!e.repeat) act();
+    }
 
     // Tab and Shift+Tab stay inside the panel, or inside the form while it is open
     function trapTab(e) {
@@ -1831,7 +1861,9 @@
       open: openDemo,
       close: closeDemo,
       isOpen: () => state.open,
-      keysSuspended: () => !!state.capture || state.form.open,
+      takesKey,
+      keyUp,
+      hotkey,
     };
   }
 
