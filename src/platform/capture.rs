@@ -61,7 +61,6 @@ pub struct Capture {
     buffers: Buffers,
     /// A frame held back so that one buffer is free, not two.
     spare: Option<Direct3D11CaptureFrame>,
-    refresh_hz: u32,
     /// Set by the item's `Closed` event.
     closed: Arc<AtomicBool>,
     /// The captured monitor's device name, e.g. `\\.\DISPLAY1`.
@@ -77,6 +76,8 @@ pub struct Frame {
     /// one of which this is (`Buffers`). Its `waited` is false here: the video
     /// loop sets it.
     pub drain: Drain,
+    /// Compositor time of the frame kept from this read.
+    pub composed: Option<i64>,
     /// The pool has room for the encoder to keep it.
     pub lendable: bool,
     // Keeps the pool buffer from being written again: until the copy is
@@ -174,16 +175,9 @@ impl Capture {
             kept,
             buffers: Buffers::Both,
             spare: None,
-            refresh_hz: refresh,
             closed,
             device: device_name(monitor),
         })
-    }
-
-    /// The monitor's refresh rate when capture started, in Hz, or 0 if
-    /// Windows didn't say.
-    pub fn refresh_hz(&self) -> u32 {
-        self.refresh_hz
     }
 
     /// How many frames the encoder may keep (`Capture::new`).
@@ -250,7 +244,8 @@ impl Capture {
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
-        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, drain, lendable: self.kept > 0, frame }))
+        let composed = if self.buffers == Buffers::Both { drain.newest } else { drain.oldest };
+        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, drain, composed, lendable: self.kept > 0, frame }))
     }
 }
 
@@ -269,7 +264,7 @@ pub fn device_name(monitor: HMONITOR) -> Option<String> {
 }
 
 /// The monitor's current refresh rate in Hz, or 0 if Windows doesn't say.
-/// For the log and `crate::read_phase`.
+/// For the log.
 fn refresh_hz(monitor: HMONITOR) -> u32 {
     display_mode(monitor).map_or(0, |(_, _, hz)| hz)
 }
