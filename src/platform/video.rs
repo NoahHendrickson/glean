@@ -34,8 +34,7 @@ use super::thumbs::Thumbnailer;
 use crate::config::Config;
 use crate::frame_wait::FrameWait;
 use crate::health::{Counter, Health};
-use crate::read_phase::ReadPhase;
-use crate::thrift::{Buffers, Thrift};
+use crate::thrift::Thrift;
 use crate::holds::{Drain, Feed, HoldTracker};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
 use crate::replay::ReplayBuffer;
@@ -337,7 +336,7 @@ impl Drop for Pacer {
     }
 }
 
-/// Reads the capture pool for the tick due to read it at `due`. If it finds
+/// Reads the capture pool for the tick scheduled at `tick`. If it finds
 /// nothing while something keeps video, the tick may wait for a frame
 /// (`FrameWait`): it looks again when the `Wait` says, and stops early when
 /// the pipeline is stopping, the monitor has gone, or the timer woke too far
@@ -348,8 +347,7 @@ impl Drop for Pacer {
 /// `crate::holds`. A wait cut short by stopping or a lost monitor is not
 /// counted as a wait.
 ///
-/// The budget: the wait's deadline is half a frame interval after `due`,
-/// itself at most a quarter of one after the tick (`crate::read_phase`),
+/// The budget: the wait's deadline is half a frame interval after the tick,
 /// and the rest of the tick (reading back and submitting to the encoder)
 /// takes under a millisecond; NVENC lock waits in the log stay under 0.5 ms.
 /// A frame submitted after a wait gives the encoder that much less before it
@@ -361,14 +359,14 @@ fn read_pool(
     pacer: &Pacer,
     shared: &Shared,
     frame_wait: &mut FrameWait,
-    due: i64,
+    tick: i64,
 ) -> Result<(Option<Frame>, i64, Drain)> {
     let mut latest = capture.take()?;
     let mut read_at = now_hns();
     // `active` takes the ring's lock, and only a tick that found nothing
     // asks. The wait is judged from the time after that, so a lock held for
     // long leaves less of it, or none.
-    let wait = if latest.is_none() && shared.active() { frame_wait.start(due, now_hns()) } else { None };
+    let wait = if latest.is_none() && shared.active() { frame_wait.start(tick, now_hns()) } else { None };
     let mut waited = wait.is_some();
     if let Some(wait) = wait {
         while latest.is_none()
@@ -447,13 +445,11 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
     // ends the tracker's run.
     let mut holds = Feed::new(&shared.holds);
     let mut frame_wait = FrameWait::new(fps);
-    let mut read_phase = ReadPhase::new(capture.refresh_hz(), fps);
     let mut thrift = Thrift::new(fps);
     let mut recovery = Recovery::default();
 
     while !shared.stop.load(Ordering::Relaxed) {
-        let due = next_tick + read_phase.offset();
-        pacer.sleep_until(due);
+        pacer.sleep_until(next_tick);
         let tick = next_tick;
         next_tick += frame;
         let health = &shared.health;
@@ -490,16 +486,12 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
             }
         }
 
-        // `read_at` and `drain` are diagnostics only, for `crate::holds`, fed
-        // below once `prepare_input` has decided whether anything is kept.
-        let (latest, read_at, drain) = read_pool(&mut capture, &pacer, shared, &mut frame_wait, due)?;
+        let (latest, read_at, drain) = read_pool(&mut capture, &pacer, shared, &mut frame_wait, tick)?;
         // Only while the encoder keeps frames, and something keeps video:
         // a tick that waited found nothing at first. Before this tick's frame
         // is encoded, so a stutter has both buffers free from here on.
-        let buffers = thrift.record(if drain.waited { 0 } else { drain.frames });
-        let buffers = if sink.lending && shared.active() { buffers } else { Buffers::Both };
-        capture.leave_free(buffers);
-        read_phase.record(drain.oldest, buffers != Buffers::Both);
+        let frames = if sink.lending && shared.active() && !drain.waited { drain.frames } else { 0 };
+        capture.leave_free(thrift.record(frames, latest.as_ref().and_then(|f| f.composed)));
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;
@@ -571,7 +563,6 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
                 Err(e) if kept > 0 => sink.stop_lending(&e),
                 Err(e) => return Err(e),
             }
-            read_phase = ReadPhase::new(capture.refresh_hz(), fps);
             thrift = Thrift::new(fps);
             recovery.reset();
         }
