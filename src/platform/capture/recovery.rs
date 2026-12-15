@@ -216,10 +216,10 @@ mod tests {
 
     #[test]
     #[ignore = "shows a small flashing window on the Windows PC it runs on and captures the screen"]
-    fn hardware_a_picture_that_stops_is_captured_with_one_buffer_free() -> Result<()> {
+    fn hardware_a_picture_that_stops_is_captured_whatever_is_left_free() -> Result<()> {
         let (device, context) = crate::platform::video::create_device()?;
         let mut lost = Vec::new();
-        for buffers in [Buffers::Both, Buffers::One] {
+        for buffers in [Buffers::Both, Buffers::One, Buffers::Check] {
             let mut capture = Capture::new(&device, monitor(0), 5)?;
             let mut recovery = Recovery::default();
             let mut green = Vec::new();
@@ -250,7 +250,7 @@ mod tests {
                     }
                 }
                 let stopped = window.join().unwrap()?;
-                assert!(buffers == Buffers::Both || held > 10, "one buffer was free for only {held} reads");
+                assert!(buffers != Buffers::One || held > 10, "one buffer was free for only {held} reads");
                 if let Some((seen, helper)) = first {
                     let delay = seen.duration_since(stopped);
                     green.push(delay);
@@ -271,7 +271,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(lost, [0, 0]);
+        assert_eq!(lost, [0, 0, 0]);
         Ok(())
     }
 

@@ -168,10 +168,13 @@ mod tests {
             let found = &self.arrivals[self.next..][..came.min(free)];
             self.next += came;
             self.spare |= self.buffers != Buffers::Both && found.len() > 1;
+            let oldest = found.first().map(|a| a.composed);
+            let newest = found.last().map(|a| a.composed);
             Drain {
                 frames: found.len() as u32,
-                oldest: found.first().map(|a| a.composed),
-                newest: found.last().map(|a| a.composed),
+                oldest,
+                newest,
+                encoded: if self.buffers == Buffers::Both { newest } else { oldest },
                 one_buffer: free == 1,
                 ..Drain::NONE
             }
@@ -216,8 +219,7 @@ mod tests {
                 }
                 drain.waited = true;
             }
-            let Drain { frames, waited, one_buffer, .. } = drain;
-            let composed = pool.buffers.composed(drain);
+            let Drain { frames, waited, one_buffer, encoded: composed, .. } = drain;
             fw.record(frames, waited, one_buffer);
             thrifty_ticks += usize::from(one_buffer);
             if lending {

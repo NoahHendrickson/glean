@@ -243,6 +243,7 @@ impl Capture {
             }
             drain.frames += 1;
             if taken.is_none() || self.buffers == Buffers::Both {
+                drain.encoded = drain.newest;
                 taken = Some(frame);
             } else if self.spare.is_none() {
                 self.spare = Some(frame);

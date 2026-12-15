@@ -1,6 +1,7 @@
 //! A game can stop on a picture Windows had no room to deliver. With one
 //! buffer free the pool kept the first picture between reads, and if there
-//! was a second and the screen stays still, it never comes again.
+//! was a second and the screen stays still, it never comes again. The same
+//! goes for a tick that finds two and encodes the first (`crate::thrift`).
 //!
 //! After two empty ticks ask a fresh capture for the screen as it is. The
 //! first frame from the main pool, even on the tick the answer comes, makes
@@ -12,7 +13,8 @@ use crate::holds::Drain;
 pub enum Still {
     #[default]
     Idle,
-    OneBuffer,
+    /// There may be a newer picture than the one encoded.
+    Behind,
     FirstEmpty,
     Asked,
 }
@@ -22,10 +24,11 @@ impl Still {
     /// a late frame. An old request must finish before another can start.
     pub fn record(&mut self, drain: Drain, busy: bool) -> bool {
         if drain.frames > 0 {
-            *self = if drain.one_buffer { Self::OneBuffer } else { Self::Idle };
+            let behind = drain.one_buffer || drain.encoded != drain.newest;
+            *self = if behind { Self::Behind } else { Self::Idle };
         } else {
             match self {
-                Self::OneBuffer => *self = Self::FirstEmpty,
+                Self::Behind => *self = Self::FirstEmpty,
                 Self::FirstEmpty if !busy => {
                     *self = Self::Asked;
                     return true;
@@ -54,15 +57,19 @@ mod tests {
 
     const ONE: Drain = Drain { frames: 1, one_buffer: true, ..Drain::NONE };
     const BOTH: Drain = Drain { frames: 1, ..Drain::NONE };
+    /// Found two and encoded the first, then the newest.
+    const FIRST: Drain = Drain { frames: 2, oldest: Some(1), newest: Some(2), encoded: Some(1), ..Drain::NONE };
+    const NEWEST: Drain = Drain { encoded: Some(2), ..FIRST };
 
     #[test]
-    fn asks_once_after_two_empty_ticks_and_only_after_one_buffer() {
-        for last in [Drain::NONE, BOTH, ONE] {
+    fn asks_once_after_two_empty_ticks_and_only_if_a_picture_may_be_missing() {
+        for last in [Drain::NONE, BOTH, NEWEST, ONE, FIRST] {
+            let missing = last == ONE || last == FIRST;
             let mut still = Still::default();
             assert!(!still.record(last, false));
             assert!(!still.record(Drain::NONE, false));
-            assert_eq!(still.record(Drain::NONE, false), last == ONE);
-            assert_eq!(still.finish(), last == ONE);
+            assert_eq!(still.record(Drain::NONE, false), missing);
+            assert_eq!(still.finish(), missing);
             for _ in 0..600 {
                 assert!(!still.record(Drain::NONE, false));
             }

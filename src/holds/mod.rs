@@ -82,10 +82,11 @@ pub struct Drain {
     pub frames: u32,
     /// Compositor time of the oldest frame taken, if Windows gave it.
     pub oldest: Option<i64>,
-    /// Compositor time of the newest frame taken: the one encoded, but for
-    /// the tick every quarter second that checks whether the pool still needs
-    /// only one buffer free and encodes the oldest (`crate::thrift`).
+    /// Compositor time of the newest frame taken.
     pub newest: Option<i64>,
+    /// Compositor time of the frame encoded: the newest, but for a tick that
+    /// finds two while `crate::thrift` wants the first.
+    pub encoded: Option<i64>,
     /// The tick found nothing at first and waited for a frame
     /// (`crate::frame_wait`); `frames` is what it had in the end. Set by the
     /// video loop, never by `Capture::latest`.
@@ -97,7 +98,7 @@ pub struct Drain {
 }
 
 impl Drain {
-    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None, waited: false, one_buffer: false };
+    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None, encoded: None, waited: false, one_buffer: false };
 }
 
 /// One hold during busy picture.
@@ -259,7 +260,7 @@ impl HoldTracker {
             thrown: drain.frames.saturating_sub(1),
             waited: drain.waited,
             waited_got: drain.waited && new,
-            age_bucket: if new && busy { drain.newest.map(|t| age_bucket(read_at - t)) } else { None },
+            age_bucket: if new && busy { drain.encoded.map(|t| age_bucket(read_at - t)) } else { None },
         };
         self.totals.ticks.add(&facts);
         self.slot(tick).ticks.add(&facts);

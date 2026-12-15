@@ -54,14 +54,6 @@ pub enum Buffers {
     Check,
 }
 
-impl Buffers {
-    /// When the frame taken was composed. A check still takes the first
-    /// frame so the picture keeps its pace.
-    pub(crate) fn composed(self, drain: Drain) -> Option<i64> {
-        if self == Self::Both { drain.newest } else { drain.oldest }
-    }
-}
-
 /// Decides how many buffers stay free. See the module docs.
 pub struct Thrift {
     window: BusyWindow,
@@ -104,11 +96,10 @@ impl Thrift {
     /// because a tick that waited found nothing at first.
     pub fn record(&mut self, drain: Drain, enabled: bool) -> Buffers {
         let frames = if enabled && !drain.waited { drain.frames } else { 0 };
-        let composed = self.buffers.composed(drain);
-        let last = std::mem::replace(&mut self.last, composed);
+        let last = std::mem::replace(&mut self.last, drain.encoded);
         // A tenth of a frame ignores ordinary jitter but catches a step off
         // by one refresh even at 480 Hz and 60 fps.
-        let uneven = last.zip(composed).is_some_and(|(a, b)| {
+        let uneven = last.zip(drain.encoded).is_some_and(|(a, b)| {
             b.saturating_sub(a).abs_diff(self.frame) > self.frame as u64 / 10
         });
         let ticks = self.window.ticks();
@@ -183,7 +174,7 @@ mod tests {
     const FPS: u32 = 120;
 
     fn drain(frames: u32, composed: Option<i64>) -> Drain {
-        Drain { frames, oldest: composed, newest: composed, ..Drain::NONE }
+        Drain { frames, oldest: composed, newest: composed, encoded: composed, ..Drain::NONE }
     }
 
     /// The ticks until one free buffer is enough, if it gets there in ten

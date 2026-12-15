@@ -203,7 +203,6 @@ struct Slot {
 /// A captured texture the encoder reads where it is.
 struct Lent {
     texture: ID3D11Texture2D,
-    registered: NV_ENC_REGISTERED_PTR,
     /// Keeps Windows from writing to the texture again.
     _buffer: IUnknown,
 }
@@ -560,6 +559,16 @@ impl Encoder {
         Ok(reg.registeredResource)
     }
 
+    fn map(&self, registered: NV_ENC_REGISTERED_PTR) -> Result<NV_ENC_INPUT_PTR> {
+        let mut map = NV_ENC_MAP_INPUT_RESOURCE {
+            version: MAP_INPUT_RESOURCE_VER,
+            registeredResource: registered,
+            ..unsafe { std::mem::zeroed() }
+        };
+        check(call!(self.nvEncMapInputResource(self.session, &mut map)), "map input")?;
+        Ok(map.mappedResource)
+    }
+
     /// How many captured textures `lend` keeps between ticks, or 0 if this
     /// encoder should be given copies: only the fast path takes them, where
     /// each frame is read back a fixed number of ticks later. With B-frames
@@ -570,7 +579,9 @@ impl Encoder {
 
     /// Has the next `encode` read `texture`, a captured picture of the
     /// encoder's size, where it is. `buffer` is kept until that frame's
-    /// output was read and it is no longer the last picture.
+    /// output was read and it is no longer the last picture. It is mapped
+    /// here, not in `encode`, so that a picture the encoder refuses can
+    /// still be copied.
     pub fn lend(&mut self, texture: &ID3D11Texture2D, buffer: IUnknown) -> Result<()> {
         let index = self.queue.input().context("encoder input pool exhausted")?;
         let registered = match self.captured.iter().find(|(known, _)| known == texture) {
@@ -581,7 +592,8 @@ impl Encoder {
                 registered
             }
         };
-        self.slots[index].lent = Some(Lent { texture: texture.clone(), registered, _buffer: buffer });
+        self.slots[index].mapped = self.map(registered)?;
+        self.slots[index].lent = Some(Lent { texture: texture.clone(), _buffer: buffer });
         Ok(())
     }
 
@@ -616,21 +628,17 @@ impl Encoder {
     /// Encode the texture returned by `next_input` with timestamp `pts` (HNS).
     pub fn encode(&mut self, pts: i64) -> Result<()> {
         let i = self.queue.next;
-        let mut map = NV_ENC_MAP_INPUT_RESOURCE {
-            version: MAP_INPUT_RESOURCE_VER,
-            registeredResource: self.slots[i].lent.as_ref().map_or(self.slots[i].registered, |lent| lent.registered),
-            ..unsafe { std::mem::zeroed() }
-        };
-        check(call!(self.nvEncMapInputResource(self.session, &mut map)), "map input")?;
-        self.slots[i].mapped = map.mappedResource;
+        if self.slots[i].mapped.is_null() {
+            self.slots[i].mapped = self.map(self.slots[i].registered)?;
+        }
 
         let mut pic = NV_ENC_PIC_PARAMS {
             version: PIC_PARAMS_VER,
             inputWidth: self.settings.width,
             inputHeight: self.settings.height,
-            inputBuffer: map.mappedResource,
+            inputBuffer: self.slots[i].mapped,
             outputBitstream: self.slots[i].bitstream,
-            bufferFmt: map.mappedBufferFmt,
+            bufferFmt: NV_ENC_BUFFER_FORMAT_ARGB,
             pictureStruct: NV_ENC_PIC_STRUCT_FRAME,
             inputTimeStamp: pts as u64,
             encodePicFlags: if std::mem::take(&mut self.force_idr) { NV_ENC_PIC_FLAG_FORCEIDR as u32 } else { 0 },
