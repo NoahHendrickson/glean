@@ -187,7 +187,9 @@ body {
 /* The overlay demo's hint (overlay.js): a quiet line hung under the download links, out
    of the column's height so the frame's own pieces stay on its middle line. The key is
    drawn as the overlay draws its key caps (view.rs KEY_*: 22 tall for 12px text, 7 each
-   side, 4 corners, the raised face). Without JavaScript there is no demo and no hint. */
+   side, 4 corners, the raised face). Without JavaScript there is no demo and no hint.
+   With it, the hint keeps its place but shows only once overlay.js has run (it adds
+   .rv-ready), so it is never there doing nothing. */
 .try { display: none; }
 
 .js .try {
@@ -207,7 +209,10 @@ body {
   cursor: pointer;
   transition: color .2s ease;
   -webkit-tap-highlight-color: transparent;
+  visibility: hidden;
 }
+
+.rv-ready .try { visibility: visible; }
 
 .try kbd {
   display: inline-block;

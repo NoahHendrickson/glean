@@ -8,8 +8,8 @@
 // data (SECTIONS below), so a row is added or changed in one place.
 //
 // Loading: this script only listens for the key and the hint until the demo is first
-// wanted. overlay.css is fetched when the page is idle, and the panel is built the first
-// time it opens.
+// wanted, and the hint shows only once it has run. overlay.css is fetched when the page
+// is idle, and the panel is built the first time it opens.
 
 (function () {
   'use strict';
@@ -77,34 +77,50 @@
     if (hint) {
       hint.addEventListener('click', () => open(hint));
       // Fetch the stylesheet as soon as someone shows interest
-      hint.addEventListener('pointerenter', loadStyles, { once: true });
-      hint.addEventListener('focus', loadStyles, { once: true });
+      hint.addEventListener('pointerenter', preload, { once: true });
+      hint.addEventListener('focus', preload, { once: true });
     }
-    if (wantsDemo()) open(null);
+    // The hint has kept its place until now (style.css); it shows once it does something
+    html.classList.add('rv-ready');
+    if (wantsDemo()) open(doc.activeElement);
   }
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', ready);
   else ready();
 
+  // #overlay opens the demo, and leaving it (Back) closes it again. Focus goes back to
+  // what had it, as when the key opens it.
   function wantsDemo() { return location.hash === '#overlay'; }
-  window.addEventListener('hashchange', () => { if (wantsDemo()) open(null); });
+  window.addEventListener('hashchange', (e) => {
+    if (wantsDemo()) open(doc.activeElement);
+    else if (demo && demo.isOpen() && new URL(e.oldURL).hash === '#overlay') demo.close();
+  });
 
   // Fetch overlay.css once the page has finished loading and is idle
   window.addEventListener('load', () => {
     const later = window.requestIdleCallback || ((f) => setTimeout(f, 1200));
-    later(loadStyles);
+    later(preload);
   });
 
+  // Settles when overlay.css has loaded. A failed load is forgotten, so the demo stays
+  // shut (unstyled, it would open below the page and leave it inert) and the next try
+  // fetches it again.
   function loadStyles() {
     if (styles) return styles;
-    styles = new Promise((resolve) => {
+    styles = new Promise((resolve, reject) => {
       const link = doc.createElement('link');
       link.rel = 'stylesheet';
       link.href = 'overlay.css';
-      link.onload = link.onerror = () => resolve();
+      link.onload = () => resolve();
+      link.onerror = () => {
+        link.remove();
+        styles = null;
+        reject(new Error('overlay.css did not load'));
+      };
       doc.head.appendChild(link);
     });
     return styles;
   }
+  function preload() { loadStyles().catch(() => {}); }
 
   function toggle(from) {
     if (demo && demo.isOpen()) demo.close();

@@ -23,7 +23,7 @@
     // CSS math; this covers browsers that do not accept it inside zoom.
     (function () {
       var root = document.documentElement;
-      // The overlay demo's hint shows only when JavaScript runs
+      // The overlay demo's hint keeps its place when JavaScript runs; overlay.js shows it
       root.classList.add('js');
       function fit() {
         var w = root.clientWidth, h = window.innerHeight;
