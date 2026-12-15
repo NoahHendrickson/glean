@@ -220,8 +220,9 @@ body {
   border-radius: 2px;
 }
 
-/* The overlay demo's hint (overlay.js): a quiet line hung under the download links, out
-   of the column's height so the frame's own pieces stay on its middle line. The key is
+/* The overlay demo's hint (overlay.js): a line hung under the download links, out of the
+   column's height so the frame's own pieces stay on its middle line. Cream like the line
+   above it: on the graded ground anything fainter is hard to read. The key is
    drawn as the overlay draws its key caps (view.rs KEY_*: 22 tall for 12px text, 7 each
    side, 4 corners, the raised face). Without JavaScript there is no demo and no hint.
    With it, the hint keeps its place but shows only once overlay.js has run (it adds
@@ -239,11 +240,10 @@ body {
   border: 0;
   border-radius: 6px;
   background: none;
-  color: #eeddbe99;
+  color: var(--cream);
   font: 400 clamp(20px, calc(13px / var(--e) / var(--g)), 28px)/1.35 var(--sans);
   text-align: left;
   cursor: pointer;
-  transition: color .2s ease;
   -webkit-tap-highlight-color: transparent;
   visibility: hidden;
 }
@@ -265,10 +265,6 @@ body {
 }
 
 .try-touch { display: none; }
-
-@media (hover: hover) {
-  .try:hover { color: var(--cream); }
-}
 
 .try:focus-visible {
   outline: 3px solid var(--cream);
