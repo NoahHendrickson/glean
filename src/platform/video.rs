@@ -32,9 +32,10 @@ use super::clock::now_hns;
 use super::nvenc::{EncodedPacket, Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
 use crate::config::Config;
-use crate::frame_wait::{FrameWait, Took};
+use crate::frame_wait::FrameWait;
 use crate::health::{Counter, Health};
 use crate::read_phase::ReadPhase;
+use crate::thrift::Thrift;
 use crate::holds::{Drain, Feed, HoldTracker};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
 use crate::replay::ReplayBuffer;
@@ -73,6 +74,9 @@ pub struct Shared {
     pub health: Health,
     /// Why ticks found no new frame: diagnostics only (`crate::holds`).
     holds: Mutex<HoldTracker>,
+    /// Whether the encoder may read captured frames where they are: not any
+    /// more once that failed, however often the pipeline restarts.
+    may_lend: AtomicBool,
 }
 
 impl Shared {
@@ -87,6 +91,7 @@ impl Shared {
             thumbnail: Mutex::new(None),
             health: Health::default(),
             holds: Mutex::new(HoldTracker::new(fps)),
+            may_lend: AtomicBool::new(true),
         }
     }
 
@@ -384,8 +389,7 @@ fn read_pool(
         }
     }
     let drain = Drain { waited, ..latest.as_ref().map_or(Drain::NONE, |f| f.drain) };
-    let only = drain.newest.filter(|_| drain.one_buffer);
-    frame_wait.record(Took { frames: drain.frames, waited, read_at, only });
+    frame_wait.record(drain.frames, waited, drain.one_buffer);
     Ok((latest, read_at, drain))
 }
 
@@ -401,12 +405,9 @@ pub fn run(cfg: Config, shared: Arc<Shared>, max_mbps: u32) {
     // Restart the whole pipeline on any failure (device lost, driver update,
     // monitor unplugged or powered off), with a short backoff.
     let mut failures = 0u32;
-    // Whether the encoder may read captured frames where they are. Not again
-    // once that failed: the next pipeline copies them.
-    let mut may_lend = true;
     while !shared.stop.load(Ordering::Relaxed) {
         let started = std::time::Instant::now();
-        let Err(e) = run_once(&cfg, &shared, max_mbps, &mut may_lend) else { continue };
+        let Err(e) = run_once(&cfg, &shared, max_mbps) else { continue };
         let error = format!("{e:#}");
         shared.health.bump(Counter::PipelineRestarts);
         shared.health.set_capture_error(Some(error.clone()));
@@ -428,9 +429,9 @@ pub fn run(cfg: Config, shared: Arc<Shared>, max_mbps: u32) {
     }
 }
 
-fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32, may_lend: &mut bool) -> Result<()> {
+fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
     let (device, context) = create_device()?;
-    let mut capture = Capture::new(&device, monitor(cfg.video.monitor))?;
+    let mut capture = Capture::new(&device, monitor(cfg.video.monitor), 0)?;
     let pacer = Pacer::new()?;
     let fps = cfg.video.fps;
     let frame = HNS_PER_SECOND / fps as i64;
@@ -446,8 +447,8 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32, may_lend: &mut bool) -
     // ends the tracker's run.
     let mut holds = Feed::new(&shared.holds);
     let mut frame_wait = FrameWait::new(fps);
-    // Reads on schedule until the capture pool is down to one free buffer.
-    let mut read_phase = ReadPhase::new(0, fps);
+    let mut read_phase = ReadPhase::new(capture.refresh_hz(), fps);
+    let mut thrift = Thrift::new(fps);
 
     while !shared.stop.load(Ordering::Relaxed) {
         let due = next_tick + read_phase.offset();
@@ -491,8 +492,14 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32, may_lend: &mut bool) -
         // `read_at` and `drain` are diagnostics only, for `crate::holds`, fed
         // below once `prepare_input` has decided whether anything is kept.
         let (latest, read_at, drain) = read_pool(&mut capture, &pacer, shared, &mut frame_wait, due)?;
+        // Only while the encoder keeps frames, and something keeps video:
+        // a tick that waited found nothing at first. Before this tick's frame
+        // is encoded, so a stutter has both buffers free from here on.
+        let one_free = thrift.record(if drain.waited { 0 } else { drain.frames });
+        let one_free = one_free && sink.lending && shared.active();
+        capture.hold_spare(one_free);
         if let Some(composed) = drain.newest {
-            read_phase.record(tick, composed);
+            read_phase.record(tick, composed, one_free);
         }
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
@@ -500,7 +507,6 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32, may_lend: &mut bool) -
             health.set_capture_error(None);
         }
         thumbs.poll(&context);
-        let mut resize_pool = false;
         if let Some(f) = &latest {
             let needs_new = encoder.as_ref().is_none_or(|e| e.size() != (f.width & !1, f.height & !1));
             if needs_new {
@@ -535,22 +541,32 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32, may_lend: &mut bool) -
                 );
                 health.bump(Counter::EncoderStarts);
                 // An odd-sized screen is cropped, which takes a copy.
-                sink.lending = *may_lend && enc.size() == (f.width, f.height) && enc.keeps() > 0;
-                resize_pool = true;
+                sink.lending = shared.may_lend.load(Ordering::Relaxed) && enc.size() == (f.width, f.height) && enc.keeps() > 0;
                 encoder = Some(enc);
             }
         }
         let Some(enc) = encoder.as_mut() else { continue };
         // Whether anything keeps video (the buffer, or a recording).
         let active = shared.active();
-        let was_lending = sink.lending;
         let prepared = match sink.prepare_input(enc, &context, latest, active) {
             Ok(prepared) => prepared,
-            Err(e) => return Err(sink.stop_lending(&device, may_lend, e)),
+            Err(e) => return Err(sink.stop_lending_after(&device, e)),
         };
-        if resize_pool || was_lending != sink.lending {
-            capture.lend(if sink.lending { enc.keeps() } else { 0 }, fps)?;
-            read_phase = ReadPhase::new(if capture.one_free() { capture.refresh_hz() } else { 0 }, fps);
+        // The pool's size has to fit what the encoder keeps. Capture starts
+        // over for that rather than resizing its pool: a new capture hands
+        // over the screen as it is at once, where a resized pool drops what
+        // waits in it and a still screen sends nothing more.
+        let kept = if sink.lending { enc.keeps() } else { 0 };
+        if capture.kept() != kept {
+            match Capture::new(&device, monitor(cfg.video.monitor), kept) {
+                Ok(new) => capture = new,
+                // No room for it (graphics memory): go on with the capture
+                // there is, which is sized for copies.
+                Err(e) if kept > 0 => sink.stop_lending(&e),
+                Err(e) => return Err(e),
+            }
+            read_phase = ReadPhase::new(capture.refresh_hz(), fps);
+            thrift = Thrift::new(fps);
         }
         // Ticks while nothing is kept (buffer paused, no recording) are left
         // out; the gap they leave starts a new run.
@@ -564,7 +580,7 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32, may_lend: &mut bool) -
             thumbs.request(&device, &context, enc.prepared_input()?, path);
         }
         if let Err(e) = sink.submit(enc, tick) {
-            return Err(sink.stop_lending(&device, may_lend, e));
+            return Err(sink.stop_lending_after(&device, e));
         }
     }
     if let Some(mut enc) = encoder {
@@ -670,20 +686,24 @@ impl<'shared> VideoSink<'shared> {
         match f.buffer().and_then(|buffer| enc.lend(&f.texture, buffer)) {
             Ok(()) => true,
             Err(e) => {
-                log::warn!("the encoder can't read captured frames in place ({e:#}); copying them");
-                self.lending = false;
+                self.stop_lending(&e);
                 false
             }
         }
     }
 
-    /// After `error` ended the pipeline: if captured frames were lent to the
-    /// encoder and the GPU is still there, that may be why, so the next
-    /// pipeline copies them.
-    fn stop_lending(&self, device: &ID3D11Device, may_lend: &mut bool, error: anyhow::Error) -> anyhow::Error {
-        if self.lending && *may_lend && unsafe { device.GetDeviceRemovedReason() }.is_ok() {
-            log::warn!("copying captured frames from now on, in case reading them in place was the problem");
-            *may_lend = false;
+    /// Frames are copied from now on, by this pipeline and any after it.
+    fn stop_lending(&mut self, error: &anyhow::Error) {
+        log::warn!("captured frames can't be encoded in place ({error:#}); copying them from now on");
+        self.lending = false;
+        self.shared.may_lend.store(false, Ordering::Relaxed);
+    }
+
+    /// `error` is about to end the pipeline. If captured frames were lent to
+    /// the encoder and the GPU is still there, that may be why.
+    fn stop_lending_after(&mut self, device: &ID3D11Device, error: anyhow::Error) -> anyhow::Error {
+        if self.lending && unsafe { device.GetDeviceRemovedReason() }.is_ok() {
+            self.stop_lending(&error);
         }
         error
     }

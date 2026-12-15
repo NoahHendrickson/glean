@@ -37,13 +37,12 @@
 //! tick took only that one frame (its own was never captured), the cause is
 //! unclear, and the hold is counted as such.
 //!
-//! While the encoder reads captured frames where they are, on a monitor at
-//! twice the recording rate or more, the pool has one buffer free between
-//! ticks (`platform::capture`). A tick then takes one frame at most, the first
+//! While a game runs fast and steady the pool may have one buffer free between
+//! ticks (`crate::thrift`). A tick then takes one frame at most, the first
 //! composed after the last read, so none is thrown away, its age is nearer a
-//! frame interval, and a capture gap reads up to a refresh longer. There a
-//! tick that reads half a frame late frees the buffer late, and the hold
-//! after it is the video loop's.
+//! frame interval, and the capture gap of a hold that follows reads longer by
+//! as much. There a tick that reads half a frame late frees the buffer late,
+//! and the hold after it is the video loop's.
 //!
 //! Compositor times are `Direct3D11CaptureFrame::SystemRelativeTime`, QPC in
 //! 100 ns units, the same clock as the tick (`platform::clock::now_hns`).

@@ -40,6 +40,12 @@ impl BusyWindow {
         self.filled = (self.filled + 1).min(self.taken.len());
     }
 
+    /// Adds a tick that took a frame when how many came can't be seen: as
+    /// many as the tick a window ago, so the window's count stands.
+    pub fn push_same(&mut self) {
+        self.push(u32::from(self.taken[self.pos]).max(1));
+    }
+
     /// The window is full and 85% or more of its ticks took a frame.
     pub fn busy(&self) -> bool {
         self.filled == self.taken.len() && self.new_ticks as usize * 100 >= self.taken.len() * 85

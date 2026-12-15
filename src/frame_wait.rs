@@ -20,10 +20,9 @@
 //! it still reads the pool, and one later than that does not (`Wait`).
 //!
 //! Only when it can pay off: the last second's ticks were busy (`busy`) and
-//! took at least as many frames as there were ticks. While the pool has only
-//! one buffer free between ticks (`platform::capture`), a tick takes one frame
-//! at most however fast they come, so there the rate is judged from how soon
-//! after a read the next frame was composed (`FrameWait::supply`). A still desktop, a
+//! took at least as many frames as there were ticks. (While the capture pool
+//! has one buffer free, `crate::thrift`, a tick can't see how many came; the
+//! count from before stands until a tick finds nothing.) A still desktop, a
 //! 60 fps video recorded at 120, and a game slower than the recording (whose
 //! repeats no wait can remove) do not wait once that second has passed. When
 //! the picture stops, the first two ticks wait in vain, then ticks stop
@@ -44,42 +43,14 @@ const POLL: i64 = HNS_PER_SECOND / 2000;
 /// empty tick in a row means the picture stopped.
 const MAX_VAIN: u8 = 2;
 
-/// How many frames a second `FrameWait::supply` must show, as a share of the
-/// ticks: 10% over, as a second's worth is only near the game's rate, and one
-/// a little slower than the recording must not pass for a faster one.
-const SUPPLY_PCT: usize = 110;
-
 /// Decides which ticks wait for a frame. See the module docs.
 pub struct FrameWait {
     /// The recording frame interval, 100 ns units.
     frame: i64,
     /// The last second's ticks, every one of them.
     window: BusyWindow,
-    /// The frames the same ticks stand for, where the pool hides all but
-    /// one: two for a tick whose frame was composed within half an interval
-    /// of the read before it, else none. A game whose frames are half an
-    /// interval or more apart has one within half an interval of any moment
-    /// in proportion to its rate, so over a second this adds up to its
-    /// frames; a faster game counts as twice the ticks.
-    supply: BusyWindow,
-    /// When the last tick last read the pool.
-    last_read: Option<i64>,
     /// Ticks in a row that waited and got nothing.
     vain: u8,
-}
-
-/// What a tick took from the pool in the end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Took {
-    /// Frames; 0 if the tick repeated the previous picture.
-    pub frames: u32,
-    /// It found nothing at first and waited (`FrameWait::start`).
-    pub waited: bool,
-    /// When it last read the pool.
-    pub read_at: i64,
-    /// When the frame was composed, if the pool has one buffer free between
-    /// ticks; None where every frame is counted in `frames`.
-    pub only: Option<i64>,
 }
 
 /// One tick's wait for a frame, from `FrameWait::start`.
@@ -108,7 +79,7 @@ impl FrameWait {
     /// For video recorded at `fps`.
     pub fn new(fps: u32) -> Self {
         let fps = fps.max(1);
-        Self { frame: HNS_PER_SECOND / i64::from(fps), window: BusyWindow::new(fps), supply: BusyWindow::new(fps), last_read: None, vain: 0 }
+        Self { frame: HNS_PER_SECOND / i64::from(fps), window: BusyWindow::new(fps), vain: 0 }
     }
 
     /// For the tick due to read the pool at `due` (its scheduled time, or a
@@ -123,19 +94,21 @@ impl FrameWait {
 
     fn pays_off(&self) -> bool {
         let w = &self.window;
-        self.vain < MAX_VAIN && w.busy() && (w.frames() >= w.ticks() || self.supply.frames() * 100 >= w.ticks() * SUPPLY_PCT)
+        self.vain < MAX_VAIN && w.busy() && w.frames() >= w.ticks()
     }
 
     /// Records what a tick took from the pool in the end (after waiting,
-    /// if it did).
-    pub fn record(&mut self, took: Took) {
-        self.window.push(took.frames);
-        let before = self.last_read.replace(took.read_at);
-        let soon = took.only.zip(before).is_some_and(|(composed, read)| composed - read <= self.frame / 2);
-        self.supply.push(if soon { 2 } else { 0 });
-        if took.frames > 0 {
+    /// if it did): `frames`, 0 if it repeated the previous picture. `one_free`:
+    /// the pool had one buffer free, so `frames` is 1 however many came.
+    pub fn record(&mut self, frames: u32, waited: bool, one_free: bool) {
+        if one_free && frames > 0 {
+            self.window.push_same();
+        } else {
+            self.window.push(frames);
+        }
+        if frames > 0 {
             self.vain = 0;
-        } else if took.waited {
+        } else if waited {
             self.vain = self.vain.saturating_add(1);
         }
     }
@@ -151,6 +124,8 @@ mod tests {
     //! and reading the pool takes no time.
 
     use super::*;
+    use crate::read_phase::ReadPhase;
+    use crate::thrift::Thrift;
 
     const FPS: u32 = 120;
     const T: i64 = HNS_PER_SECOND / FPS as i64;
@@ -170,44 +145,53 @@ mod tests {
     /// Ticks `0..ticks` over frames arriving at `arrivals` (sorted), with or
     /// without waiting.
     fn simulate(arrivals: &[i64], ticks: i64, wait: bool) -> Vec<Tick> {
-        simulate_pool(arrivals, ticks, wait, false)
+        simulate_with(arrivals, ticks, wait, false, None).0
     }
 
-    /// As `simulate`. `one_buffer`: the pool has one buffer free between
-    /// ticks, so a tick takes only the first frame since the last read, and
-    /// those after it were never captured.
-    fn simulate_pool(arrivals: &[i64], ticks: i64, wait: bool, one_buffer: bool) -> Vec<Tick> {
+    /// As `simulate`. `thrifty`: the pool is down to one free buffer when
+    /// `Thrift` says so; `hz`: ticks read when `ReadPhase` says for a monitor
+    /// at that rate; both as the video loop has it. Also returns how many
+    /// ticks read the pool with one buffer free.
+    fn simulate_with(arrivals: &[i64], ticks: i64, wait: bool, thrifty: bool, hz: Option<u32>) -> (Vec<Tick>, usize) {
         let mut fw = FrameWait::new(FPS);
+        let mut phase = ReadPhase::new(hz.unwrap_or(0), FPS);
+        let mut thrift = Thrift::new(FPS);
+        let (mut one_free, mut thrifty_ticks) = (false, 0);
         let mut next = 0;
-        // The frames taken, and when the first of them was composed.
-        let mut take = |read: i64| {
+        let mut take = |read: i64, one_free: bool| {
             let start = next;
             while next < arrivals.len() && arrivals[next] <= read {
                 next += 1;
             }
-            let frames = (next - start) as u32;
-            (if one_buffer { frames.min(1) } else { frames }, arrivals.get(start).copied())
+            let frames = (next - start).min(if one_free { 1 } else { usize::MAX });
+            (frames as u32, (start + frames).checked_sub(1).map(|taken| arrivals[taken]))
         };
         let mut out = Vec::new();
         for i in 0..ticks {
             let tick = i * T;
-            let mut read = tick + WAKE;
-            let (mut frames, mut composed) = take(read);
+            let due = tick + phase.offset();
+            let mut read = due + WAKE;
+            let (mut frames, mut composed) = take(read, one_free);
             let mut waited = false;
-            if frames == 0 && wait && let Some(w) = fw.start(tick, read) {
+            if frames == 0 && wait && let Some(w) = fw.start(due, read) {
                 waited = true;
                 while frames == 0 && let Some(look) = w.next_look(read) {
                     // The timer wakes exactly when asked.
                     assert!(w.in_time(look));
                     read = look;
-                    (frames, composed) = take(read);
+                    (frames, composed) = take(read, one_free);
+                    assert!(read < tick + T, "a wait ran into the next tick");
                 }
             }
-            let only = composed.filter(|_| one_buffer && frames > 0);
-            fw.record(Took { frames, waited, read_at: read, only });
+            fw.record(frames, waited, one_free);
+            thrifty_ticks += usize::from(one_free);
+            one_free = thrifty && thrift.record(if waited { 0 } else { frames });
+            if let Some(composed) = composed.filter(|_| frames > 0) {
+                phase.record(tick, composed, one_free);
+            }
             out.push(Tick { frames, waited, read });
         }
-        out
+        (out, thrifty_ticks)
     }
 
     /// The ticks that took no frame, from `from` on (the start of a
@@ -290,53 +274,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn one_free_buffer_waits_for_the_same_frames() {
-        // A game at about 220 with a stutter of three or four refreshes ten
-        // times a second, at every place a gap can fall against the ticks:
-        // enough misses that counting frames taken alone would stop waiting.
-        let arrivals: Vec<i64> = (0..8 * 240)
-            .filter(|j| j % 12 != 11)
-            .filter(|j| {
-                let (event, at) = (j / 24, j % 24);
-                !(4 + event % 2..4 + event % 2 + 2 + event / 2 % 2).contains(&at)
-            })
-            .map(refresh)
-            .collect();
-        let two = simulate_pool(&arrivals, 8 * 120 - 1, true, false);
-        let one = simulate_pool(&arrivals, 8 * 120 - 1, true, true);
-        let without = simulate_pool(&arrivals, 8 * 120 - 1, false, true);
-        assert!(waits(&two).1 > 0);
-        assert_eq!(held(&one, 1), held(&two, 1));
-        assert_eq!(waits(&one), waits(&two));
-        assert!(held(&one, 1).len() < held(&without, 1).len());
-    }
-
-    #[test]
-    fn one_free_buffer_still_waits_after_a_stutter_in_any_faster_game() {
-        // Three refreshes missing once a second, twice in one second: the
-        // second one comes while the first is still in the window.
-        for fps in [140, 160, 180, 200, 220, 240] {
-            let mut arrivals: Vec<i64> = (0..8 * fps).map(|k| k * HNS_PER_SECOND / fps + MS).collect();
-            arrivals.retain(|t| !(4 * HNS_PER_SECOND..4 * HNS_PER_SECOND + 3 * R).contains(t));
-            arrivals.retain(|t| !(45 * MS * 100..45 * MS * 100 + 3 * R).contains(t));
-            let with = simulate_pool(&arrivals, 8 * 120 - 1, true, true);
-            let before = simulate_pool(&arrivals, 8 * 120 - 1, true, false);
-            assert!(held(&with, 1).len() <= held(&before, 1).len(), "{fps} fps");
-        }
-    }
-
-    #[test]
-    fn one_free_buffer_does_not_wait_for_a_game_slower_than_the_recording() {
-        for fps in [60, 90, 105, 110, 115] {
-            // Free of any grid (a variable refresh rate), and on a 240 Hz one.
-            let free = |k: i64| k * HNS_PER_SECOND / fps + MS;
-            let grid = |k: i64| refresh((free(k) + R - 1) / R);
-            for arrivals in [(0..8 * fps).map(free).collect::<Vec<_>>(), (0..8 * fps).map(grid).collect()] {
-                let ticks = simulate_pool(&arrivals, 8 * 120, true, true);
-                assert_eq!(waits(&ticks), (0, 0), "{fps} fps");
+    /// Twelve seconds of games at every rate from 60 to 240, steady or with
+    /// stutters of one to five missing frames, each frame up to 0.25 ms off
+    /// its time: shown as they come (a variable refresh rate), or on the
+    /// refreshes of a 240 Hz monitor or one at 239.76. Calls `check` with the
+    /// arrivals and a description.
+    fn games(mut check: impl FnMut(&[i64], &str)) {
+        let mut seed = 1u64;
+        let mut random = |below: i64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as i64) % below
+        };
+        for fps in (60..=240).step_by(5) {
+            for stutter_every in [i64::MAX, 5 * fps, fps, fps / 10] {
+                for refresh_hz in [None, Some(240.0), Some(239.76)] {
+                    let start = random(T);
+                    let (mut at, mut arrivals) = (start, Vec::new());
+                    while at < 12 * HNS_PER_SECOND {
+                        let gap = if random(stutter_every) == 0 { 2 + random(5) } else { 1 };
+                        at += gap * HNS_PER_SECOND / fps + random(MS / 2) - MS / 4;
+                        arrivals.push(match refresh_hz {
+                            None => at,
+                            Some(hz) => {
+                                let refresh = HNS_PER_SECOND as f64 / hz;
+                                start + (((at - start) as f64 / refresh).ceil() * refresh) as i64
+                            }
+                        });
+                    }
+                    arrivals.dedup();
+                    check(&arrivals, &format!("{fps} fps, a stutter every {stutter_every}, {refresh_hz:?} Hz"));
+                }
             }
         }
+    }
+
+    #[test]
+    fn one_free_buffer_changes_no_wait_and_no_repeat() {
+        // Ticks find, wait for and repeat exactly what they did.
+        let mut saved = 0;
+        games(|arrivals, game| {
+            let two = simulate(arrivals, 12 * 120 - 1, true);
+            let (one, thrifty) = simulate_with(arrivals, 12 * 120 - 1, true, true, None);
+            let seen = |t: &[Tick]| t.iter().map(|t| (t.frames > 0, t.waited, t.read)).collect::<Vec<_>>();
+            assert_eq!(seen(&one), seen(&two), "{game}");
+            saved += thrifty;
+        });
+        assert!(saved > 10_000, "it was hardly ever down to one buffer: {saved} ticks");
+    }
+
+    #[test]
+    fn moving_the_read_adds_no_repeats() {
+        let (mut before, mut after) = (0, 0);
+        games(|arrivals, game| {
+            let old = held(&simulate(arrivals, 12 * 120 - 1, true), 1).len();
+            let new = held(&simulate_with(arrivals, 12 * 120 - 1, true, true, Some(240)).0, 1).len();
+            // Where a stutter falls against a read is chance either way.
+            assert!(new <= old + 5 + old / 10, "{game}: {new} repeats, {old} before");
+            before += old;
+            after += new;
+        });
+        assert!(after <= before + before / 200, "{after} repeats, {before} before");
     }
 
     #[test]
@@ -376,7 +373,7 @@ mod tests {
     fn a_wait_ends_at_half_a_frame_interval() {
         let mut fw = FrameWait::new(FPS);
         for _ in 0..FPS {
-            fw.record(Took { frames: 2, ..Took::default() });
+            fw.record(2, false, false);
         }
         let tick = 1000 * T;
         let deadline = tick + T / 2;
