@@ -289,7 +289,7 @@ mod tests {
         let mut t = HoldTracker::new(FPS);
         for i in 0..1000i64 {
             let frames = u32::from(i != 500);
-            t.tick(i * FRAME, i * FRAME + WAKE, Drain { frames, oldest: None, newest: None, waited: false });
+            t.tick(i * FRAME, i * FRAME + WAKE, Drain { frames, oldest: None, newest: None, waited: false, one_buffer: false });
         }
         let s = t.totals();
         assert_eq!((s.holds.count, s.holds.unstamped, s.holds.gap_one + s.holds.gap_more), (1, 1, 0));

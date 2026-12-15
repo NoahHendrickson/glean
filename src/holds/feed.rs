@@ -140,7 +140,7 @@ mod tests {
     fn a_full_feed_backlog_drops_ticks_and_says_so() {
         let tracker = Mutex::new(HoldTracker::new(FPS));
         let mut feed = Feed::new(&tracker);
-        let drain = |frames| Drain { frames, oldest: Some(0), newest: Some(0), waited: false };
+        let drain = |frames| Drain { frames, oldest: Some(0), newest: Some(0), waited: false, one_buffer: false };
         for i in 0..200 {
             feed.tick(i * FRAME, i * FRAME + WAKE, drain(1));
         }
@@ -171,7 +171,7 @@ mod tests {
         let mut feed = Feed::new(&tracker);
         let held = tracker.lock().unwrap();
         for i in 0..50 {
-            feed.tick(i * FRAME, i * FRAME + WAKE, Drain { frames: 1, oldest: Some(0), newest: Some(0), waited: false });
+            feed.tick(i * FRAME, i * FRAME + WAKE, Drain { frames: 1, oldest: Some(0), newest: Some(0), waited: false, one_buffer: false });
         }
         drop(held);
         // Ending the pipeline drops the feed, which waits for the lock once.

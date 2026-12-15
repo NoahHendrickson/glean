@@ -1,6 +1,8 @@
 //! NVENC, driven directly through `nvEncodeAPI64.dll` from the installed
-//! NVIDIA driver. Frames stay on the GPU: Reverie's own D3D11 textures are
-//! registered with the encoder and encoded in place.
+//! NVIDIA driver. Frames stay on the GPU: D3D11 textures are registered with
+//! the encoder and encoded in place, either captured ones where they are
+//! (`Encoder::lend`, kept until their output was read) or Reverie's own,
+//! which the video loop copies a picture into.
 //!
 //! Synchronous mode: read completed P3 submissions five ticks later. With
 //! B-frames, read and retire the whole group together in decode order.
@@ -31,7 +33,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::core::{Interface, PCSTR, w};
+use windows::core::{IUnknown, Interface, PCSTR, w};
 
 use super::nvenc_sys::*;
 use crate::rate_control::RateControl;
@@ -189,10 +191,21 @@ type CreateInstanceFn = unsafe extern "system" fn(*mut NV_ENCODE_API_FUNCTION_LI
 type MaxVersionFn = unsafe extern "system" fn(*mut u32) -> NVENCSTATUS;
 
 struct Slot {
+    /// Reverie's own texture, for a picture that is copied.
     texture: ID3D11Texture2D,
     registered: NV_ENC_REGISTERED_PTR,
+    /// The captured texture encoded in its place, if any.
+    lent: Option<Lent>,
     mapped: NV_ENC_INPUT_PTR,
     bitstream: NV_ENC_OUTPUT_PTR,
+}
+
+/// A captured texture the encoder reads where it is.
+struct Lent {
+    texture: ID3D11Texture2D,
+    registered: NV_ENC_REGISTERED_PTR,
+    /// Keeps Windows from writing to the texture again.
+    _buffer: IUnknown,
 }
 
 /// AV1 output state: OBUs waiting for their shown frame, and the input
@@ -278,6 +291,9 @@ pub struct Encoder {
     /// Turns output into MP4 samples and collects `hvcC`/`av1C` material.
     samples: SampleConverter,
     slots: Vec<Slot>,
+    /// Captured textures registered so far; the capture pool hands the same
+    /// few out in turn.
+    captured: Vec<(ID3D11Texture2D, NV_ENC_REGISTERED_PTR)>,
     queue: OutputQueue,
     settings: EncoderSettings,
     force_idr: bool,
@@ -327,6 +343,7 @@ impl Encoder {
             av1: (codec == VideoCodec::Av1).then(Av1Output::default),
             samples: SampleConverter::new(codec)?,
             slots: Vec::new(),
+            captured: Vec::new(),
             queue: OutputQueue::default(),
             settings,
             force_idr: false,
@@ -519,6 +536,15 @@ impl Encoder {
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.context("creating encoder input texture")?;
         let texture = texture.context("no texture")?;
 
+        let registered = self.register(&texture)?;
+
+        let mut bs = NV_ENC_CREATE_BITSTREAM_BUFFER { version: CREATE_BITSTREAM_VER, ..unsafe { std::mem::zeroed() } };
+        check(call!(self.nvEncCreateBitstreamBuffer(self.session, &mut bs)), "create bitstream buffer")?;
+
+        Ok(Slot { texture, registered, lent: None, mapped: ptr::null_mut(), bitstream: bs.bitstreamBuffer })
+    }
+
+    fn register(&self, texture: &ID3D11Texture2D) -> Result<NV_ENC_REGISTERED_PTR> {
         let mut reg = NV_ENC_REGISTER_RESOURCE {
             version: REGISTER_RESOURCE_VER,
             resourceType: NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
@@ -531,23 +557,51 @@ impl Encoder {
             ..unsafe { std::mem::zeroed() }
         };
         check(call!(self.nvEncRegisterResource(self.session, &mut reg)), "register texture")?;
-
-        let mut bs = NV_ENC_CREATE_BITSTREAM_BUFFER { version: CREATE_BITSTREAM_VER, ..unsafe { std::mem::zeroed() } };
-        check(call!(self.nvEncCreateBitstreamBuffer(self.session, &mut bs)), "create bitstream buffer")?;
-
-        Ok(Slot { texture, registered: reg.registeredResource, mapped: ptr::null_mut(), bitstream: bs.bitstreamBuffer })
+        Ok(reg.registeredResource)
     }
 
-    /// The texture to fill for the next `encode` call.
+    /// How many captured textures `lend` keeps between ticks, or 0 if this
+    /// encoder should be given copies: only the fast path takes them, where
+    /// each frame is read back a fixed number of ticks later. With B-frames
+    /// whole groups wait for each other.
+    pub fn keeps(&self) -> usize {
+        self.queue.keeps()
+    }
+
+    /// Has the next `encode` read `texture`, a captured picture of the
+    /// encoder's size, where it is. `buffer` is kept until that frame's
+    /// output was read and it is no longer the last picture.
+    pub fn lend(&mut self, texture: &ID3D11Texture2D, buffer: IUnknown) -> Result<()> {
+        let index = self.queue.input().context("encoder input pool exhausted")?;
+        let registered = match self.captured.iter().find(|(known, _)| known == texture) {
+            Some((_, registered)) => *registered,
+            None => {
+                let registered = self.register(texture)?;
+                self.captured.push((texture.clone(), registered));
+                registered
+            }
+        };
+        self.slots[index].lent = Some(Lent { texture: texture.clone(), registered, _buffer: buffer });
+        Ok(())
+    }
+
+    /// Reverie's own texture to fill for the next `encode` call.
     pub fn next_input(&self) -> Result<&ID3D11Texture2D> {
         let index = self.queue.input().context("encoder input pool exhausted")?;
         Ok(&self.slots[index].texture)
     }
 
+    /// The picture the next `encode` call reads, once it is in place:
+    /// `next_input`, or the texture lent instead.
+    pub fn prepared_input(&self) -> Result<&ID3D11Texture2D> {
+        let index = self.queue.input().context("encoder input pool exhausted")?;
+        Ok(self.slots[index].picture())
+    }
+
     /// The texture most recently submitted (to repeat a frame when nothing
     /// new was captured).
     pub fn last_input(&self) -> &ID3D11Texture2D {
-        &self.slots[self.queue.previous()].texture
+        self.slots[self.queue.previous()].picture()
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -564,7 +618,7 @@ impl Encoder {
         let i = self.queue.next;
         let mut map = NV_ENC_MAP_INPUT_RESOURCE {
             version: MAP_INPUT_RESOURCE_VER,
-            registeredResource: self.slots[i].registered,
+            registeredResource: self.slots[i].lent.as_ref().map_or(self.slots[i].registered, |lent| lent.registered),
             ..unsafe { std::mem::zeroed() }
         };
         check(call!(self.nvEncMapInputResource(self.session, &mut map)), "map input")?;
@@ -591,6 +645,7 @@ impl Encoder {
             av1.pts.push_back(pts);
         }
         self.queue.submitted(status == NV_ENC_SUCCESS);
+        self.give_back();
         Ok(())
     }
 
@@ -602,6 +657,17 @@ impl Encoder {
         self.drain(self.queue.released())?;
         self.request_keyframe();
         Ok(())
+    }
+
+    /// Lets go of the captured textures whose output was read, except the
+    /// last picture, which the next tick may repeat.
+    fn give_back(&mut self) {
+        let last = self.queue.previous();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if index != last && slot.mapped.is_null() {
+                slot.lent = None;
+            }
+        }
     }
 
     fn unmap(&mut self, index: usize) -> Result<()> {
@@ -647,6 +713,7 @@ impl Encoder {
         for index in batch {
             self.unmap(index)?;
         }
+        self.give_back();
         self.lock_waits.finish_batch(batch_start, Instant::now());
         Ok(out)
     }
@@ -675,6 +742,12 @@ impl Encoder {
             av1.pts.clear();
         }
         Ok(out)
+    }
+}
+
+impl Slot {
+    fn picture(&self) -> &ID3D11Texture2D {
+        self.lent.as_ref().map_or(&self.texture, |lent| &lent.texture)
     }
 }
 
@@ -768,6 +841,11 @@ impl Drop for Encoder {
                 }
                 if let Some(f) = self.api.nvEncDestroyBitstreamBuffer {
                     f(self.session, slot.bitstream);
+                }
+            }
+            for (_, registered) in &self.captured {
+                if let Some(f) = self.api.nvEncUnregisterResource {
+                    f(self.session, *registered);
                 }
             }
             if !self.session.is_null() {
@@ -888,6 +966,100 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Stands in for the capture pool: six textures, each written again as
+    /// soon as the encoder let go of it, so one let go too early comes out
+    /// with a later picture's marker.
+    #[test]
+    #[ignore = "requires a Windows NVIDIA adapter supporting high-rate AV1, and ffmpeg"]
+    fn hardware_lent_textures_are_kept_until_read() -> Result<()> {
+        use crate::media::HNS_PER_SECOND;
+
+        let (device, context) = crate::platform::video::create_device()?;
+        let duration = HNS_PER_SECOND / i64::from(SETTINGS.fps);
+        let mut enc = Encoder::new(&device, SETTINGS)?;
+        assert_eq!(enc.keeps(), READBACK_DELAY);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { enc.next_input()?.GetDesc(&mut desc) };
+        let pool = (0..=READBACK_DELAY)
+            .map(|_| {
+                let mut texture = None;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+                texture.context("no texture")
+            })
+            .collect::<Result<Vec<ID3D11Texture2D>>>()?;
+        let mut pixels = vec![0xff303030u32; (SETTINGS.width * SETTINGS.height) as usize];
+        let mut draw = |texture: &ID3D11Texture2D, tick: usize| {
+            for row in pixels.chunks_exact_mut(SETTINGS.width as usize).take(40) {
+                for bit in 0..8 {
+                    row[bit * 32..(bit + 1) * 32].fill(if tick & (1 << bit) == 0 { 0xff000000 } else { 0xffffffff });
+                }
+            }
+            unsafe { context.UpdateSubresource(texture, 0, None, pixels.as_ptr().cast(), SETTINGS.width * 4, 0) };
+        };
+        let (mut outputs, mut expected, mut idled, mut turn) = (Vec::new(), Vec::new(), 0, 0);
+        let mut lent = Vec::new();
+        for tick in 0..250usize {
+            outputs.extend(enc.readback()?);
+            let free: Vec<_> =
+                pool.iter().cycle().skip(turn).take(pool.len()).filter(|t| !enc.slots.iter().any(|s| s.lent.as_ref().is_some_and(|l| &l.texture == *t))).collect();
+            assert!(!free.is_empty(), "tick {tick}: nothing for Windows to write to");
+            match tick {
+                // Nothing new on screen: the last picture again, twice running.
+                30 | 31 | 77 => {
+                    unsafe { context.CopyResource(enc.next_input()?, enc.last_input()) };
+                    expected.push(*expected.last().unwrap());
+                }
+                // The buffer was paused and goes on with the picture it had,
+                // after every free texture was written to.
+                120 => {
+                    let before = enc.queue.pending();
+                    enc.go_idle()?;
+                    assert_eq!((before, enc.queue.pending()), (READBACK_DELAY - 1, 0));
+                    idled = before;
+                    for texture in &pool {
+                        if &texture != &enc.last_input() {
+                            draw(texture, 255);
+                        }
+                    }
+                    unsafe { context.CopyResource(enc.next_input()?, enc.last_input()) };
+                    expected.push(*expected.last().unwrap());
+                }
+                _ => {
+                    // The one given back last, the worst case: the next
+                    // search starts at it.
+                    turn = pool.iter().position(|t| t == free[0]).unwrap();
+                    draw(free[0], tick);
+                    enc.lend(free[0], free[0].cast()?)?;
+                    assert_eq!(enc.prepared_input()?, free[0]);
+                    expected.push(tick);
+                }
+            }
+            lent.push(!matches!(tick, 30 | 31 | 77 | 120));
+            enc.encode(tick as i64 * duration)?;
+            // Every lent picture still in the encoder has its buffer kept.
+            let inside = lent.iter().rev().take(enc.queue.pending()).filter(|&&lent| lent).count();
+            let kept = enc.slots.iter().filter(|s| s.lent.is_some()).count();
+            assert!(kept >= inside, "tick {tick}: {kept} kept of {inside}");
+        }
+        outputs.extend(enc.flush()?);
+        // `go_idle` drops what it reads back: those pictures come out of no
+        // call, so the stream goes on at the keyframe after them.
+        let cut = 120 - idled;
+        expected.drain(cut..120);
+        assert_eq!(outputs.len(), expected.len());
+        assert!(outputs[cut].keyframe);
+        for (tick, packet) in outputs.iter_mut().enumerate() {
+            packet.pts = tick as i64 * duration;
+        }
+        let decoded = test_support::decode(&mut enc, outputs, "crop=256:40:0:0,scale=8:1:flags=area,format=gray")?;
+        let shown: Vec<usize> = decoded
+            .chunks_exact(8)
+            .map(|marker| marker.iter().enumerate().map(|(bit, p)| usize::from(*p >= 128) << bit).sum())
+            .collect();
+        assert_eq!(shown, expected);
         Ok(())
     }
 

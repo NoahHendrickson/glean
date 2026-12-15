@@ -37,6 +37,14 @@
 //! tick took only that one frame (its own was never captured), the cause is
 //! unclear, and the hold is counted as such.
 //!
+//! While the encoder reads captured frames where they are, on a monitor at
+//! twice the recording rate or more, the pool has one buffer free between
+//! ticks (`platform::capture`). A tick then takes one frame at most, the first
+//! composed after the last read, so none is thrown away, its age is nearer a
+//! frame interval, and a capture gap reads up to a refresh longer. There a
+//! tick that reads half a frame late frees the buffer late, and the hold
+//! after it is the video loop's.
+//!
 //! Compositor times are `Direct3D11CaptureFrame::SystemRelativeTime`, QPC in
 //! 100 ns units, the same clock as the tick (`platform::clock::now_hns`).
 //!
@@ -81,10 +89,14 @@ pub struct Drain {
     /// (`crate::frame_wait`); `frames` is what it had in the end. Set by the
     /// video loop, never by `Capture::latest`.
     pub waited: bool,
+    /// The pool had one buffer free since the last tick, so Windows kept
+    /// only the first frame after that tick's read: `frames` is 1 at most,
+    /// and none was thrown away.
+    pub one_buffer: bool,
 }
 
 impl Drain {
-    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None, waited: false };
+    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None, waited: false, one_buffer: false };
 }
 
 /// One hold during busy picture.
@@ -145,6 +157,8 @@ struct Before {
     /// (`crate::frame_wait`): it read late on purpose, so `half_late` and
     /// `took_next` say nothing about the video loop.
     waited: bool,
+    /// `Drain::one_buffer`.
+    one_buffer: bool,
 }
 
 /// Counts held frames and why they happened. See the module docs.
@@ -276,8 +290,10 @@ impl HoldTracker {
                 cause: if before.late
                     || self.run_late
                     || (!before.waited && before.frames > 1 && before.took_next == Some(true))
+                    || (!before.waited && before.one_buffer && before.half_late)
                 {
-                    // The tick before read late and took this tick's frame too.
+                    // The tick before read late and took this tick's frame
+                    // too, or freed the buffer too late for it.
                     Cause::LoopLate
                 } else if !before.waited
                     && (before.took_next == Some(true)
@@ -299,6 +315,7 @@ impl HoldTracker {
             half_late: read_at - tick >= self.frame / 2,
             took_next: drain.newest.map(|n| n - tick >= self.frame / 2),
             waited: drain.waited,
+            one_buffer: drain.one_buffer,
         });
         self.empty_run = 0;
     }
