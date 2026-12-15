@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Reverie: instant replay and recording for Windows</title>
   <meta name="description" content="Reverie is lightweight, high quality recording and instant replay software for Windows 10 and 11 with an NVIDIA GPU.">
-  <meta name="theme-color" content="#195ec5">
+  <meta name="theme-color" content="#071b3f">
   <meta property="og:title" content="Reverie">
   <meta property="og:description" content="Lightweight, high quality recording and instant replay software for Windows.">
   <link rel="icon" href="img/icon.svg" type="image/svg+xml">
@@ -28,8 +28,8 @@
       function fit() {
         var w = root.clientWidth, h = window.innerHeight;
         if (!w || !h) return;
-        var s = Math.min(w / 2560, h / 1440, 1.5);
-        root.style.setProperty('--s', String(s));
+        // The scale at which the 2560 x 1440 stage fits; style.css works the rest out from it
+        root.style.setProperty('--fit', String(Math.min(w / 2560, h / 1440, 1.5)));
       }
       fit();
       window.addEventListener('resize', fit);

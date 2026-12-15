@@ -11,16 +11,27 @@
   --mono: "Cinnabar Mono", ui-monospace, Consolas, monospace;
   --out: cubic-bezier(.23, 1, .32, 1);
 
-  /* The first screen is drawn on a 2560 x 1440 stage, like the Figma frame, and scaled to fit.
-     The inline script in index.html sets --s again as a plain number. */
-  --s: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
+  /* The ground: navy at the top falling to the brand blue, with a glow low down */
+  --deep: #071b3f;
+  --ground:
+    radial-gradient(95% 58% at 30% 84%, #3b88f0 0%, var(--blue) 40%, #195ec500 100%),
+    linear-gradient(var(--deep) 0%, #0d3577 42%, var(--blue) 80%, #1450ab 100%);
+
+  /* The first screen is drawn on a 2560 x 1440 stage, like the Figma frame. --fit is the
+     scale at which the stage just fits the window; the inline script in index.html sets
+     it again as a plain number. The stage is drawn at .7 of that, with room around it,
+     but not under .36 in small windows. --e is the real scale of the copy: .8 of the
+     stage's, as in the frame, but not under .4, where the pitch is 20px. */
+  --fit: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
+  --s: max(min(var(--fit), .36), var(--fit) * .7);
+  --e: max(.4, var(--fit) * .56);
   color-scheme: light;
 }
 
 * { box-sizing: border-box; }
 
 html {
-  background: var(--blue);
+  background: var(--deep);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
@@ -28,7 +39,7 @@ html {
 body {
   margin: 0;
   min-height: 100svh;
-  background: var(--blue);
+  background: var(--deep);
   color: var(--cream);
   font-family: var(--sans);
   -webkit-font-smoothing: antialiased;
@@ -38,10 +49,31 @@ body {
 ::selection { background: var(--cream); color: var(--blue); }
 
 .hero {
+  position: relative;
+  isolation: isolate;
   min-height: 100svh;
   display: grid;
   place-items: center;
   overflow: clip;
+  /* Side by side, the portrait sits in a soft pool of the plain brand blue it was drawn
+     for, which fades into the gradient towards the copy and the corners */
+  background:
+    radial-gradient(36% 80% at 29% 54%, var(--blue) 0%, var(--blue) 50%, #195ec5d9 60%,
+      #195ec599 70%, #195ec555 80%, #195ec522 90%, #195ec500 100%),
+    var(--ground);
+}
+
+/* A fine grain over the ground, under everything else: grey noise that lightens and
+   darkens the blue a little */
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='256' height='256'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+  mix-blend-mode: overlay;
+  opacity: .8;
+  pointer-events: none;
 }
 
 .stage {
@@ -54,11 +86,11 @@ body {
 /* Portrait: a live dither drawn by dither.js. The canvas is wider and taller than the
    art so the pixels that break off have room to drift; --wx and --hy (canvas size over
    the art's) and --ty (extra rows on top, over the art's rows) keep the art itself at
-   530, 150, 621 x 1020. */
+   150 down, 621 x 1020. It sits 230 further left than the frame's 530. */
 
 .portrait {
   position: absolute;
-  left: 530px;
+  left: 300px;
   top: calc(150px - 1020px * var(--ty, 0));
   width: calc(621px * var(--wx, 1));
   height: calc(1020px * var(--hy, 1));
@@ -72,16 +104,16 @@ body {
 
 /* Copy column */
 
-/* The copy is the Figma frame's at 1.25 times its size, drawn at --c: .8 on big screens
-   (a window about 1800 wide and up, s = .7), which is the frame exactly, easing up to 1
-   by a 1440-wide window (s = .5625) so the text stays readable as the stage shrinks.
+/* The copy is the Figma frame's at 1.25 times its size. --c is its zoom inside the
+   stage: .8, the frame's own proportions, on big screens, and more where --e has
+   stopped shrinking.
    The copy's own offsets are divided by --c because zoom scales them too. It keeps the
-   frame's left edge, 1423, and the frame's middle line, 678.3. */
+   frame's middle line, 678.3, and sits 117 right of the frame's left edge, 1423. */
 .copy {
-  --c: clamp(.8, calc(1.818 - 1.4545 * var(--s)), 1);
+  --c: calc(var(--e) / var(--s));
   zoom: var(--c);
   position: absolute;
-  left: calc(1423px / var(--c));
+  left: calc(1540px / var(--c));
   top: calc(678.3px / var(--c));
   transform: translateY(-50%);
   width: 667.5px;
@@ -117,9 +149,13 @@ body {
 /* Lines break where the markup does on desktop; the spans run together when stacked */
 .pitch span { display: block; white-space: nowrap; }
 
+/* The button and the lines under it stop shrinking a little before the rest, at a real
+   scale of .48, where the button's label is 13px */
 .get {
+  --g: max(1, calc(.48 / var(--e)));
+  zoom: var(--g);
   position: relative;
-  margin-top: 40px;
+  margin-top: calc(40px / var(--g));
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -171,7 +207,7 @@ body {
   display: grid;
   gap: 10px;
   white-space: nowrap;
-  font: 400 clamp(20px, calc(13px / var(--s) / var(--c)), 28px)/1.35 var(--sans);
+  font: 400 clamp(20px, calc(13px / var(--e) / var(--g)), 28px)/1.35 var(--sans);
 }
 
 .meta a {
@@ -204,7 +240,7 @@ body {
   border-radius: 6px;
   background: none;
   color: #eeddbe99;
-  font: 400 clamp(20px, calc(13px / var(--s) / var(--c)), 28px)/1.35 var(--sans);
+  font: 400 clamp(20px, calc(13px / var(--e) / var(--g)), 28px)/1.35 var(--sans);
   text-align: left;
   cursor: pointer;
   transition: color .2s ease;
@@ -258,11 +294,11 @@ body {
 }
 
 /* Narrow, portrait and very short windows: the same pieces, stacked. At 1060 wide or
-   600 tall the stage is at about .41 of its size, the smallest its text stays readable. */
+   600 tall the stage would fit at about .41 of its size, too small for its text. */
 
 @media (max-width: 1060px), (max-aspect-ratio: 13/10), (max-height: 600px) {
   /* The blue still fills the window, with the pieces in its middle when it is taller than they are */
-  .hero { display: flex; flex-direction: column; justify-content: center; padding: 40px 24px 56px; }
+  .hero { display: flex; flex-direction: column; justify-content: center; padding: 40px 24px 56px; background: var(--ground); }
 
   .stage {
     zoom: 1;
@@ -291,6 +327,7 @@ body {
 
   .get {
     order: 3;
+    zoom: 1;
     margin-top: 32px;
     flex-direction: column;
     align-items: flex-start;
