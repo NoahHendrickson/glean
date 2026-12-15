@@ -154,7 +154,7 @@ body {
 .get {
   --g: max(1, calc(.48 / var(--e)));
   zoom: var(--g);
-  position: relative;
+  position: relative; /* the overlay demo's hint (.try) hangs from it */
   margin-top: calc(40px / var(--g));
   display: flex;
   flex-direction: column;

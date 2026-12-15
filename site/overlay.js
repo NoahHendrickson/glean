@@ -21,7 +21,7 @@
   const OPEN_KEY = 'Alt+O';
 
   // What the demo shows as the app's version (the release the download button gets).
-  const VERSION = '0.4.7';
+  const VERSION = '0.5.0';
 
   const doc = document;
   const html = doc.documentElement;
@@ -29,6 +29,9 @@
   let pageKey = OPEN_KEY;
   let demo = null;
   let building = null;
+  // While the panel is being fetched and built: who asked for it, or null once they
+  // have gone (Back from #overlay), so it does not open over a page that has moved on
+  let wanted = null;
   let styles = null;
 
   // ---------------------------------------------------------------------------------
@@ -59,14 +62,14 @@
   // browser the same keys type (Option+O is "ø" on a Mac) or edit (Ctrl+A). Then the
   // panel's own key, then the app's other global hotkeys.
   doc.addEventListener('keydown', (e) => {
-    const open = demo && demo.isOpen();
-    if (open && demo.takesKey(e)) return;
+    const shown = demo && demo.isOpen();
+    if (shown && demo.takesKey(e)) return;
     if (matches(e, pageKey)) {
       e.preventDefault();
       if (!e.repeat) toggle(doc.activeElement);
       return;
     }
-    if (open) demo.hotkey(e);
+    if (shown) demo.hotkey(e);
   }, true);
   // Print Screen only reports its release
   doc.addEventListener('keyup', (e) => { if (demo && demo.isOpen()) demo.keyUp(e); }, true);
@@ -82,7 +85,7 @@
     }
     // The hint has kept its place until now (style.css); it shows once it does something
     html.classList.add('rv-ready');
-    if (wantsDemo()) open(doc.activeElement);
+    if (wantsDemo()) open(doc.activeElement, true);
   }
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', ready);
   else ready();
@@ -91,8 +94,11 @@
   // what had it, as when the key opens it.
   function wantsDemo() { return location.hash === '#overlay'; }
   window.addEventListener('hashchange', (e) => {
-    if (wantsDemo()) open(doc.activeElement);
-    else if (demo && demo.isOpen() && new URL(e.oldURL).hash === '#overlay') demo.close();
+    if (wantsDemo()) open(doc.activeElement, true);
+    else if (new URL(e.oldURL).hash === '#overlay') {
+      if (demo && demo.isOpen()) demo.close();
+      else if (wanted && wanted.byAddress) wanted = null;
+    }
   });
 
   // Fetch overlay.css once the page has finished loading and is idle
@@ -127,15 +133,19 @@
     else open(from);
   }
 
-  function open(from) {
+  // `byAddress`: asked for by #overlay rather than the key or the hint
+  function open(from, byAddress) {
     if (demo) return demo.open(from);
+    wanted = { from, byAddress: !!byAddress };
     if (building) return;
     const fonts = doc.fonts ? Promise.all([doc.fonts.load('400 13px Cinnabar'), doc.fonts.load('500 13px Cinnabar')]).catch(() => {}) : null;
     building = Promise.all([loadStyles(), fonts]).then(() => {
       demo = build();
-      demo.open(from);
+      if (wanted) demo.open(wanted.from);
+      wanted = null;
     }).catch((e) => {
       building = null;
+      wanted = null;
       console.error('Overlay demo:', e);
     });
   }
@@ -1323,7 +1333,7 @@
       const chosen = choices.findIndex((c) => c.value === def.get());
       state.dropdown = { key, highlight: Math.max(chosen, 0) };
       selectButtons[key].focus({ preventScroll: true });
-      renderList();
+      renderList(true);
     }
 
     function closeDropdown(byPointer) {
@@ -1337,10 +1347,13 @@
       btn.removeAttribute('aria-controls');
       shield.hidden = true;
       if (byPointer) btn.blur();
+      else panTo(boxOf(btn));
       refresh();
     }
 
-    function renderList() {
+    // `opening`: pan so the list and its highlighted row show. Not when an open list is
+    // drawn again (the gear menu), which would undo the visitor's own scrolling.
+    function renderList(opening) {
       const d = state.dropdown;
       const def = SELECTS[d.key];
       const btn = selectButtons[d.key];
@@ -1360,11 +1373,15 @@
       const divider = choices.findIndex((c) => c.divider);
       const listH = 8 + choices.length * 28 + (divider >= 0 ? 9 : 0);
       // Below its button, or above when there is more room there, in the part of the
-      // panel the window shows
+      // panel the window shows. When it fits the panel itself on one side only, that
+      // side: on the other, panning could never reach its far end.
       const shown = shownPart();
       const below = Math.min(shown.y + shown.h, 824) - 8 - (anchor.y + anchor.h + 4);
       const above = anchor.y - 4 - Math.max(shown.y, 0) - 8;
-      const top = listH <= below || below >= above ? anchor.y + anchor.h + 4 : anchor.y - 4 - listH;
+      const fitsBelow = anchor.y + anchor.h + 4 + listH <= 824 - 8;
+      const fitsAbove = anchor.y - 4 - listH >= 8;
+      const goBelow = fitsBelow !== fitsAbove ? fitsBelow : listH <= below || below >= above;
+      const top = goBelow ? anchor.y + anchor.h + 4 : anchor.y - 4 - listH;
       const x = anchor.x + w <= 920 - 8 ? anchor.x : Math.max(anchor.x + anchor.w - w, 8);
 
       const id = 'rv-list';
@@ -1392,8 +1409,8 @@
       btn.setAttribute('aria-expanded', 'true');
       btn.setAttribute('aria-controls', id);
       shield.hidden = false;
-      panTo(boxOf(el));
-      setHighlight(d.highlight, true);
+      if (opening) panTo(boxOf(el));
+      setHighlight(d.highlight, opening);
       refresh();
     }
 
@@ -1738,6 +1755,7 @@
       return update;
     }
 
+    let rescue = 0;
     function refresh() {
       clipsView.hidden = state.tab !== 'clips';
       settingsView.hidden = state.tab !== 'settings';
@@ -1749,7 +1767,6 @@
     // it in the panel so Tab and Esc still work there. Looked at once the event that
     // refreshed is over: while Tab moves on from a field, the page has the focus for a
     // moment, between the field's blur and the next control's focus.
-    let rescue = 0;
     function keepFocus() {
       rescue = 0;
       const a = doc.activeElement;
