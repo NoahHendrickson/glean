@@ -578,9 +578,9 @@ fn preview_chime(volume: u8) {
 }
 
 /// `chime` at `volume` (`crate::chime_volume`), silent at 0. Windows
-/// plays it asynchronously from the static copies,
-/// so they are rebuilt for a new volume only after stopping any chime still
-/// playing.
+/// plays it asynchronously from these static copies of the embedded WAVs
+/// (`crate::chime`) at that volume, so they are rebuilt for a new volume
+/// only after stopping any chime still playing.
 fn play_chime(chime: Chime, volume: u8) {
     if volume == 0 {
         return;
@@ -599,7 +599,7 @@ fn play_chime(chime: Chime, volume: u8) {
                 log::warn!("chime: couldn't stop the chime playing, so the volume stays as it was");
                 return;
             }
-            &mut slot.insert((volume, Chime::ALL.map(|c| crate::chime_volume::scale_wav(&c.wav(), volume).into_boxed_slice()))).1
+            &mut slot.insert((volume, Chime::ALL.map(|c| crate::chime_volume::scale_wav(c.wav(), volume).into_boxed_slice()))).1
         }
     };
     let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
