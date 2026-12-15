@@ -15,6 +15,7 @@ pub mod disk_ring;
 pub mod feedback;
 pub mod frame_wait;
 pub mod read_phase;
+pub mod still;
 pub mod thrift;
 pub mod health;
 pub mod holds;

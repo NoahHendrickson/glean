@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows::Foundation::TypedEventHandler;
@@ -25,10 +27,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::{BOOL, IUnknown, Interface, PCWSTR, factory};
 
 use crate::holds::Drain;
 use crate::media::HNS_PER_SECOND;
+use crate::still::Still;
 use crate::thrift::Buffers;
 
 /// The minimum time between captured frames asked of Windows, in 100 ns
@@ -49,6 +53,7 @@ const EVERY_FRAME_HNS: i64 = HNS_PER_SECOND / 1000;
 const POOL_FRAMES: i32 = 2;
 
 pub struct Capture {
+    monitor: HMONITOR,
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -116,6 +121,10 @@ impl Capture {
     /// keep `kept` frames. The first frame, the screen as it is, comes at
     /// once, however still the screen.
     pub fn new(device: &ID3D11Device, monitor: HMONITOR, kept: usize) -> Result<Self> {
+        Self::start(device, monitor, kept, false)
+    }
+
+    fn start(device: &ID3D11Device, monitor: HMONITOR, kept: usize, first_only: bool) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForMonitor(monitor) }.context("creating capture item for monitor")?;
@@ -135,7 +144,10 @@ impl Capture {
         // Windows 11: no yellow capture border. Unpackaged desktop apps are
         // allowed this without a prompt; if Windows refuses (older builds),
         // capture still works, just with the border.
-        if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+        // The main session already asked before a still picture is needed.
+        if !first_only
+            && let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+        {
             let _ = op.join();
         }
         let _ = session.SetIsBorderRequired(false);
@@ -151,6 +163,7 @@ impl Capture {
         // when the two lined up.
         let refresh = refresh_hz(monitor);
         match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: EVERY_FRAME_HNS }) {
+            _ if first_only => {}
             Ok(()) => log::info!("capture: {refresh} Hz monitor, taking every frame"),
             Err(e) => log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})"),
         }
@@ -166,6 +179,7 @@ impl Capture {
         .context("watching the capture item")?;
         session.StartCapture()?;
         Ok(Self {
+            monitor,
             _item: item,
             pool,
             session,
@@ -254,6 +268,114 @@ impl Capture {
     }
 }
 
+/// One request at a time, owned by the video loop. The helper closes its
+/// session and pool off the video thread. The frame keeps its texture alive
+/// until the video thread has issued the copy.
+#[derive(Default)]
+pub(super) struct Recovery {
+    still: Still,
+    request: Option<Request>,
+}
+
+struct Request {
+    answer: Receiver<Frame>,
+    cancel: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Recovery {
+    /// Called after the main pool's last read for this tick, even on pause:
+    /// the picture staged for a resume must be up to date too.
+    pub(super) fn tick(&mut self, device: &ID3D11Device, capture: &Capture, drain: Drain) -> Option<Frame> {
+        if self.still.record(drain, self.request.is_some()) {
+            match Request::start(device, capture.monitor) {
+                Ok(request) => self.request = Some(request),
+                Err(e) => {
+                    self.still.finish();
+                    log::debug!("couldn't start capture of a still picture: {e}");
+                }
+            }
+            return None;
+        }
+        let request = self.request.as_ref()?;
+        if drain.frames > 0 {
+            request.cancel.store(true, Ordering::Relaxed);
+        }
+        let answer = match request.answer.try_recv() {
+            Ok(frame) => Some(frame),
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.request = None;
+        if self.still.finish() && !capture.is_closed() { answer } else { None }
+    }
+
+    /// A replacement pool will deliver its own first picture.
+    pub(super) fn reset(&mut self) {
+        self.still = Still::default();
+        if let Some(request) = &self.request {
+            request.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        // Only at pipeline shutdown, never on a tick. Let go of the device
+        // before a restart, without waiting out the first frame's timeout.
+        if let Some(request) = self.request.take() {
+            request.cancel.store(true, Ordering::Relaxed);
+            let _ = request.thread.join();
+        }
+    }
+}
+
+impl Request {
+    fn start(device: &ID3D11Device, monitor: HMONITOR) -> std::io::Result<Self> {
+        let (send, answer) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let device = device.clone();
+        // HMONITOR is an opaque display handle, valid across threads.
+        let handle = monitor.0 as usize;
+        let thread = std::thread::Builder::new().name("still".into()).spawn(move || {
+            let result = Self::first(&device, HMONITOR(handle as _), &stop);
+            drop(device);
+            match result {
+                Ok(Some(frame)) => {
+                    let _ = send.send(frame);
+                }
+                Ok(None) => {}
+                Err(e) => log::debug!("couldn't capture a still picture: {e:#}"),
+            }
+        })?;
+        Ok(Self { answer, cancel, thread })
+    }
+
+    fn first(device: &ID3D11Device, monitor: HMONITOR, stop: &AtomicBool) -> Result<Option<Frame>> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
+        let result = (|| {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let started = Instant::now();
+            let mut capture = Capture::start(device, monitor, 0, true)?;
+            // Take the first even if a second frame has arrived too.
+            capture.leave_free(Buffers::Check);
+            while !stop.load(Ordering::Relaxed) && !capture.is_closed() {
+                anyhow::ensure!(started.elapsed() < Duration::from_millis(250), "no first frame in 250 ms");
+                if let Some(frame) = capture.take()? {
+                    return Ok(Some(frame));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(None)
+        })();
+        unsafe { RoUninitialize() };
+        result
+    }
+}
+
 /// When the compositor made the frame: `SystemRelativeTime`, which is QPC
 /// in 100 ns units, the clock `super::clock::now_hns` reads.
 fn compositor_time(frame: &Direct3D11CaptureFrame) -> Option<i64> {
@@ -321,8 +443,6 @@ mod tests {
     #[test]
     #[ignore = "captures the screen of the Windows PC it runs on"]
     fn hardware_a_new_capture_hands_over_a_still_screen_at_once() -> Result<()> {
-        use std::time::{Duration, Instant};
-
         let (device, _context) = crate::platform::video::create_device()?;
         for kept in [0, 5, 5, 0] {
             let started = Instant::now();
@@ -339,10 +459,11 @@ mod tests {
         }
         Ok(())
     }
+
     /// Shows a small window that changes colour at every refresh `frames`
     /// times, red and blue in turn, then turns green and stays so. Returns
-    /// once it has been green for `hold`.
-    fn flash_then_green(frames: u32, hold: std::time::Duration) -> Result<()> {
+    /// after `hold` with the time it asked to present green.
+    fn flash_then_green(frames: u32, hold: Duration) -> Result<Instant> {
         use windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
         use windows::Win32::Graphics::Dxgi::*;
@@ -371,6 +492,7 @@ mod tests {
                 ..Default::default()
             };
             let chain = factory.CreateSwapChainForHwnd(&device, window, &desc, None, None)?;
+            let mut stopped = Instant::now();
             for i in 0..=frames {
                 let colour = match i {
                     i if i == frames => [0.0, 1.0, 0.0, 1.0],
@@ -381,12 +503,15 @@ mod tests {
                 let mut view: Option<ID3D11RenderTargetView> = None;
                 device.CreateRenderTargetView(&target, None, Some(&mut view))?;
                 context.ClearRenderTargetView(view.as_ref().context("no view")?, &colour);
+                if i == frames {
+                    stopped = Instant::now();
+                }
                 chain.Present(1, DXGI_PRESENT(0)).ok()?;
             }
             std::thread::sleep(hold);
             DestroyWindow(window)?;
+            Ok(stopped)
         }
-        Ok(())
     }
 
     /// The window of `flash_then_green` is green in this frame.
@@ -419,41 +544,99 @@ mod tests {
     #[test]
     #[ignore = "shows a small flashing window on the Windows PC it runs on and captures the screen"]
     fn hardware_a_picture_that_stops_is_captured_with_one_buffer_free() -> Result<()> {
-        use std::time::{Duration, Instant};
-
         let (device, context) = crate::platform::video::create_device()?;
         let mut lost = Vec::new();
         for buffers in [Buffers::Both, Buffers::One] {
             let mut capture = Capture::new(&device, monitor(0), 5)?;
-            let mut green = 0;
+            let mut recovery = Recovery::default();
+            let mut green = Vec::new();
+            let mut recovered = Vec::new();
             const TRIES: u32 = 40;
             for i in 0..TRIES {
                 let window = std::thread::spawn(move || flash_then_green(60 + i, Duration::from_millis(300)));
-                let (mut last, mut held) = (false, 0);
+                let mut first = None;
+                let mut held = 0;
                 let mut next = Instant::now();
                 while !window.is_finished() {
                     next += Duration::from_nanos(8_333_333);
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
-                    match capture.take()? {
-                        Some(frame) => {
-                            held += u32::from(frame.drain.one_buffer);
-                            // The frame after the window closed shows none.
-                            let now = is_green(&device, &context, &frame.texture)?;
-                            last |= now;
-                            capture.leave_free(buffers);
-                        }
-                        // As `crate::thrift` does.
-                        None => capture.leave_free(Buffers::Both),
+                    let latest = capture.take()?;
+                    let drain = latest.as_ref().map_or(Drain::NONE, |f| f.drain);
+                    held += u32::from(drain.one_buffer);
+                    capture.leave_free(if latest.is_some() { buffers } else { Buffers::Both });
+                    let still = recovery.tick(&device, &capture, drain);
+                    if let Some(frame) = &still {
+                        assert!(latest.is_none());
+                        assert!(!frame.lendable);
+                    }
+                    if let Some(frame) = latest.or(still)
+                        && first.is_none()
+                        && is_green(&device, &context, &frame.texture)?
+                    {
+                        first = Some((Instant::now(), !frame.lendable));
                     }
                 }
-                window.join().unwrap()?;
+                let stopped = window.join().unwrap()?;
                 assert!(buffers == Buffers::Both || held > 10, "one buffer was free for only {held} reads");
-                green += u32::from(last);
+                if let Some((seen, helper)) = first {
+                    let delay = seen.duration_since(stopped);
+                    green.push(delay);
+                    if helper {
+                        recovered.push(delay);
+                    }
+                }
             }
-            println!("{buffers:?}: the last picture was captured in {green} of {TRIES}");
-            lost.push(TRIES - green);
+            println!("{buffers:?}: the last picture was captured in {} of {TRIES}", green.len());
+            lost.push(TRIES as usize - green.len());
+            for (what, mut times) in [("all", green), ("from the helper", recovered)] {
+                times.sort_unstable();
+                if !times.is_empty() {
+                    println!(
+                        "{} {what}: {:?} to {:?} after green, median {:?}",
+                        times.len(), times[0], times.last().unwrap(), times[times.len() / 2]
+                    );
+                }
+            }
         }
         assert_eq!(lost, [0, 0]);
+        Ok(())
+    }
+
+    /// Force requests while the window is still flashing. Alternate half
+    /// seconds with and without a request, counting empty reads at 120 fps.
+    #[test]
+    #[ignore = "shows a small flashing window on the Windows PC it runs on and captures the screen"]
+    fn hardware_a_second_capture_while_the_picture_moves() -> Result<()> {
+        let (device, _context) = crate::platform::video::create_device()?;
+        let mut capture = Capture::new(&device, monitor(0), 0)?;
+        let hz = capture.refresh_hz();
+        anyhow::ensure!(hz >= 120, "needs at least 120 Hz");
+        let window = std::thread::spawn(move || flash_then_green(22 * hz, Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(300));
+        let mut next = Instant::now();
+        let mut empty = [0; 2];
+        let mut late = [0; 2];
+        let interval = Duration::from_nanos(8_333_333);
+        for block in 0..40 {
+            let with = block % 2;
+            let mut request = None;
+            for tick in 0..60 {
+                next += interval;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                late[with] += usize::from(next.elapsed() > interval);
+                empty[with] += usize::from(capture.take()?.is_none());
+                capture.leave_free(Buffers::One);
+                if with == 1 && tick == 0 {
+                    request = Some(Request::start(&device, capture.monitor)?);
+                }
+            }
+            if let Some(request) = request {
+                request.answer.try_recv()?;
+            }
+        }
+        let finished = Instant::now();
+        assert!(window.join().unwrap()? > finished);
+        println!("1200 ticks each, without and with 20 requests: {empty:?} empty, {late:?} late");
         Ok(())
     }
 }

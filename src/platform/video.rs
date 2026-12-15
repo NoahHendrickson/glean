@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::Interface;
 
-use super::capture::{Capture, Frame, device_name, monitor};
+use super::capture::{Capture, Frame, Recovery, device_name, monitor};
 use super::clock::now_hns;
 use super::nvenc::{EncodedPacket, Encoder, EncoderSettings};
 use super::thumbs::Thumbnailer;
@@ -449,6 +449,7 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
     let mut frame_wait = FrameWait::new(fps);
     let mut read_phase = ReadPhase::new(capture.refresh_hz(), fps);
     let mut thrift = Thrift::new(fps);
+    let mut recovery = Recovery::default();
 
     while !shared.stop.load(Ordering::Relaxed) {
         let due = next_tick + read_phase.offset();
@@ -504,6 +505,13 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
             had_error = false;
             health.set_capture_error(None);
         }
+        // Only the encoder gets the still picture. Timing and holds go by
+        // what the main pool delivered, including on the tick it arrives.
+        let latest = if shared.stop.load(Ordering::Relaxed) {
+            latest
+        } else {
+            latest.or(recovery.tick(&device, &capture, drain))
+        };
         thumbs.poll(&context);
         if let Some(f) = &latest {
             let needs_new = encoder.as_ref().is_none_or(|e| e.size() != (f.width & !1, f.height & !1));
@@ -565,6 +573,7 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
             }
             read_phase = ReadPhase::new(capture.refresh_hz(), fps);
             thrift = Thrift::new(fps);
+            recovery.reset();
         }
         // Ticks while nothing is kept (buffer paused, no recording) are left
         // out; the gap they leave starts a new run.
