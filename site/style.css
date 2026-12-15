@@ -221,7 +221,8 @@ body {
 }
 
 /* The overlay demo's hint (overlay.js): a line hung under the download links, out of the
-   column's height so the frame's own pieces stay on its middle line. Cream like the line
+   column's height so the frame's own pieces stay on its middle line. It stands a little
+   apart from the links and a size larger (15px where they are 13px). Cream like the line
    above it: on the graded ground anything fainter is hard to read. The key is
    drawn as the overlay draws its key caps (view.rs KEY_*: 22 tall for 12px text, 7 each
    side, 4 corners, the raised face). Without JavaScript there is no demo and no hint.
@@ -232,7 +233,7 @@ body {
 .js .try {
   position: absolute;
   left: -6px;
-  top: calc(100% + 14px);
+  top: calc(100% + 48px);
   display: inline-flex;
   align-items: center;
   white-space: nowrap;
@@ -241,7 +242,7 @@ body {
   border-radius: 6px;
   background: none;
   color: var(--cream);
-  font: 400 clamp(20px, calc(13px / var(--e) / var(--g)), 28px)/1.35 var(--sans);
+  font: 400 clamp(23px, calc(15px / var(--e) / var(--g)), 32px)/1.35 var(--sans);
   text-align: left;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
@@ -342,7 +343,7 @@ body {
 
   .meta { font-size: 15px; gap: 4px; white-space: normal; }
 
-  .js .try { position: static; margin: -10px 0 0 -6px; font-size: 15px; white-space: normal; }
+  .js .try { position: static; margin: 8px 0 0 -6px; font-size: 17px; white-space: normal; }
 
   .portrait {
     order: 4;
