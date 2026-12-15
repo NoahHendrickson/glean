@@ -120,10 +120,30 @@ impl Capture {
     /// keep `kept` frames. The first frame, the screen as it is, comes at
     /// once, however still the screen.
     pub fn new(device: &ID3D11Device, monitor: HMONITOR, kept: usize) -> Result<Self> {
-        Self::start(device, monitor, kept, false)
+        // Windows 11 allows unpackaged desktop apps to hide the yellow
+        // capture border without a prompt. If Windows refuses, capture
+        // still works with the border.
+        let request_access = || {
+            if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+                let _ = op.join();
+            }
+        };
+        let log_interval = |refresh, interval| match interval {
+            Ok(()) => log::info!("capture: {refresh} Hz monitor, taking every frame"),
+            Err(e) => log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})"),
+        };
+        Self::start(device, monitor, kept, request_access, log_interval)
     }
 
-    fn start(device: &ID3D11Device, monitor: HMONITOR, kept: usize, first_only: bool) -> Result<Self> {
+    /// Ask for access just before setting the border and report the interval
+    /// while it is known, even if starting capture then fails.
+    fn start(
+        device: &ID3D11Device,
+        monitor: HMONITOR,
+        kept: usize,
+        request_access: impl FnOnce(),
+        report_interval: impl FnOnce(u32, windows::core::Result<()>),
+    ) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForMonitor(monitor) }.context("creating capture item for monitor")?;
@@ -140,15 +160,7 @@ impl Capture {
         )?;
         let session = pool.CreateCaptureSession(&item)?;
 
-        // Windows 11: no yellow capture border. Unpackaged desktop apps are
-        // allowed this without a prompt; if Windows refuses (older builds),
-        // capture still works, just with the border.
-        // The main session already asked before a still picture is needed.
-        if !first_only
-            && let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-        {
-            let _ = op.join();
-        }
+        request_access();
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(true);
         // Ask for every frame the screen produces. Left alone, Windows hands
@@ -161,11 +173,8 @@ impl Capture {
         // arriving roughly once per encoder tick, some were missed in bursts
         // when the two lined up.
         let refresh = refresh_hz(monitor);
-        match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: EVERY_FRAME_HNS }) {
-            _ if first_only => {}
-            Ok(()) => log::info!("capture: {refresh} Hz monitor, taking every frame"),
-            Err(e) => log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})"),
-        }
+        let interval = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: EVERY_FRAME_HNS });
+        report_interval(refresh, interval);
         // The item closes if the monitor goes away (unplugged, powered off,
         // a display mode change). No more frames come after that, so the
         // video thread checks `is_closed` and restarts capture.

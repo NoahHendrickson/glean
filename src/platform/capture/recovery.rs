@@ -104,7 +104,8 @@ impl Request {
                 return Ok(None);
             }
             let started = Instant::now();
-            let mut capture = Capture::start(device, monitor, 0, true)?;
+            // The main session already asked for access and logged the interval.
+            let mut capture = Capture::start(device, monitor, 0, || {}, |_, _| {})?;
             // Take the first even if a second frame has arrived too.
             capture.leave_free(Buffers::Check);
             while !stop.load(Ordering::Relaxed) && !capture.is_closed() {
