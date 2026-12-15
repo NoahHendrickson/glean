@@ -9,6 +9,7 @@
 pub mod audio_timeline;
 pub mod busy;
 pub mod chime;
+pub mod chime_volume;
 pub mod config;
 pub mod disk_ring;
 pub mod feedback;

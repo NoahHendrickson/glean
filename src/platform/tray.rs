@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
 };
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_DWORD, RegCloseKey,
@@ -555,17 +555,60 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-/// A chime for a save, unless `notice.sound` is off. Asynchronous: Windows
-/// reads the WAV (`crate::chime`) while it plays, so it must be `'static`.
+/// A chime for a save, unless `notice.sound` is off, at `notice.volume`.
 fn chime(chime: Chime) {
-    if !app::NOTICE_SOUND.load(Ordering::Relaxed) {
+    if app::NOTICE_SOUND.load(Ordering::Relaxed) {
+        play_chime(chime, app::NOTICE_VOLUME.load(Ordering::Relaxed));
+    }
+}
+
+/// Until when the last failure chime plays.
+static FAILURE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The Settings panel's preview: the clip chime at the volume being
+/// chosen, before it is saved. The panel asks only while the sound is on
+/// in what it shows, so the saved `notice.sound` is not asked again: a
+/// chime just unmuted is heard before its save lands. Not while a failure
+/// chime plays, which it would cut off.
+fn preview_chime(volume: u8) {
+    if FAILURE_UNTIL.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until) {
         return;
     }
-    let wav = chime.wav();
+    play_chime(Chime::ClipSaved, volume);
+}
+
+/// `chime` at `volume` (`crate::chime_volume`), silent at 0. Windows
+/// plays it asynchronously from these static copies of the embedded WAVs
+/// (`crate::chime`) at that volume, so they are rebuilt for a new volume
+/// only after stopping any chime still playing.
+fn play_chime(chime: Chime, volume: u8) {
+    if volume == 0 {
+        return;
+    }
+    type Wavs = [Box<[u8]>; Chime::ALL.len()];
+    static WAVS: Mutex<Option<(u8, Wavs)>> = Mutex::new(None);
+    let mut cache = WAVS.lock().unwrap_or_else(PoisonError::into_inner);
+    let wavs = match &mut *cache {
+        Some((v, wavs)) if *v == volume => wavs,
+        slot => {
+            // The order matters: Windows may still be reading the old copies,
+            // so they are freed (by `insert`, which drops them) only after
+            // the sound has stopped. With no sound named, PlaySound stops the
+            // one playing. If that fails they stay, and nothing new plays.
+            if slot.is_some() && !unsafe { PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0)) }.as_bool() {
+                log::warn!("chime: couldn't stop the chime playing, so the volume stays as it was");
+                return;
+            }
+            &mut slot.insert((volume, Chime::ALL.map(|c| crate::chime_volume::scale_wav(c.wav(), volume).into_boxed_slice()))).1
+        }
+    };
+    let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
     // SND_MEMORY takes the bytes through the string pointer.
     let ok = unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
     if !ok.as_bool() {
         log::warn!("chime: PlaySound failed");
+    } else if chime == Chime::ClipFailed {
+        *FAILURE_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + chime.duration());
     }
 }
 
@@ -753,6 +796,7 @@ fn toggle_overlay(hwnd: HWND) {
 fn overlay_action(hwnd: HWND, action: Action) {
     match action {
         Action::SaveClip => save_clip(hwnd),
+        Action::PreviewChime(volume) => preview_chime(volume),
         Action::ToggleRecording => toggle_recording(hwnd),
         Action::ToggleReplay => {
             with_state(|st| {

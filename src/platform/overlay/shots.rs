@@ -108,6 +108,32 @@ fn hover(p: &mut Panel, text: &super::render::Text, id: Id) {
 /// What a scene does to the panel before it is painted.
 type Setup = fn(&mut Panel, &super::render::Text);
 
+/// The Settings tab scrolled to its end, where the chime volume is, with
+/// the volume at `volume`.
+fn chime_row(p: &mut Panel, text: &super::render::Text, volume: u8) {
+    p.model.settings.notice.volume = volume;
+    p.tab = Tab::Settings;
+    p.scroll[Tab::Settings.index()] = f32::MAX;
+    p.relayout(text);
+}
+
+/// The chime row at 67%, the focus `presses` Tabs on from the saved
+/// notice: the mute button, the slider, then Test.
+fn chime_tab(p: &mut Panel, text: &super::render::Text, presses: usize) {
+    chime_row(p, text, 67);
+    p.focus = Some(Id::Select(Select::Notice));
+    for _ in 0..presses {
+        p.key_down(VK_TAB, Default::default());
+    }
+    p.relayout(text);
+}
+
+/// The pointer on the volume slider's thumb.
+fn volume_thumb(p: &Panel) -> (f32, f32) {
+    let r = rect_of(p, Id::Volume);
+    (super::view::slider_x(r, p.settings().notice.volume), r.center_y())
+}
+
 /// The settings menu after a check that failed for a reason too long for
 /// its row.
 fn long_check_failure(p: &mut Panel, text: &super::render::Text) {
@@ -402,6 +428,52 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.model.capture_label = "Starting capture".into();
             p.relayout(t);
         }),
+        // The chime volume slider, at the default (67%) unless named.
+        ("settings-chime-rest", |p, t| chime_row(p, t, 67)),
+        ("settings-chime-hover", |p, t| {
+            chime_row(p, t, 67);
+            let (x, y) = volume_thumb(p);
+            p.mouse_move(x, y);
+            p.relayout(t);
+        }),
+        // Taken by the thumb and dragged down to 40%, the button still held.
+        ("settings-chime-dragging", |p, t| {
+            chime_row(p, t, 67);
+            let (x, y) = volume_thumb(p);
+            p.mouse_move(x, y);
+            p.mouse_down(x, y);
+            let to = super::view::slider_x(rect_of(p, Id::Volume), 40);
+            p.mouse_move(to, y);
+        }),
+        // At 0: "Off", the muted speaker, and Test dimmed (nothing to
+        // play); the slider still works.
+        ("settings-chime-off", |p, t| chime_row(p, t, 0)),
+        ("settings-chime-max", |p, t| chime_row(p, t, 100)),
+        // Reached with Tab from the saved notice, past the mute button: the
+        // focus ring.
+        ("settings-chime-keyboard", |p, t| chime_tab(p, t, 2)),
+        // `notice.sound = false` in reverie.toml: muted, the slider dimmed
+        // at its kept value, Test dimmed.
+        ("settings-chime-disabled", |p, t| {
+            p.model.settings.notice.sound = false;
+            chime_row(p, t, 67);
+        }),
+        // The mute button and Test.
+        ("settings-chime-mute-hover", |p, t| {
+            chime_row(p, t, 67);
+            hover(p, t, Id::Mute);
+        }),
+        // Just clicked: muted, the pointer still on the button.
+        ("settings-chime-muted", |p, t| {
+            chime_row(p, t, 67);
+            click(p, t, Id::Mute);
+        }),
+        ("settings-chime-mute-keyboard", |p, t| chime_tab(p, t, 1)),
+        ("settings-chime-test-hover", |p, t| {
+            chime_row(p, t, 67);
+            hover(p, t, Id::TestChime);
+        }),
+        ("settings-chime-test-keyboard", |p, t| chime_tab(p, t, 3)),
     ]
 }
 
