@@ -389,7 +389,8 @@ body {
 /* Narrow and portrait windows: the same pieces, stacked */
 
 @media (max-width: 1060px), (max-aspect-ratio: 13/10) {
-  .hero { display: block; min-height: 0; padding: 40px 24px 56px; }
+  /* The blue still fills the window, with the pieces in its middle when it is taller than they are */
+  .hero { display: flex; flex-direction: column; justify-content: center; padding: 40px 24px 56px; }
 
   .stage {
     zoom: 1;
