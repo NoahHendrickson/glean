@@ -1,10 +1,11 @@
 // Live dither for the portrait.
 //
 // The source is the page's own 1-bit portrait (img/portrait.svg, 121 x 199 cells).
-// Its exact pixel pattern is kept: ink stays black, and every bare cell takes a
-// colour from how lit its area is (dead in deep shadow, loose specks, a blue
-// half-light, orange light, an orange and cream checker in the brightest planes).
-// The figure has no outline; its edge fades into black.
+// Its exact pixel pattern is kept: ink is left clear, so the page shows through, and
+// every bare cell takes a colour from how lit its area is (dead in deep shadow, loose
+// specks, a blue half-light, orange light, an orange and cream checker in the
+// brightest planes).
+// The figure has no outline; its edge fades into the page.
 //
 // Motion: a wind blows exactly diagonally, up and to the right, on the grid. Lit
 // pixels break off her and step away along it one cell at a time, cooling from
@@ -29,11 +30,12 @@
   canvas.style.setProperty('--ty', String(PAD_T / SRC_ROWS));
   var ctx = canvas.getContext('2d');
 
-  // Ramp from shadow to light (null is the page showing through: deep blue half-light,
-  // orange, cream) and the loose specks scattered through the shadows
+  // Ramp from shadow to light (null is the page showing through; a blue half-light a
+  // little lighter than the page; orange; cream) and the loose specks scattered through
+  // the shadows, half of them that blue
   var pal = {
-    ramp: [null, '#082a66', '#f08c2c', '#f6e7cc'],
-    specks: ['#082a66', '#082a66', '#082a66', '#55c25a', '#c45ad6', '#f6e7cc']
+    ramp: [null, '#2f78dc', '#f08c2c', '#f6e7cc'],
+    specks: ['#2f78dc', '#2f78dc', '#2f78dc', '#55c25a', '#c45ad6', '#f6e7cc']
   };
 
   function rgba(hex) {
@@ -111,12 +113,12 @@
       outside = grow;
     }
     // Count everything outside the figure as full shadow before blurring, so the
-    // figure's edge darkens into the black instead of lighting up as a rim
+    // figure's edge fades into the page instead of lighting up as a rim
     var dark = new Float32Array(n);
     for (i = 0; i < n; i++) dark[i] = outside[i] ? 1 : ink[i];
     var dense = blur(dark, SRC_COLS, SRC_ROWS, .75);
 
-    // Dead patches: soft blotches of black through the busy orange at the bottom
+    // Dead patches: soft blotches of bare page through the busy orange at the bottom
     // middle, strongest around the chest and fading out toward the face and sides
     var noise = new Float32Array(n);
     for (i = 0; i < n; i++) noise[i] = hash(i + 5 * n);
@@ -158,11 +160,17 @@
     px[j] = c[0]; px[j + 1] = c[1]; px[j + 2] = c[2]; px[j + 3] = c[3];
   }
 
-  // Tone bands: below SHADOW nothing, loose specks up to MID, a blue scatter up to
-  // LIGHT, then orange into the orange and cream checker
+  // Tone bands, read on the lifted tone (below): sparse specks under SHADOW, denser
+  // specks up to MID, the blue half-light up to LIGHT, then orange into the orange and
+  // cream checker
   var SHADOW = .3, MID = .45, LIGHT = .6;
+  // Cells are coloured as if this much lighter than their tone, so on the raw tone the
+  // bands fall at .18 / .33 / .48 and the cream checker starts at .66. prepare() picks
+  // dead patches and break-away cells from the unlifted tone.
+  var LIFT = .12;
 
   function colourOf(i, x, y, v, g) {
+    v += LIFT;
     if (v < SHADOW) return g < .22 ? specks[pick[i]] : clear;
     if (v < MID) return g < .6 ? specks[pick[i]] : clear;
     if (v < LIGHT) return g < .08 ? specks[pick[i]] : ramp[1];
@@ -175,7 +183,7 @@
   var WX = 1, WY = -1;
 
   // Dashes riding the wind across her; under one the dither is rolled again
-  var DASHES = 70, dashes = [], roll = new Int32Array(n).fill(-1);
+  var DASHES = 70, DASH_LIFT = .12, dashes = [], roll = new Int32Array(n).fill(-1);
   function dash(step, spread) {
     return {
       x: ((Math.random() * (SRC_COLS + 30)) | 0) - 30, y: (Math.random() * (SRC_ROWS + 20)) | 0,
@@ -258,7 +266,7 @@
       for (var x = 0; x < SRC_COLS; x++) {
         var i = y * SRC_COLS + x, v = tone[i], g = grain[i], hit = step >= 0 && roll[i] === step;
         if (!bare[i] || away[i] > step) continue;
-        if (hit) { v += .12; g = hash(i + step * 7919); }
+        if (hit) { v += DASH_LIFT; g = hash(i + step * 7919); }
         var c = colourOf(i, x, y, v, g);
         if (c !== clear) put(x, y, c);
       }
