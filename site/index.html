@@ -24,10 +24,8 @@
       function fit() {
         var w = root.clientWidth, h = window.innerHeight;
         if (!w || !h) return;
-        // As style.css: the scale that fits, then .85 of it, but not under .44 while it fits
-        var f = Math.min(w / 2560, h / 1440, 1.5);
-        root.style.setProperty('--fit', String(f));
-        root.style.setProperty('--s', String(Math.max(Math.min(f, .44), f * .85)));
+        // The scale at which the 2560 x 1440 stage fits; style.css works the rest out from it
+        root.style.setProperty('--fit', String(Math.min(w / 2560, h / 1440, 1.5)));
       }
       fit();
       window.addEventListener('resize', fit);

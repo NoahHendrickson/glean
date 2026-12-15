@@ -15,11 +15,13 @@
   --deep: #071b3f;
 
   /* The first screen is drawn on a 2560 x 1440 stage, like the Figma frame. --fit is the
-     scale at which the stage just fits the window. It is drawn at .85 of that, with room
-     around it, but while it fits never under .44, so the text stays readable in small
-     windows. The inline script in index.html sets both again as plain numbers. */
+     scale at which the stage just fits the window; the inline script in index.html sets
+     it again as a plain number. The stage is drawn at .7 of that, with room around it,
+     but not under .36 in small windows. --e is the real scale of the copy: .8 of the
+     stage's, as in the frame, but not under .4, where the pitch is 20px. */
   --fit: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
-  --s: max(min(var(--fit), .44), var(--fit) * .85);
+  --s: max(min(var(--fit), .36), var(--fit) * .7);
+  --e: max(.4, var(--fit) * .56);
   color-scheme: light;
 }
 
@@ -78,11 +80,11 @@ body {
 /* Portrait: a live dither drawn by dither.js. The canvas is wider and taller than the
    art so the pixels that break off have room to drift; --wx and --hy (canvas size over
    the art's) and --ty (extra rows on top, over the art's rows) keep the art itself at
-   530, 150, 621 x 1020. */
+   150 down, 621 x 1020. It sits 150 further left than the frame's 530. */
 
 .portrait {
   position: absolute;
-  left: 530px;
+  left: 380px;
   top: calc(150px - 1020px * var(--ty, 0));
   width: calc(621px * var(--wx, 1));
   height: calc(1020px * var(--hy, 1));
@@ -96,14 +98,13 @@ body {
 
 /* Copy column */
 
-/* The copy is the Figma frame's at 1.25 times its size, drawn at --c: .8 on big screens
-   (a window about 1800 wide and up, --fit .7), which is the frame's own proportions,
-   easing up to 1 by a 1440-wide window (--fit .5625) so the text stays readable as the
-   stage shrinks.
+/* The copy is the Figma frame's at 1.25 times its size. --c is its zoom inside the
+   stage: .8, the frame's own proportions, on big screens, and more where --e has
+   stopped shrinking.
    The copy's own offsets are divided by --c because zoom scales them too. It keeps the
    frame's left edge, 1423, and the frame's middle line, 678.3. */
 .copy {
-  --c: clamp(.8, calc(1.818 - 1.4545 * var(--fit)), 1);
+  --c: calc(var(--e) / var(--s));
   zoom: var(--c);
   position: absolute;
   left: calc(1423px / var(--c));
@@ -142,8 +143,12 @@ body {
 /* Lines break where the markup does on desktop; the spans run together when stacked */
 .pitch span { display: block; white-space: nowrap; }
 
+/* The button and the lines under it stop shrinking a little before the rest, at a real
+   scale of .48, where the button's label is 13px */
 .get {
-  margin-top: 40px;
+  --g: max(1, calc(.48 / var(--e)));
+  zoom: var(--g);
+  margin-top: calc(40px / var(--g));
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -195,7 +200,7 @@ body {
   display: grid;
   gap: 10px;
   white-space: nowrap;
-  font: 400 clamp(20px, calc(13px / var(--s) / var(--c)), 28px)/1.35 var(--sans);
+  font: 400 clamp(20px, calc(13px / var(--e) / var(--g)), 28px)/1.35 var(--sans);
 }
 
 .meta a {
@@ -221,7 +226,7 @@ body {
 }
 
 /* Narrow, portrait and very short windows: the same pieces, stacked. At 1060 wide or
-   600 tall the stage is at about .41 of its size, the smallest its text stays readable. */
+   600 tall the stage would fit at about .41 of its size, too small for its text. */
 
 @media (max-width: 1060px), (max-aspect-ratio: 13/10), (max-height: 600px) {
   /* The blue still fills the window, with the pieces in its middle when it is taller than they are */
@@ -254,6 +259,7 @@ body {
 
   .get {
     order: 3;
+    zoom: 1;
     margin-top: 32px;
     flex-direction: column;
     align-items: flex-start;
