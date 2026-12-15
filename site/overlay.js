@@ -1352,9 +1352,11 @@
       const w = Math.min(widest, 380, 920 - 16);
       const divider = choices.findIndex((c) => c.divider);
       const listH = 8 + choices.length * 28 + (divider >= 0 ? 9 : 0);
-      // Below its button, or above when there is more room there
-      const below = 824 - 8 - (anchor.y + anchor.h + 4);
-      const above = anchor.y - 4 - 8;
+      // Below its button, or above when there is more room there, in the part of the
+      // panel the window shows
+      const shown = shownPart();
+      const below = Math.min(shown.y + shown.h, 824) - 8 - (anchor.y + anchor.h + 4);
+      const above = anchor.y - 4 - Math.max(shown.y, 0) - 8;
       const top = listH <= below || below >= above ? anchor.y + anchor.h + 4 : anchor.y - 4 - listH;
       const x = anchor.x + w <= 920 - 8 ? anchor.x : Math.max(anchor.x + anchor.w - w, 8);
 
@@ -1383,15 +1385,19 @@
       btn.setAttribute('aria-expanded', 'true');
       btn.setAttribute('aria-controls', id);
       shield.hidden = false;
-      setHighlight(d.highlight);
+      panTo(boxOf(el));
+      setHighlight(d.highlight, true);
       refresh();
     }
 
-    function setHighlight(i) {
+    // `reveal`: from the keyboard or on opening, pan so the highlighted row shows
+    function setHighlight(i, reveal) {
       if (!state.dropdown || !list) return;
       state.dropdown.highlight = i;
-      list.querySelectorAll('.rv-option').forEach((r, j) => r.classList.toggle('lit', j === i));
+      const rows = list.querySelectorAll('.rv-option');
+      rows.forEach((r, j) => r.classList.toggle('lit', j === i));
       selectButtons[state.dropdown.key].setAttribute('aria-activedescendant', `rv-list-${i}`);
+      if (reveal && rows[i]) panTo(boxOf(rows[i]));
     }
 
     // Pick a row and close the list; the gear menu's checkbox and updates row leave it
@@ -1430,7 +1436,7 @@
         default: return;
       }
       e.preventDefault();
-      if (next != null) setHighlight(next);
+      if (next != null) setHighlight(next, true);
     }
 
     // The gear menu's rows. None of them reaches outside the page.
@@ -1802,15 +1808,20 @@
 
     // -------------------------------------------------------------------------------
     // Fit: the panel at its own size, or scaled down to fit the window. When that would
-    // make the text too small to read (a phone), it is shown at a fixed readable scale
-    // instead and panned with a finger or the wheel.
+    // make the text too small to read (a phone, a short window, a high browser zoom), it
+    // is shown at a readable scale instead and panned with a finger or the wheel: as
+    // large as fills one side of the window, up to PAN_SCALE, and never under PAN_MIN,
+    // where the panel's 13px text is drawn at 10px.
 
-    const WHOLE_MIN = 0.7, PAN_SCALE = 0.85;
+    const WHOLE_MIN = 0.7, PAN_SCALE = 0.85, PAN_MIN = 10 / 13;
+    let scale = 1, panning = false;
     function fit() {
       const w = window.innerWidth - 32, hh = window.innerHeight - 32 - 34;
       const whole = Math.min(1, w / 920, hh / 824);
       const pan = whole < WHOLE_MIN;
-      const s = pan ? Math.min(PAN_SCALE, Math.max(w / 920, hh / 824)) : whole;
+      const s = pan ? Math.max(Math.min(PAN_SCALE, Math.max(w / 920, hh / 824)), PAN_MIN) : whole;
+      scale = s;
+      panning = pan;
       root.classList.toggle('rv-pan', pan);
       panel.style.zoom = String(s);
       // A browser without `zoom` scales with a transform and a sized frame instead
@@ -1825,6 +1836,24 @@
       const r = scroller.getBoundingClientRect();
       frame.style.left = Math.round(r.left) - r.left + 'px';
       frame.style.top = Math.round(r.top) - r.top + 'px';
+    }
+
+    // The part of the panel the window shows, in panel units: all of it, or while
+    // panning, what the frame is scrolled to
+    function shownPart() {
+      if (!panning) return { x: 0, y: 0, w: 920, h: 824 };
+      return { x: scroller.scrollLeft / scale, y: scroller.scrollTop / scale, w: scroller.clientWidth / scale, h: scroller.clientHeight / scale };
+    }
+
+    // While panning, pans the frame so a box of the panel shows, as panel.rs
+    // `scroll_into_view` does for the panel's own lists
+    function panTo(b) {
+      if (!panning) return;
+      const v = shownPart();
+      if (b.y < v.y) scroller.scrollTop = Math.floor(b.y * scale);
+      else if (b.y + b.h > v.y + v.h) scroller.scrollTop = Math.ceil((b.y + b.h) * scale - scroller.clientHeight);
+      if (b.x < v.x) scroller.scrollLeft = Math.floor(b.x * scale);
+      else if (b.x + b.w > v.x + v.w) scroller.scrollLeft = Math.ceil((b.x + b.w) * scale - scroller.clientWidth);
     }
 
     // -------------------------------------------------------------------------------
