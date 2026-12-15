@@ -118,7 +118,6 @@ body {
 .pitch span { display: block; white-space: nowrap; }
 
 .get {
-  position: relative;
   margin-top: 40px;
   display: flex;
   flex-direction: column;
@@ -184,62 +183,6 @@ body {
   border-radius: 2px;
 }
 
-/* The overlay demo's hint (overlay.js): a quiet line hung under the download links, out
-   of the column's height so the frame's own pieces stay on its middle line. The key is
-   drawn as the overlay draws its key caps (view.rs KEY_*: 22 tall for 12px text, 7 each
-   side, 4 corners, the raised face). Without JavaScript there is no demo and no hint. */
-.try { display: none; }
-
-.js .try {
-  position: absolute;
-  left: -6px;
-  top: calc(100% + 14px);
-  display: inline-flex;
-  align-items: center;
-  white-space: nowrap;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: 6px;
-  background: none;
-  color: #eeddbe99;
-  font: 400 clamp(20px, calc(13px / var(--s) / var(--c)), 28px)/1.35 var(--sans);
-  text-align: left;
-  cursor: pointer;
-  transition: color .2s ease;
-  -webkit-tap-highlight-color: transparent;
-}
-
-.try kbd {
-  display: inline-block;
-  min-width: 1.83em;
-  margin: 0 .1em;
-  padding: 0 .58em;
-  border-radius: .33em;
-  background: #575757;
-  box-shadow: 0 0 0 .083em #00000024, 0 0 0 .166em #00000012, inset 0 0 0 .083em #ffffff14;
-  color: #fff;
-  font: 500 .86em/1.83 var(--sans);
-  text-align: center;
-  vertical-align: .06em;
-}
-
-.try-touch { display: none; }
-
-@media (hover: hover) {
-  .try:hover { color: var(--cream); }
-}
-
-.try:focus-visible {
-  outline: 3px solid var(--cream);
-  outline-offset: 2px;
-}
-
-/* Phones and tablets have no Alt key: the same button, worded for a tap */
-@media (hover: none) and (pointer: coarse) {
-  .try-keys { display: none; }
-  .try-touch { display: inline; }
-}
-
 /* Motion */
 
 @keyframes develop { from { opacity: 0; } }
@@ -252,9 +195,10 @@ body {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
-/* Narrow and portrait windows: the same pieces, stacked */
+/* Narrow, portrait and very short windows: the same pieces, stacked. At 1060 wide or
+   600 tall the stage is at about .41 of its size, the smallest its text stays readable. */
 
-@media (max-width: 1060px), (max-aspect-ratio: 13/10) {
+@media (max-width: 1060px), (max-aspect-ratio: 13/10), (max-height: 600px) {
   /* The blue still fills the window, with the pieces in its middle when it is taller than they are */
   .hero { display: flex; flex-direction: column; justify-content: center; padding: 40px 24px 56px; }
 
@@ -302,8 +246,6 @@ body {
   .download svg { width: 18px; height: 18px; }
 
   .meta { font-size: 15px; gap: 4px; white-space: normal; }
-
-  .js .try { position: static; margin: -10px 0 0 -6px; font-size: 15px; white-space: normal; }
 
   .portrait {
     order: 4;

@@ -14,8 +14,6 @@
   <link rel="preload" href="img/portrait.svg" as="image" fetchpriority="high">
   <link rel="stylesheet" href="style.css">
   <script src="dither.js" defer></script>
-  <!-- The overlay demo (Alt+O): only listens until it is first wanted -->
-  <script src="overlay.js" async fetchpriority="low"></script>
   <!-- Without JavaScript there is no live dither: show the plain 1-bit portrait instead -->
   <noscript><style>canvas.portrait { display: none; }</style></noscript>
   <script>
@@ -23,8 +21,6 @@
     // CSS math; this covers browsers that do not accept it inside zoom.
     (function () {
       var root = document.documentElement;
-      // The overlay demo's hint shows only when JavaScript runs
-      root.classList.add('js');
       function fit() {
         var w = root.clientWidth, h = window.innerHeight;
         if (!w || !h) return;
@@ -78,11 +74,6 @@
             <span>Windows 10 and 11 <span aria-hidden="true">&middot;</span> NVIDIA GPU</span>
             <a href="https://github.com/NoahHendrickson/reverie/releases">All releases on GitHub</a>
           </p>
-          <!-- Opens a working copy of the overlay panel over the page (overlay.js) -->
-          <button class="try" type="button" aria-haspopup="dialog">
-            <span class="try-keys">Press <span class="try-caps"><kbd>Alt</kbd> + <kbd>O</kbd></span> to try the overlay</span>
-            <span class="try-touch">Tap to try the overlay</span>
-          </button>
         </div>
       </div>
     </div>
