@@ -1086,14 +1086,23 @@ impl Panel {
         let mute = control(y, CONTROL_H);
         let icon = if heard { Icon::Speaker } else { Icon::SpeakerMuted };
         b.push(mute, Some(Id::Mute), true, Kind::IconButton { icon, framed: true });
-        let slider = Rect { x: mute.right() + GRID, w: (select_w - CONTROL_H - GRID).max(SLIDER_THUMB), ..mute };
+        let reading_w = text.measure("100%", Font::Control) + 1.0;
+        let (bw, kind) = button(text, "Test", None, ButtonStyle::Secondary, None, None);
+        // On a panel too narrow for the row the slider gives way first, down
+        // to two thumbs wide, so Test stays inside the window. Narrower
+        // still, Test is left out: it could be neither seen nor clicked, and
+        // Tab would stop on it all the same.
+        let after = GRID + reading_w + 2.0 * GRID + bw;
+        let slider_w = (select_w - CONTROL_H - GRID).min(control_w - CONTROL_H - GRID - after).max(2.0 * SLIDER_THUMB);
+        let slider = Rect { x: mute.right() + GRID, w: slider_w, ..mute };
         b.push(slider, Some(Id::Volume), sound, Kind::Slider { value: volume, dragging: self.volume_grab.is_some() });
         let reading = if heard { format!("{volume}%") } else { "Off".to_string() };
-        let reading_w = text.measure("100%", Font::Control) + 1.0;
         let value = Rect { x: slider.right() + GRID, w: reading_w, ..slider };
         b.label(value, reading, Font::Control, Align::Leading, if sound { TEXT } else { TEXT.fade(DISABLED) });
-        let (bw, kind) = button(text, "Test", None, ButtonStyle::Secondary, None, None);
-        b.push(Rect { x: value.right() + 2.0 * GRID, w: bw, ..value }, Some(Id::TestChime), heard, kind);
+        let test = Rect { x: value.right() + 2.0 * GRID, w: bw, ..value };
+        if test.right() <= right + 0.5 {
+            b.push(test, Some(Id::TestChime), heard, kind);
+        }
         y += pitch;
 
         let content_h = y + GRID - viewport.y;

@@ -557,15 +557,19 @@ fn remove_icon(hwnd: HWND) {
 
 /// A chime for a save, unless `notice.sound` is off, at `notice.volume`.
 fn chime(chime: Chime) {
-    play_chime(chime, app::NOTICE_VOLUME.load(Ordering::Relaxed));
+    if app::NOTICE_SOUND.load(Ordering::Relaxed) {
+        play_chime(chime, app::NOTICE_VOLUME.load(Ordering::Relaxed));
+    }
 }
 
 /// Until when the last failure chime plays.
 static FAILURE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// The Settings slider's preview: the clip chime at the volume being
-/// chosen, before it is saved. Not while a failure chime plays, which it
-/// would cut off.
+/// The Settings panel's preview: the clip chime at the volume being
+/// chosen, before it is saved. The panel asks only while the sound is on
+/// in what it shows, so the saved `notice.sound` is not asked again: a
+/// chime just unmuted is heard before its save lands. Not while a failure
+/// chime plays, which it would cut off.
 fn preview_chime(volume: u8) {
     if FAILURE_UNTIL.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until) {
         return;
@@ -573,12 +577,12 @@ fn preview_chime(volume: u8) {
     play_chime(Chime::ClipSaved, volume);
 }
 
-/// `chime` at `volume` (`crate::chime_volume`). Silent while `notice.sound`
-/// is off or at 0. Windows plays it asynchronously from the static copies,
+/// `chime` at `volume` (`crate::chime_volume`), silent at 0. Windows
+/// plays it asynchronously from the static copies,
 /// so they are rebuilt for a new volume only after stopping any chime still
 /// playing.
 fn play_chime(chime: Chime, volume: u8) {
-    if !app::NOTICE_SOUND.load(Ordering::Relaxed) || volume == 0 {
+    if volume == 0 {
         return;
     }
     type Wavs = [Box<[u8]>; Chime::ALL.len()];

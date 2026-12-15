@@ -944,7 +944,10 @@ impl Panel {
         }
         // The app saves the settings and reports them back: only then do
         // they count as saved, and the draft has done its job.
-        if let Some(sent) = self.sent.take_if(|s| s.settings == self.model.settings) {
+        // A change made since then is still to be saved, and says so itself.
+        if let Some(sent) = self.sent.take_if(|s| s.settings == self.model.settings)
+            && self.draft.as_ref().is_none_or(|d| *d == self.model.settings)
+        {
             let note = if self.model.settings_pending {
                 "Saved. Applies when the recording stops."
             } else if sent.restart {
@@ -1412,6 +1415,9 @@ impl Panel {
     /// (`notice.sound`), keeping its volume. Otherwise it is turned on, at
     /// the default volume if it was at 0, and heard once at its new level.
     fn toggle_mute(&mut self, out: &mut Vec<Effect>) {
+        // A volume key still held has been answered here: letting it go
+        // back on the slider must not play the chime a second time.
+        self.volume_stepped = None;
         let n = &self.settings().notice;
         if n.sound && n.volume > 0 {
             self.edit(|c| c.notice.sound = false);
@@ -1661,8 +1667,12 @@ impl Panel {
             // volume slider moves with the pointer and the arrow keys.
             Id::BufferInfo | Id::QualityInfo | Id::Volume => {}
             Id::Mute => self.toggle_mute(&mut out),
-            // Changes nothing: the chime at the level shown.
-            Id::TestChime => out.extend(self.preview_chime()),
+            // Changes nothing: the chime at the level shown. It answers for
+            // a volume key still held, as the mute button does.
+            Id::TestChime => {
+                self.volume_stepped = None;
+                out.extend(self.preview_chime());
+            }
             Id::Select(select) => {
                 if self.dropdown.is_some_and(|d| d.select == select) {
                     self.close_dropdown();
@@ -1915,7 +1925,12 @@ mod tests {
     }
 
     fn sends_settings(effects: &[Effect]) -> bool {
-        effects.iter().any(|e| matches!(e, Effect::Send(Action::ApplySettings(_))))
+        writes(effects) > 0
+    }
+
+    /// How many times the settings were sent to be saved.
+    fn writes(effects: &[Effect]) -> usize {
+        effects.iter().filter(|e| matches!(e, Effect::Send(Action::ApplySettings(_)))).count()
     }
 
     #[test]
@@ -3138,7 +3153,10 @@ mod tests {
         assert_eq!(p.tooltip(Id::Mute), Some(vec!["Mute the chime".to_string()]));
         assert!(enabled(&p, Id::TestChime));
 
-        assert!(previews(&click(&mut p, Id::Mute)).is_empty(), "muting is silent");
+        let out = click(&mut p, Id::Mute);
+        assert!(previews(&out).is_empty(), "muting is silent");
+        assert_eq!(writes(&out), 0, "saved before the pause");
+        assert!(p.save_pending(), "the click sets the pause before the save");
         assert!(!p.settings().notice.sound);
         assert_eq!(p.settings().notice.volume, 40);
         p.relayout(&text);
@@ -3150,9 +3168,11 @@ mod tests {
         assert!(shows(&p, "Off") && !shows(&p, "40%"));
         // Saved the usual way: once, after the pause.
         p.save_at = Some(Instant::now() - Duration::from_millis(1));
-        let saved = sent_settings(p.tick()).expect("saved");
+        let tick = p.tick();
+        assert_eq!(writes(&tick), 1);
+        let saved = sent_settings(tick).expect("saved");
         assert_eq!((saved.notice.sound, saved.notice.volume), (false, 40));
-        assert!(!sends_settings(&p.tick()));
+        assert_eq!(writes(&p.tick()) + writes(&p.on_close()), 0, "saved twice");
     }
 
     #[test]
@@ -3196,11 +3216,15 @@ mod tests {
         let text = Text::new().unwrap();
         let mut p = panel(Config::default());
         p.relayout(&text);
-        assert_eq!(previews(&click(&mut p, Id::TestChime)), [67]);
+        let out = click(&mut p, Id::TestChime);
+        assert_eq!(previews(&out), [67]);
         assert!(p.draft.is_none() && !p.save_pending() && !p.dirty());
-        assert!(!sends_settings(&p.tick()));
+        // Nothing is written at the click, after the pause, or on closing.
+        assert_eq!(writes(&out) + writes(&p.tick()) + writes(&p.on_close()), 0);
 
         // A level not saved yet is the one heard.
+        let mut p = panel(Config::default());
+        p.relayout(&text);
         p.focus = Some(Id::Volume);
         p.key_down(VK_LEFT, Mods::default());
         p.key_up(VK_LEFT, Mods::default());
@@ -3312,11 +3336,89 @@ mod tests {
                 assert!(!p.settings().notice.sound);
             }
             // And it is saved once, as a drag's end would be.
+            assert_eq!(writes(&out), 0, "saved before the pause");
+            assert!(p.save_pending(), "the press sets the pause before the save");
             p.save_at = Some(Instant::now() - Duration::from_millis(1));
-            let saved = sent_settings(p.tick()).expect("saved once");
-            assert_eq!(saved.notice.volume, 50);
-            assert!(!sends_settings(&p.tick()), "saved twice");
+            let tick = p.tick();
+            assert_eq!(writes(&tick), 1);
+            assert_eq!(sent_settings(tick).expect("saved once").notice.volume, 50);
+            assert_eq!(writes(&p.tick()) + writes(&p.on_close()), 0, "saved twice");
         }
+    }
+
+    #[test]
+    fn a_volume_key_held_over_a_button_press_is_not_heard_again() {
+        let text = Text::new().unwrap();
+        let none = Mods::default();
+        // Home to Off, the mute button brings back the default and plays
+        // it; Home let go back on the slider has nothing left to say.
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        p.focus = Some(Id::Volume);
+        p.key_down(VK_HOME, none);
+        p.relayout(&text);
+        assert_eq!(previews(&click(&mut p, Id::Mute)), [67]);
+        p.focus = Some(Id::Volume);
+        assert!(p.key_up(VK_HOME, none).is_none_or(|out| previews(&out).is_empty()));
+
+        // The same for Test: the step to 62 is heard once, at the click.
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        p.focus = Some(Id::Volume);
+        p.key_down(VK_LEFT, none);
+        p.relayout(&text);
+        assert_eq!(previews(&click(&mut p, Id::TestChime)), [62]);
+        p.focus = Some(Id::Volume);
+        assert!(p.key_up(VK_LEFT, none).is_none_or(|out| previews(&out).is_empty()));
+    }
+
+    #[test]
+    fn an_earlier_save_reported_back_does_not_call_a_newer_change_saved() {
+        let text = Text::new().unwrap();
+        let mut p = panel(Config::default());
+        p.relayout(&text);
+        click(&mut p, Id::Mute);
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        let muted = sent_settings(p.tick()).expect("sent");
+        // Unmuted again before the app reports the mute back.
+        p.relayout(&text);
+        click(&mut p, Id::Mute);
+        let mut m = p.model.clone();
+        m.settings = muted;
+        p.set_model(m);
+        assert!(p.status.is_none(), "\"Saved.\" over a change still to be saved");
+        assert!(p.save_pending() && p.settings().notice.sound);
+        // The unmute's own save is the one that says so.
+        p.save_at = Some(Instant::now() - Duration::from_millis(1));
+        let unmuted = sent_settings(p.tick()).expect("sent");
+        let mut m = p.model.clone();
+        m.settings = unmuted;
+        p.set_model(m);
+        assert!(matches!(&p.status, Some(Status::Info(s)) if s.starts_with("Saved.")));
+    }
+
+    #[test]
+    fn on_a_narrow_panel_test_stays_inside_the_window_or_is_left_out() {
+        let text = Text::new().unwrap();
+        let at = |w: f32| {
+            let mut p = Panel::new(super::super::test_model(Config::default()), (w, 944.0));
+            p.tab = Tab::Settings;
+            p.relayout(&text);
+            p
+        };
+        // A 720-wide portrait screen at 150%: the slider gives way and
+        // Test still ends inside the panel's padding.
+        let p = at(416.0);
+        let (slider, test) = (p.rect_of(Id::Volume).unwrap(), p.rect_of(Id::TestChime).expect("Test fits"));
+        assert!(slider.w >= 2.0 * super::super::view::SLIDER_THUMB && slider.w < at(920.0).rect_of(Id::Volume).unwrap().w);
+        assert!(slider.right() < test.x && test.right() <= 416.0 - 24.0 + 0.5, "{test:?}");
+
+        // Too narrow for that: no Test, and Tab from the slider leaves the row.
+        let mut p = at(360.0);
+        assert!(p.rect_of(Id::TestChime).is_none());
+        p.focus = Some(Id::Volume);
+        p.key_down(VK_TAB, Mods::default());
+        assert_ne!(p.focus, Some(Id::TestChime));
     }
 
     #[test]
