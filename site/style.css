@@ -11,16 +11,22 @@
   --mono: "Cinnabar Mono", ui-monospace, Consolas, monospace;
   --out: cubic-bezier(.23, 1, .32, 1);
 
-  /* The first screen is drawn on a 2560 x 1440 stage, like the Figma frame, and scaled to fit.
-     The inline script in index.html sets --s again as a plain number. */
-  --s: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
+  /* The ground: the brand blue glows low on the left and falls away to this navy at the top */
+  --deep: #071b3f;
+
+  /* The first screen is drawn on a 2560 x 1440 stage, like the Figma frame. --fit is the
+     scale at which the stage just fits the window. It is drawn at .85 of that, with room
+     around it, but while it fits never under .44, so the text stays readable in small
+     windows. The inline script in index.html sets both again as plain numbers. */
+  --fit: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
+  --s: max(min(var(--fit), .44), var(--fit) * .85);
   color-scheme: light;
 }
 
 * { box-sizing: border-box; }
 
 html {
-  background: var(--blue);
+  background: var(--deep);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
@@ -28,7 +34,7 @@ html {
 body {
   margin: 0;
   min-height: 100svh;
-  background: var(--blue);
+  background: var(--deep);
   color: var(--cream);
   font-family: var(--sans);
   -webkit-font-smoothing: antialiased;
@@ -38,10 +44,28 @@ body {
 ::selection { background: var(--cream); color: var(--blue); }
 
 .hero {
+  position: relative;
+  isolation: isolate;
   min-height: 100svh;
   display: grid;
   place-items: center;
   overflow: clip;
+  background:
+    radial-gradient(95% 58% at 30% 84%, #3b88f0 0%, var(--blue) 40%, #195ec500 100%),
+    linear-gradient(var(--deep) 0%, #0d3577 42%, var(--blue) 80%, #1450ab 100%);
+}
+
+/* A fine grain over the ground, under everything else: grey noise that lightens and
+   darkens the blue a little */
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='256' height='256'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+  mix-blend-mode: overlay;
+  opacity: .8;
+  pointer-events: none;
 }
 
 .stage {
@@ -73,12 +97,13 @@ body {
 /* Copy column */
 
 /* The copy is the Figma frame's at 1.25 times its size, drawn at --c: .8 on big screens
-   (a window about 1800 wide and up, s = .7), which is the frame exactly, easing up to 1
-   by a 1440-wide window (s = .5625) so the text stays readable as the stage shrinks.
+   (a window about 1800 wide and up, --fit .7), which is the frame's own proportions,
+   easing up to 1 by a 1440-wide window (--fit .5625) so the text stays readable as the
+   stage shrinks.
    The copy's own offsets are divided by --c because zoom scales them too. It keeps the
    frame's left edge, 1423, and the frame's middle line, 678.3. */
 .copy {
-  --c: clamp(.8, calc(1.818 - 1.4545 * var(--s)), 1);
+  --c: clamp(.8, calc(1.818 - 1.4545 * var(--fit)), 1);
   zoom: var(--c);
   position: absolute;
   left: calc(1423px / var(--c));
