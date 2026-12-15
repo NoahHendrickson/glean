@@ -244,38 +244,6 @@ body {
   .try-touch { display: inline; }
 }
 
-/* The first screen fills the window, so a quiet line at its foot says there is more */
-.more {
-  position: absolute;
-  left: 50%;
-  bottom: clamp(12px, 3svh, 30px);
-  transform: translateX(-50%);
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  gap: .6em;
-  padding: 6px 10px;
-  border-radius: 6px;
-  color: #eeddbe99;
-  font: 400 clamp(13px, .95vw, 17px)/1.3 var(--sans);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: color .2s ease;
-  animation: develop .9s ease-out .5s both;
-}
-
-.more svg { width: 1em; height: auto; image-rendering: pixelated; transition: transform .25s var(--out); }
-
-@media (hover: hover) {
-  .more:hover { color: var(--cream); }
-  .more:hover svg { transform: translateY(3px); }
-}
-
-.more:focus-visible {
-  outline: 3px solid var(--cream);
-  outline-offset: 2px;
-}
-
 /* Below the first screen: what recording costs, beside Instant Replay. Ordinary page
    text in a centred column, a little larger on big screens. */
 .measured {
@@ -407,12 +375,7 @@ body {
 @keyframes rise { from { opacity: 0; transform: translateY(18px); } }
 
 .hold .portrait,
-.hold .more,
 .hold .copy > * { animation-play-state: paused; }
-
-@media (prefers-reduced-motion: no-preference) {
-  html { scroll-behavior: smooth; }
-}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -477,8 +440,6 @@ body {
     height: auto;
     margin-top: calc(56px - min(56%, 330px) * 199 / 121 * var(--ty, 0));
   }
-
-  .more { display: none; }
 
   /* The comparison follows on the same page, in the same column */
   .measured { padding: 0 24px 56px; font-size: 16px; }
