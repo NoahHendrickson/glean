@@ -35,7 +35,7 @@ use crate::config::Config;
 use crate::frame_wait::FrameWait;
 use crate::health::{Counter, Health};
 use crate::read_phase::ReadPhase;
-use crate::thrift::Thrift;
+use crate::thrift::{Buffers, Thrift};
 use crate::holds::{Drain, Feed, HoldTracker};
 use crate::media::{HNS_PER_SECOND, Packet, StreamId, TickSpan, VideoParams};
 use crate::replay::ReplayBuffer;
@@ -349,7 +349,7 @@ impl Drop for Pacer {
 /// counted as a wait.
 ///
 /// The budget: the wait's deadline is half a frame interval after `due`,
-/// itself at most 30% of one after the tick (`crate::read_phase`),
+/// itself at most a quarter of one after the tick (`crate::read_phase`),
 /// and the rest of the tick (reading back and submitting to the encoder)
 /// takes under a millisecond; NVENC lock waits in the log stay under 0.5 ms.
 /// A frame submitted after a wait gives the encoder that much less before it
@@ -363,7 +363,7 @@ fn read_pool(
     frame_wait: &mut FrameWait,
     due: i64,
 ) -> Result<(Option<Frame>, i64, Drain)> {
-    let mut latest = capture.latest()?;
+    let mut latest = capture.take()?;
     let mut read_at = now_hns();
     // `active` takes the ring's lock, and only a tick that found nothing
     // asks. The wait is judged from the time after that, so a lock held for
@@ -384,7 +384,7 @@ fn read_pool(
                 read_at = woke;
                 break;
             }
-            latest = capture.latest()?;
+            latest = capture.take()?;
             read_at = now_hns();
         }
     }
@@ -495,12 +495,10 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
         // Only while the encoder keeps frames, and something keeps video:
         // a tick that waited found nothing at first. Before this tick's frame
         // is encoded, so a stutter has both buffers free from here on.
-        let one_free = thrift.record(if drain.waited { 0 } else { drain.frames });
-        let one_free = one_free && sink.lending && shared.active();
-        capture.hold_spare(one_free);
-        if let Some(composed) = drain.newest {
-            read_phase.record(tick, composed, one_free);
-        }
+        let buffers = thrift.record(if drain.waited { 0 } else { drain.frames });
+        let buffers = if sink.lending && shared.active() { buffers } else { Buffers::Both };
+        capture.leave_free(buffers);
+        read_phase.record(drain.oldest, buffers != Buffers::Both);
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;

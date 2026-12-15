@@ -78,11 +78,13 @@ const MAX_HOLD_TICKS: u32 = 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Drain {
     /// Frames taken. 0: nothing new on screen since the last tick. More than
-    /// one: all but the newest were thrown away.
+    /// one: all but one were thrown away.
     pub frames: u32,
     /// Compositor time of the oldest frame taken, if Windows gave it.
     pub oldest: Option<i64>,
-    /// Compositor time of the newest frame taken (the one encoded).
+    /// Compositor time of the newest frame taken: the one encoded, but for
+    /// the tick every quarter second that checks whether the pool still needs
+    /// only one buffer free and encodes the oldest (`crate::thrift`).
     pub newest: Option<i64>,
     /// The tick found nothing at first and waited for a frame
     /// (`crate::frame_wait`); `frames` is what it had in the end. Set by the

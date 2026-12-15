@@ -29,6 +29,7 @@ use windows::core::{BOOL, IUnknown, Interface, PCWSTR, factory};
 
 use crate::holds::Drain;
 use crate::media::HNS_PER_SECOND;
+use crate::thrift::Buffers;
 
 /// The minimum time between captured frames asked of Windows, in 100 ns
 /// units: 1 ms, which is every frame on monitors up to 1000 Hz. Not 0: early
@@ -56,9 +57,10 @@ pub struct Capture {
     /// Frames the pool has room for beyond `POOL_FRAMES`, for the encoder to
     /// keep.
     kept: usize,
-    /// A frame held back so that one buffer is free, not two (`spare`).
+    /// What to leave free until the next read, and which frame that takes.
+    buffers: Buffers,
+    /// A frame held back so that one buffer is free, not two.
     spare: Option<Direct3D11CaptureFrame>,
-    want_spare: bool,
     refresh_hz: u32,
     /// Set by the item's `Closed` event.
     closed: Arc<AtomicBool>,
@@ -70,10 +72,10 @@ pub struct Frame {
     pub texture: ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
-    /// What this call took from the pool, for `crate::holds`: how many
-    /// frames (all but this one thrown away) and the compositor times of the
-    /// oldest and of this one. Its `waited` is false here: the video loop
-    /// sets it.
+    /// What this call took from the pool: how many frames (all but this one
+    /// thrown away) and the compositor times of the oldest and the newest,
+    /// one of which this is (`Buffers`). Its `waited` is false here: the video
+    /// loop sets it.
     pub drain: Drain,
     /// The pool has room for the encoder to keep it.
     pub lendable: bool,
@@ -170,8 +172,8 @@ impl Capture {
             winrt_device,
             size,
             kept,
+            buffers: Buffers::Both,
             spare: None,
-            want_spare: false,
             refresh_hz: refresh,
             closed,
             device: device_name(monitor),
@@ -189,20 +191,14 @@ impl Capture {
         self.kept
     }
 
-    /// Whether to hold one frame back, so that the pool has one buffer free
-    /// between reads instead of two (`crate::thrift`). It is taken from the
-    /// next read that finds a frame to throw away, and handed back at once
-    /// when no longer wanted.
-    pub fn hold_spare(&mut self, want: bool) {
-        self.want_spare = want;
-        if !want {
+    /// What to leave free until the next read (`crate::thrift`). For one
+    /// buffer, a frame is held back: the next read's second, if this one's
+    /// wasn't.
+    pub fn leave_free(&mut self, buffers: Buffers) {
+        self.buffers = buffers;
+        if buffers != Buffers::One {
             self.spare = None;
         }
-    }
-
-    /// Whether one buffer is all that is free.
-    pub fn one_free(&self) -> bool {
-        self.spare.is_some()
     }
 
     fn pool_size(kept: usize) -> i32 {
@@ -219,23 +215,24 @@ impl Capture {
         self.device.as_deref()
     }
 
-    /// The newest frame captured since the last call, if any. Older queued
-    /// frames are dropped (we only ever need the latest image).
-    pub fn latest(&mut self) -> Result<Option<Frame>> {
-        let mut newest: Option<Direct3D11CaptureFrame> = None;
-        let mut drain = Drain { one_buffer: self.one_free(), ..Drain::NONE };
+    /// The newest frame captured since the last call, if any, or the first
+    /// (`leave_free`). The others are dropped.
+    pub fn take(&mut self) -> Result<Option<Frame>> {
+        let mut taken: Option<Direct3D11CaptureFrame> = None;
+        let mut drain = Drain { one_buffer: self.spare.is_some(), ..Drain::NONE };
         while let Ok(frame) = self.pool.TryGetNextFrame() {
+            drain.newest = compositor_time(&frame);
             if drain.frames == 0 {
-                drain.oldest = compositor_time(&frame);
+                drain.oldest = drain.newest;
             }
             drain.frames += 1;
-            let older = newest.replace(frame);
-            if self.want_spare && self.spare.is_none() {
-                self.spare = older;
+            if taken.is_none() || self.buffers == Buffers::Both {
+                taken = Some(frame);
+            } else if self.spare.is_none() {
+                self.spare = Some(frame);
             }
         }
-        let Some(frame) = newest else { return Ok(None) };
-        drain.newest = if drain.frames == 1 { drain.oldest } else { compositor_time(&frame) };
+        let Some(frame) = taken else { return Ok(None) };
         let content = frame.ContentSize()?;
         if content.Width != self.size.Width || content.Height != self.size.Height {
             // Resolution changed: resize the pool; the caller restarts the
@@ -317,6 +314,9 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext,
+    };
 
     #[test]
     #[ignore = "captures the screen of the Windows PC it runs on"]
@@ -328,7 +328,7 @@ mod tests {
             let started = Instant::now();
             let mut capture = Capture::new(&device, monitor(0), kept)?;
             let frame = loop {
-                if let Some(frame) = capture.latest()? {
+                if let Some(frame) = capture.take()? {
                     break frame;
                 }
                 anyhow::ensure!(started.elapsed() < Duration::from_secs(1), "no frame with {kept} kept");
@@ -337,6 +337,123 @@ mod tests {
             assert_eq!(frame.lendable, kept > 0);
             println!("{kept} kept: first frame after {:?}", started.elapsed());
         }
+        Ok(())
+    }
+    /// Shows a small window that changes colour at every refresh `frames`
+    /// times, red and blue in turn, then turns green and stays so. Returns
+    /// once it has been green for `hold`.
+    fn flash_then_green(frames: u32, hold: std::time::Duration) -> Result<()> {
+        use windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+
+        let (device, context) = crate::platform::video::create_device()?;
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("capture test"),
+                WS_POPUP | WS_VISIBLE,
+                100, 100, 64, 64,
+                None, None, None, None,
+            )?;
+            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let chain = factory.CreateSwapChainForHwnd(&device, window, &desc, None, None)?;
+            for i in 0..=frames {
+                let colour = match i {
+                    i if i == frames => [0.0, 1.0, 0.0, 1.0],
+                    i if i % 2 == 0 => [1.0, 0.0, 0.0, 1.0],
+                    _ => [0.0, 0.0, 1.0, 1.0],
+                };
+                let target: ID3D11Texture2D = chain.GetBuffer(0)?;
+                let mut view: Option<ID3D11RenderTargetView> = None;
+                device.CreateRenderTargetView(&target, None, Some(&mut view))?;
+                context.ClearRenderTargetView(view.as_ref().context("no view")?, &colour);
+                chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            }
+            std::thread::sleep(hold);
+            DestroyWindow(window)?;
+        }
+        Ok(())
+    }
+
+    /// The window of `flash_then_green` is green in this frame.
+    fn is_green(device: &ID3D11Device, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D) -> Result<bool> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        desc = D3D11_TEXTURE2D_DESC {
+            Width: 1,
+            Height: 1,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        unsafe {
+            let mut copy = None;
+            device.CreateTexture2D(&desc, None, Some(&mut copy))?;
+            let copy = copy.context("no texture")?;
+            let at = D3D11_BOX { left: 130, top: 130, front: 0, right: 131, bottom: 131, back: 1 };
+            context.CopySubresourceRegion(&copy, 0, 0, 0, 0, texture, 0, Some(&at));
+            let mut map = Default::default();
+            context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let [b, g, r, _] = *(map.pData as *const [u8; 4]);
+            context.Unmap(&copy, 0);
+            Ok(g > 200 && r < 80 && b < 80)
+        }
+    }
+
+    #[test]
+    #[ignore = "shows a small flashing window on the Windows PC it runs on and captures the screen"]
+    fn hardware_a_picture_that_stops_is_captured_with_one_buffer_free() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let (device, context) = crate::platform::video::create_device()?;
+        let mut lost = Vec::new();
+        for buffers in [Buffers::Both, Buffers::One] {
+            let mut capture = Capture::new(&device, monitor(0), 5)?;
+            let mut green = 0;
+            const TRIES: u32 = 40;
+            for i in 0..TRIES {
+                let window = std::thread::spawn(move || flash_then_green(60 + i, Duration::from_millis(300)));
+                let (mut last, mut held) = (false, 0);
+                let mut next = Instant::now();
+                while !window.is_finished() {
+                    next += Duration::from_nanos(8_333_333);
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                    match capture.take()? {
+                        Some(frame) => {
+                            held += u32::from(frame.drain.one_buffer);
+                            // The frame after the window closed shows none.
+                            let now = is_green(&device, &context, &frame.texture)?;
+                            last |= now;
+                            capture.leave_free(buffers);
+                        }
+                        // As `crate::thrift` does.
+                        None => capture.leave_free(Buffers::Both),
+                    }
+                }
+                window.join().unwrap()?;
+                assert!(buffers == Buffers::Both || held > 10, "one buffer was free for only {held} reads");
+                green += u32::from(last);
+            }
+            println!("{buffers:?}: the last picture was captured in {green} of {TRIES}");
+            lost.push(TRIES - green);
+        }
+        assert_eq!(lost, [0, 0]);
         Ok(())
     }
 }
