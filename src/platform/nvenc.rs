@@ -992,7 +992,7 @@ mod tests {
             .collect::<Result<Vec<ID3D11Texture2D>>>()?;
         let mut pixels = vec![0xff303030u32; (SETTINGS.width * SETTINGS.height) as usize];
         let mut draw = |texture: &ID3D11Texture2D, tick: usize| {
-            for row in pixels.chunks_exact_mut(SETTINGS.width as usize).take(40) {
+            for row in pixels.chunks_mut(SETTINGS.width as usize).take(40) {
                 for bit in 0..8 {
                     row[bit * 32..(bit + 1) * 32].fill(if tick & (1 << bit) == 0 { 0xff000000 } else { 0xffffffff });
                 }
@@ -1020,7 +1020,7 @@ mod tests {
                     assert_eq!((before, enc.queue.pending()), (READBACK_DELAY - 1, 0));
                     idled = before;
                     for texture in &pool {
-                        if &texture != &enc.last_input() {
+                        if texture != enc.last_input() {
                             draw(texture, 255);
                         }
                     }
@@ -1056,7 +1056,7 @@ mod tests {
         }
         let decoded = test_support::decode(&mut enc, outputs, "crop=256:40:0:0,scale=8:1:flags=area,format=gray")?;
         let shown: Vec<usize> = decoded
-            .chunks_exact(8)
+            .chunks(8)
             .map(|marker| marker.iter().enumerate().map(|(bit, p)| usize::from(*p >= 128) << bit).sum())
             .collect();
         assert_eq!(shown, expected);
