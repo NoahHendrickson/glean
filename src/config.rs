@@ -245,7 +245,7 @@ pub struct NoticeConfig {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct OverlayConfig {
-    /// Which monitor the overlay (Alt+P) opens on: "primary" (the default)
+    /// Which monitor the overlay (Alt+O) opens on: "primary" (the default)
     /// or "focused", the monitor of the window you were using.
     pub monitor: String,
 }
@@ -346,7 +346,7 @@ impl Default for AudioConfig {
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
-        Self { save_clip: "Alt+F10".into(), record: "Alt+F9".into(), overlay: "Alt+P".into() }
+        Self { save_clip: "Alt+F10".into(), record: "Alt+F9".into(), overlay: "Alt+O".into() }
     }
 }
 

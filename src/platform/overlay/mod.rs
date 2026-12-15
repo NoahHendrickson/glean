@@ -1,4 +1,4 @@
-//! The Alt+P overlay: a centered panel over the game or desktop.
+//! The Alt+O overlay: a centered panel over the game or desktop.
 //!
 //! Per ANTICHEAT.md this is an ordinary focused popup window, created when
 //! the user opens it and destroyed when it closes:
