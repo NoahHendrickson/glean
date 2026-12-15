@@ -63,6 +63,11 @@ pub const TEXT_TERTIARY: Color = Color::white(0.45);
 pub const FACE: Color = Color::rgb(0x57, 0x57, 0x57);
 pub const FACE_HOVER: Color = Color::rgb(0x4d, 0x4d, 0x4d);
 pub const FACE_PRESSED: Color = Color::rgb(0x5b, 0x5b, 0x5b);
+/// A slider's thumb: white, a little darker under the pointer and darker
+/// again while held.
+pub const KNOB: Color = Color::rgb(0xff, 0xff, 0xff);
+pub const KNOB_HOVER: Color = Color::rgb(0xec, 0xec, 0xec);
+pub const KNOB_PRESSED: Color = Color::rgb(0xd8, 0xd8, 0xd8);
 /// The 1px dark ring just outside every raised shape (the Figma file's
 /// `0 0 1px 1px` shadow at 20%), and the fainter ring its blur leaves
 /// outside that.
@@ -103,17 +108,18 @@ pub const DISABLED: f32 = 0.45;
 /// ```text
 ///   128  header (64), tabs and the space around them
 /// +  96  4 section headings x (16 + 8)
-/// + 480  12 rows x (32 + 8): 3 video (quality, codec, replay buffer),
-///        4 audio, 3 hotkeys, 2 screens
+/// + 520  13 rows x (32 + 8): 3 video (quality, codec, replay buffer),
+///        4 audio, 3 hotkeys, 3 screens and sound (overlay, saved
+///        notice, chime volume)
 /// +  72  3 dividers x 24
 /// +   8  below the last row
-/// = 784
+/// = 824
 /// ```
 ///
 /// Rarer states (warnings, a custom length's hint) scroll a little;
 /// monitors shorter than this scroll too.
 pub const PANEL_WIDTH: f32 = 920.0;
-pub const PANEL_HEIGHT: f32 = 784.0;
+pub const PANEL_HEIGHT: f32 = 824.0;
 
 /// The spacing grid. Most gaps and insets are multiples of this; control
 /// internals follow Clipster's exact paddings.

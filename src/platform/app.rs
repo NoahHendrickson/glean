@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -32,7 +32,7 @@ use super::paths::{self, Dirs};
 use super::recording::{self, Saved};
 use super::video::Shared;
 use super::{audio, video};
-use crate::config::{Config, ReplayStorage, TrackLayout};
+use crate::config::{Config, NoticeConfig, ReplayStorage, TrackLayout};
 use crate::disk_ring::{BLOCK, DiskEntry, DiskRing, QUEUE_BLOCKS, WriteStats, file_bytes};
 use crate::health::{Counter, Counts};
 use crate::holds;
@@ -285,9 +285,16 @@ struct Recording {
     writer: JoinHandle<Result<Saved>>,
 }
 
-/// `notice.sound` of the settings in use, set wherever they are applied,
-/// so the tray's chimes can read it while the app state is busy.
+/// `notice.sound` and `notice.volume` of the settings in use, set wherever
+/// they are applied (`use_chime`), so the tray's chimes can read them while
+/// the app state is busy.
 pub static NOTICE_SOUND: AtomicBool = AtomicBool::new(false);
+pub static NOTICE_VOLUME: AtomicU8 = AtomicU8::new(crate::chime_volume::DEFAULT);
+
+fn use_chime(notice: &NoticeConfig) {
+    NOTICE_SOUND.store(notice.sound, Ordering::Relaxed);
+    NOTICE_VOLUME.store(notice.volume, Ordering::Relaxed);
+}
 
 pub struct App {
     pub cfg: Config,
@@ -362,7 +369,7 @@ impl App {
         if let Some(problem) = folder_problem {
             notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note::new("Clips folder missing", problem, true));
         }
-        NOTICE_SOUND.store(cfg.notice.sound, Ordering::Relaxed);
+        use_chime(&cfg.notice);
         Ok(Self {
             cfg,
             dirs,
@@ -864,7 +871,7 @@ impl App {
                 self.output = output;
                 self.clip_cache = None;
             }
-            NOTICE_SOUND.store(now.notice.sound, Ordering::Relaxed);
+            use_chime(&now.notice);
             self.cfg = now;
             if restart {
                 log::info!("settings saved; the capture restart waits for the recording or clip save");
@@ -901,7 +908,7 @@ impl App {
                 Some(Notice::Other(format!("Settings are in use but couldn't be saved, so they'll reset next launch: {e:#}")))
             }
         };
-        NOTICE_SOUND.store(cfg.notice.sound, Ordering::Relaxed);
+        use_chime(&cfg.notice);
         self.cfg = cfg;
         self.output = output;
         self.clip_cache = None;
