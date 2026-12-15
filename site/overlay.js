@@ -902,6 +902,7 @@
         if (el.contains(doc.activeElement)) lostAt = [...grid.children].indexOf(el);
         el.remove();
         cards.delete(clip);
+        thumbs.delete(clip.thumb);
       }
       state.clips.forEach((clip, i) => {
         const sig = cardSig(clip);
@@ -1206,9 +1207,11 @@
         const x = (clientX - r.left) * width / r.width; // the panel may be scaled
         return Math.min(Math.max(Math.round((x - x0) / span * 100), 0), 100);
       };
-      let grab = null;
+      // One pointer drags at a time: a second finger on the track is ignored
+      let grab = 0, finger = null;
       el.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || finger != null) return;
+        finger = e.pointerId;
         const r = el.getBoundingClientRect();
         const x = (e.clientX - r.left) * width / r.width;
         const at = x0 + span * cfg.volume / 100;
@@ -1219,8 +1222,12 @@
         el.focus({ preventScroll: true });
         e.preventDefault();
       });
-      el.addEventListener('pointermove', (e) => { if (grab != null) setVolume(valueAt(e.clientX - grab)); });
-      const end = () => { grab = null; el.classList.remove('dragging'); };
+      el.addEventListener('pointermove', (e) => { if (e.pointerId === finger) setVolume(valueAt(e.clientX - grab)); });
+      const end = (e) => {
+        if (e.pointerId !== finger) return;
+        finger = null;
+        el.classList.remove('dragging');
+      };
       el.addEventListener('pointerup', end);
       el.addEventListener('pointercancel', end);
       el.addEventListener('keydown', (e) => {
@@ -1644,7 +1651,9 @@
     function toggleRecording() {
       if (state.recording == null) {
         state.recording = 0;
-        addClip({ title: 'Destiny 2', when: now(), secs: 0, size: 0, recording: true, live: true });
+        // It keeps the settings it started with: changes apply when it stops (app.rs waits
+        // for it before restarting capture)
+        addClip({ title: 'Destiny 2', when: now(), secs: 0, size: 0, recording: true, live: true, rate: busyBytesPerSecond() });
         recordingClip = state.clips[0];
       } else {
         if (recordingClip) {
@@ -1685,7 +1694,7 @@
       if (state.replayOn && state.buffered < effectiveSeconds()) state.buffered += 1;
       if (state.recording != null) {
         state.recording += 1;
-        if (recordingClip) recordingClip.size = state.recording * busyBytesPerSecond();
+        if (recordingClip) recordingClip.size = state.recording * recordingClip.rate;
       }
       if (state.saveAt && at >= state.saveAt) finishSave();
       if (state.status && at >= state.status.until) state.status = null;
@@ -1733,8 +1742,16 @@
       clipsView.hidden = state.tab !== 'clips';
       settingsView.hidden = state.tab !== 'settings';
       updaters.forEach((f) => f());
-      // A control that hides itself (a reset link once used) drops focus to the page;
-      // keep it in the panel so Tab and Esc still work there
+      if (state.open && !rescue) rescue = setTimeout(keepFocus, 0);
+    }
+
+    // A control that hides itself (a reset link once used) drops focus to the page; keep
+    // it in the panel so Tab and Esc still work there. Looked at once the event that
+    // refreshed is over: while Tab moves on from a field, the page has the focus for a
+    // moment, between the field's blur and the next control's focus.
+    let rescue = 0;
+    function keepFocus() {
+      rescue = 0;
       const a = doc.activeElement;
       const lost = !a || a === doc.body || !a.isConnected || (panel.contains(a) && a !== panel && !a.getClientRects().length);
       if (state.open && lost) panel.focus({ preventScroll: true });
