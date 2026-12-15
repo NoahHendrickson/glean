@@ -6,7 +6,7 @@
 //! most of those ticks miss a frame that comes a few milliseconds later: the
 //! game skipped a refresh or two, or a frame reached the pool just after the
 //! tick read it. Such a tick looks again every `POLL` until half a frame
-//! interval after its scheduled time, and takes the frame if it comes. The
+//! interval after the scheduled read, and takes the frame if it comes. The
 //! frame keeps the tick's time as its pts, and the next tick stays on
 //! schedule.
 //!
@@ -83,12 +83,12 @@ impl FrameWait {
         Self { frame: HNS_PER_SECOND / i64::from(fps), window: BusyWindow::new(fps), vain: 0 }
     }
 
-    /// For the tick scheduled at `tick` that found no frame in the pool: its
-    /// wait, until half a frame interval after `tick`, or None to repeat the
+    /// For the read scheduled at `due` that found no frame in the pool: its
+    /// wait, until half a frame interval after `due`, or None to repeat the
     /// previous picture at once. `now` is the time the tick is ready to wait;
     /// one that is too late by then gets None.
-    pub fn start(&self, tick: i64, now: i64) -> Option<Wait> {
-        let deadline = tick + self.frame / 2;
+    pub fn start(&self, due: i64, now: i64) -> Option<Wait> {
+        let deadline = due + self.frame / 2;
         (self.pays_off() && now < deadline).then_some(Wait { deadline })
     }
 
@@ -197,16 +197,19 @@ mod tests {
     fn simulate_with(arrivals: &[Arrival], ticks: i64, fps: u32, wait: bool, lending: bool) -> (Vec<Tick>, usize) {
         let interval = HNS_PER_SECOND / i64::from(fps);
         let mut fw = FrameWait::new(fps);
-        let mut thrift = Thrift::new(fps);
+        // Even when the screen is variable or really 239.76 Hz, make
+        // the compositor times prove it by reporting a nominal 240 Hz.
+        let mut thrift = Thrift::new(fps, 240);
         let mut pool = Pool { arrivals, next: 0, buffers: Buffers::Both, spare: false, copies: 0 };
         let mut thrifty_ticks = 0;
         let mut started = false;
         let mut out = Vec::new();
         for i in 0..ticks {
             let tick = i * interval;
-            let mut read = tick + WAKE;
+            let due = tick + thrift.offset();
+            let mut read = due + WAKE;
             let mut drain = pool.read(read);
-            if drain.frames == 0 && wait && let Some(w) = fw.start(tick, read) {
+            if drain.frames == 0 && wait && let Some(w) = fw.start(due, read) {
                 while drain.frames == 0 && let Some(look) = w.next_look(read) {
                     // The timer wakes exactly when asked.
                     assert!(w.in_time(look));
@@ -519,7 +522,7 @@ mod tests {
                 all += one.len();
             }
             assert!(after <= before + all / 500, "{fps} fps: {after} uneven, {before} before in {all}");
-            assert!(saved * 4 > all * 3, "{fps} fps: one buffer for {saved} of {all} ticks");
+            assert!(saved * 10 > all * 9, "{fps} fps: one buffer for {saved} of {all} ticks");
         }
     }
 
@@ -532,6 +535,23 @@ mod tests {
                 let ticks = arrivals.last().unwrap().ready / T;
                 let (one, saved) = simulate_with(&arrivals, ticks, FPS, true, true);
                 assert!(saved * 100 > one.len() * 85, "{rate} fps: one buffer for {saved} of {ticks} ticks");
+            }
+        }
+    }
+
+    #[test]
+    fn skips_on_a_fixed_grid_do_not_move_reads() {
+        for rate in [205.0, 225.0] {
+            for mut seed in 1..=32 {
+                let start = random(&mut seed, T);
+                let arrivals = play(&[steady(rate, 2400)], start, Some(240.0), 1500, &mut seed);
+                let count = arrivals.last().unwrap().ready / T;
+                let (ticks, _) = simulate_with(&arrivals, count, FPS, true, true);
+                for (i, tick) in ticks.iter().enumerate() {
+                    if !tick.waited {
+                        assert_eq!(tick.read, i as i64 * T + WAKE, "{rate} fps from {start}");
+                    }
+                }
             }
         }
     }
