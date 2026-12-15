@@ -88,38 +88,6 @@
         </div>
       </div>
     </section>
-
-    <!-- What recording costs, Reverie beside Instant Replay, from the project's own
-         benchmark (bench/, the pace240 scene): the cmp-glean and cmp-nvidia runs of
-         13 December 2026. -->
-    <section class="measured">
-      <div class="measured-in">
-        <!-- What it does, then why, in a line each -->
-        <ul class="points">
-          <li><strong>Never randomly turns off</strong> It records the whole monitor through Windows itself, not one game at a time, so alt-tabbing or switching games doesn&rsquo;t stop the replay.</li>
-          <li><strong>Split audio tracks that work</strong> Game, other PC sound and your mic each on their own track, with a normal mix first so the file plays anywhere. No virtual cables.</li>
-        </ul>
-
-        <h2 id="measured">Measured against NVIDIA Instant Replay</h2>
-        <table class="versus">
-          <thead>
-            <tr><th scope="col">What recording costs</th><th scope="col">Reverie</th><th scope="col">Instant Replay</th></tr>
-          </thead>
-          <tbody>
-            <tr><th scope="row">Encoder load <small>Both drive the same NVIDIA encoder.</small></th><td>8.1%</td><td>8.1%</td></tr>
-            <tr><th scope="row">GPU use added <small>Reverie takes every frame Windows draws, which costs a little more.</small></th><td>+8.3 pts</td><td class="best">+5.8 pts</td></tr>
-            <tr><th scope="row">GPU power added <small>About the same.</small></th><td>+19 W</td><td>+18 W</td></tr>
-            <tr><th scope="row">CPU use added <small>Barely measurable for either.</small></th><td>+0.6 pts</td><td>+0.5 pts</td></tr>
-            <tr><th scope="row">Game frame rate lost <small>Neither slows the game on average.</small></th><td>0%</td><td>0.1%</td></tr>
-            <tr><th scope="row">1% low frame rate lost <small>The game&rsquo;s slowest moments dip less with Reverie.</small></th><td class="best">3.4%</td><td>9.4%</td></tr>
-            <tr><th scope="row">Late game frames <small>Frames that took over 1.5 times as long as usual, per test run.</small></th><td class="best">0</td><td>3 to 4</td></tr>
-          </tbody>
-        </table>
-        <p class="notes">One PC, 13 December 2026: RTX 5090, 2560x1440, a 240 fps test scene, both recording AV1 at 120 fps and 150 Mbps. Averages of three Reverie runs (version 0.4.5) and two Instant Replay runs. Points are percentage points over the same scene with recording off.</p>
-        <p class="notes">Good to know: SDR only, no HDR. Works with borderless and modern fullscreen games, not legacy exclusive fullscreen. NVIDIA driver 570 or newer.</p>
-        <p class="legal">Reverie is an independent project and is not affiliated with, endorsed by, or sponsored by NVIDIA Corporation. NVIDIA and GeForce are trademarks or registered trademarks of NVIDIA Corporation.</p>
-      </div>
-    </section>
   </main>
 </body>
 </html>
