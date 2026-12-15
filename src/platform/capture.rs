@@ -54,7 +54,6 @@ const POOL_FRAMES: i32 = 2;
 
 pub struct Capture {
     monitor: HMONITOR,
-    refresh: u32,
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -189,7 +188,6 @@ impl Capture {
         session.StartCapture()?;
         Ok(Self {
             monitor,
-            refresh,
             _item: item,
             pool,
             session,
@@ -201,11 +199,6 @@ impl Capture {
             closed,
             device: device_name(monitor),
         })
-    }
-
-    /// The rate reported when capture started, or zero if unknown.
-    pub fn refresh_hz(&self) -> u32 {
-        self.refresh
     }
 
     /// How many frames the encoder may keep (`Capture::new`).
@@ -292,6 +285,7 @@ pub fn device_name(monitor: HMONITOR) -> Option<String> {
 }
 
 /// The monitor's current refresh rate in Hz, or 0 if Windows doesn't say.
+/// For the log.
 fn refresh_hz(monitor: HMONITOR) -> u32 {
     display_mode(monitor).map_or(0, |(_, _, hz)| hz)
 }
