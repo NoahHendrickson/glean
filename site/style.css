@@ -11,8 +11,11 @@
   --mono: "Cinnabar Mono", ui-monospace, Consolas, monospace;
   --out: cubic-bezier(.23, 1, .32, 1);
 
-  /* The ground: the brand blue glows low on the left and falls away to this navy at the top */
+  /* The ground: navy at the top falling to the brand blue, with a glow low down */
   --deep: #071b3f;
+  --ground:
+    radial-gradient(95% 58% at 30% 84%, #3b88f0 0%, var(--blue) 40%, #195ec500 100%),
+    linear-gradient(var(--deep) 0%, #0d3577 42%, var(--blue) 80%, #1450ab 100%);
 
   /* The first screen is drawn on a 2560 x 1440 stage, like the Figma frame. --fit is the
      scale at which the stage just fits the window; the inline script in index.html sets
@@ -52,9 +55,12 @@ body {
   display: grid;
   place-items: center;
   overflow: clip;
+  /* Side by side, the portrait sits in a soft pool of the plain brand blue it was drawn
+     for, which fades into the gradient towards the copy and the corners */
   background:
-    radial-gradient(95% 58% at 30% 84%, #3b88f0 0%, var(--blue) 40%, #195ec500 100%),
-    linear-gradient(var(--deep) 0%, #0d3577 42%, var(--blue) 80%, #1450ab 100%);
+    radial-gradient(36% 80% at 29% 54%, var(--blue) 0%, var(--blue) 50%, #195ec5d9 60%,
+      #195ec599 70%, #195ec555 80%, #195ec522 90%, #195ec500 100%),
+    var(--ground);
 }
 
 /* A fine grain over the ground, under everything else: grey noise that lightens and
@@ -80,11 +86,11 @@ body {
 /* Portrait: a live dither drawn by dither.js. The canvas is wider and taller than the
    art so the pixels that break off have room to drift; --wx and --hy (canvas size over
    the art's) and --ty (extra rows on top, over the art's rows) keep the art itself at
-   150 down, 621 x 1020. It sits 150 further left than the frame's 530. */
+   150 down, 621 x 1020. It sits 230 further left than the frame's 530. */
 
 .portrait {
   position: absolute;
-  left: 380px;
+  left: 300px;
   top: calc(150px - 1020px * var(--ty, 0));
   width: calc(621px * var(--wx, 1));
   height: calc(1020px * var(--hy, 1));
@@ -102,12 +108,12 @@ body {
    stage: .8, the frame's own proportions, on big screens, and more where --e has
    stopped shrinking.
    The copy's own offsets are divided by --c because zoom scales them too. It keeps the
-   frame's left edge, 1423, and the frame's middle line, 678.3. */
+   frame's middle line, 678.3, and sits 117 right of the frame's left edge, 1423. */
 .copy {
   --c: calc(var(--e) / var(--s));
   zoom: var(--c);
   position: absolute;
-  left: calc(1423px / var(--c));
+  left: calc(1540px / var(--c));
   top: calc(678.3px / var(--c));
   transform: translateY(-50%);
   width: 667.5px;
@@ -230,7 +236,7 @@ body {
 
 @media (max-width: 1060px), (max-aspect-ratio: 13/10), (max-height: 600px) {
   /* The blue still fills the window, with the pieces in its middle when it is taller than they are */
-  .hero { display: flex; flex-direction: column; justify-content: center; padding: 40px 24px 56px; }
+  .hero { display: flex; flex-direction: column; justify-content: center; padding: 40px 24px 56px; background: var(--ground); }
 
   .stage {
     zoom: 1;
