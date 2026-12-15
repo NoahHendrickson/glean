@@ -43,13 +43,13 @@ const EVERY_FRAME_HNS: i64 = HNS_PER_SECOND / 1000;
 
 /// How many frames the capture pool holds while each is copied and handed
 /// back at once. While the encoder keeps frames, this many more than it
-/// keeps. Windows delivers nothing while
-/// the pool is full, so on a monitor faster than the recording the pool can
-/// fill before the encoder's next tick, and the tick then takes a frame up
-/// to one tick old. That is deliberate. A third frame was tried at 240 Hz
-/// and 120 fps: a tick whose timing let it take three frames left the next
-/// tick one or none, and two benchmark passes had 3 repeated frames between
-/// them, against none in seven passes with two.
+/// keeps. Windows delivers nothing while the pool is full, so on a monitor
+/// faster than the recording the pool can fill before the encoder's next
+/// tick, and the tick then takes a frame up to one tick old. That is
+/// deliberate. A third frame was tried at 240 Hz and 120 fps: a tick whose
+/// timing let it take three frames left the next tick one or none, and two
+/// benchmark passes had 3 repeated frames between them, against none in
+/// seven passes with two.
 const POOL_FRAMES: i32 = 2;
 
 pub struct Capture {
@@ -81,8 +81,6 @@ pub struct Frame {
     /// one of which this is (`Buffers`). Its `waited` is false here: the video
     /// loop sets it.
     pub drain: Drain,
-    /// Compositor time of the frame kept from this read.
-    pub composed: Option<i64>,
     /// The pool has room for the encoder to keep it.
     pub lendable: bool,
     // Keeps the pool buffer from being written again: until the copy is
@@ -224,7 +222,8 @@ impl Capture {
     }
 
     /// The newest frame captured since the last call, if any, or the first
-    /// (`leave_free`). The others are dropped.
+    /// (`leave_free`). When only one buffer should be free, the pool's
+    /// second frame is held as a spare. The rest are dropped.
     pub fn take(&mut self) -> Result<Option<Frame>> {
         let mut taken: Option<Direct3D11CaptureFrame> = None;
         let mut drain = Drain { one_buffer: self.spare.is_some(), ..Drain::NONE };
@@ -258,8 +257,7 @@ impl Capture {
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
-        let composed = if self.buffers == Buffers::Both { drain.newest } else { drain.oldest };
-        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, drain, composed, lendable: self.kept > 0, frame }))
+        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, drain, lendable: self.kept > 0, frame }))
     }
 }
 

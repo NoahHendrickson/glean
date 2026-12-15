@@ -120,6 +120,7 @@ mod tests {
     //! exactly when asked, and reading the pool takes no time.
 
     use super::*;
+    use crate::holds::Drain;
     use crate::thrift::{Buffers, Thrift};
 
     const FPS: u32 = 120;
@@ -160,14 +161,20 @@ mod tests {
             2 + self.copies.count_ones() as usize - usize::from(self.spare)
         }
 
-        /// How many frames a read at `read` finds, and which it takes.
-        fn read(&mut self, read: i64) -> (u32, Option<i64>) {
+        /// What a read at `read` takes from the pool.
+        fn read(&mut self, read: i64) -> Drain {
+            let free = self.free();
             let came = self.arrivals[self.next..].iter().take_while(|a| a.ready <= read).count();
-            let found = &self.arrivals[self.next..][..came.min(self.free())];
+            let found = &self.arrivals[self.next..][..came.min(free)];
             self.next += came;
-            let taken = if self.buffers == Buffers::Both { found.last() } else { found.first() };
             self.spare |= self.buffers != Buffers::Both && found.len() > 1;
-            (found.len() as u32, taken.map(|a| a.composed))
+            Drain {
+                frames: found.len() as u32,
+                oldest: found.first().map(|a| a.composed),
+                newest: found.last().map(|a| a.composed),
+                one_buffer: free == 1,
+                ..Drain::NONE
+            }
         }
 
         fn submit(&mut self, buffers: Buffers, repeated: bool) {
@@ -198,23 +205,23 @@ mod tests {
         for i in 0..ticks {
             let tick = i * interval;
             let mut read = tick + WAKE;
-            let one_free = pool.free() == 1;
-            let (mut frames, mut composed) = pool.read(read);
-            let mut waited = false;
-            if frames == 0 && wait && let Some(w) = fw.start(tick, read) {
-                waited = true;
-                while frames == 0 && let Some(look) = w.next_look(read) {
+            let mut drain = pool.read(read);
+            if drain.frames == 0 && wait && let Some(w) = fw.start(tick, read) {
+                while drain.frames == 0 && let Some(look) = w.next_look(read) {
                     // The timer wakes exactly when asked.
                     assert!(w.in_time(look));
                     read = look;
-                    (frames, composed) = pool.read(read);
+                    drain = pool.read(read);
                     assert!(read < tick + interval, "a wait ran into the next tick");
                 }
+                drain.waited = true;
             }
-            fw.record(frames, waited, one_free);
-            thrifty_ticks += usize::from(one_free);
+            let Drain { frames, waited, one_buffer, .. } = drain;
+            let composed = pool.buffers.composed(drain);
+            fw.record(frames, waited, one_buffer);
+            thrifty_ticks += usize::from(one_buffer);
             if lending {
-                let buffers = thrift.record(if waited { 0 } else { frames }, composed);
+                let buffers = thrift.record(drain, lending);
                 started |= frames > 0;
                 pool.submit(buffers, started && frames == 0);
             }

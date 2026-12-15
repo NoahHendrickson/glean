@@ -487,11 +487,8 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
         }
 
         let (latest, read_at, drain) = read_pool(&mut capture, &pacer, shared, &mut frame_wait, tick)?;
-        // Only while the encoder keeps frames, and something keeps video:
-        // a tick that waited found nothing at first. Before this tick's frame
-        // is encoded, so a stutter has both buffers free from here on.
-        let frames = if sink.lending && shared.active() && !drain.waited { drain.frames } else { 0 };
-        capture.leave_free(thrift.record(frames, latest.as_ref().and_then(|f| f.composed)));
+        // Leave both buffers free on a stutter before encoding this tick's frame.
+        capture.leave_free(thrift.record(drain, sink.lending && shared.active()));
         if had_error && latest.is_some() {
             // Frames are coming in again after a restart.
             had_error = false;
@@ -499,11 +496,14 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
         }
         // Only the encoder gets the still picture. Timing and holds go by
         // what the main pool delivered, including on the tick it arrives.
-        let latest = if shared.stop.load(Ordering::Relaxed) {
-            latest
+        // Still has to see every tick, even one with a frame, because a
+        // new frame rules out any answer on its way.
+        let still = if shared.stop.load(Ordering::Relaxed) {
+            None
         } else {
-            latest.or(recovery.tick(&device, &capture, drain))
+            recovery.tick(&device, &capture, drain)
         };
+        let latest = latest.or(still);
         thumbs.poll(&context);
         if let Some(f) = &latest {
             let needs_new = encoder.as_ref().is_none_or(|e| e.size() != (f.width & !1, f.height & !1));
@@ -538,8 +538,7 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
                     enc.codec().label()
                 );
                 health.bump(Counter::EncoderStarts);
-                // An odd-sized screen is cropped, which takes a copy.
-                sink.lending = shared.may_lend.load(Ordering::Relaxed) && enc.size() == (f.width, f.height) && enc.keeps() > 0;
+                sink.start_lending(&enc, f);
                 encoder = Some(enc);
             }
         }
@@ -554,7 +553,7 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
         // over for that rather than resizing its pool: a new capture hands
         // over the screen as it is at once, where a resized pool drops what
         // waits in it and a still screen sends nothing more.
-        let kept = if sink.lending { enc.keeps() } else { 0 };
+        let kept = sink.kept(enc);
         if capture.kept() != kept {
             match Capture::new(&device, monitor(cfg.video.monitor), kept) {
                 Ok(new) => capture = new,
@@ -670,6 +669,17 @@ impl<'shared> VideoSink<'shared> {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn start_lending(&mut self, enc: &Encoder, frame: &Frame) {
+        // An odd-sized screen is cropped, which takes a copy.
+        self.lending = self.shared.may_lend.load(Ordering::Relaxed)
+            && enc.size() == (frame.width, frame.height)
+            && enc.keeps() > 0;
+    }
+
+    fn kept(&self, enc: &Encoder) -> usize {
+        if self.lending { enc.keeps() } else { 0 }
     }
 
     /// Has the encoder read `f` where it is, if frames are lent and it is the

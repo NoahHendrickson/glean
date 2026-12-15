@@ -24,6 +24,7 @@
 //! pool (`platform::capture`) what to leave free.
 
 use crate::busy::BusyWindow;
+use crate::holds::Drain;
 use crate::media::HNS_PER_SECOND;
 
 /// Steady seconds before trying one buffer, at first and at most.
@@ -51,6 +52,14 @@ pub enum Buffers {
     /// Two free, to see whether two frames come; still the first frame, so
     /// that a check doesn't show in the recording.
     Check,
+}
+
+impl Buffers {
+    /// When the frame taken was composed. A check still takes the first
+    /// frame so the picture keeps its pace.
+    pub(crate) fn composed(self, drain: Drain) -> Option<i64> {
+        if self == Self::Both { drain.newest } else { drain.oldest }
+    }
 }
 
 /// Decides how many buffers stay free. See the module docs.
@@ -91,9 +100,11 @@ impl Thrift {
         }
     }
 
-    /// How many frames the first read found and when the one taken was
-    /// composed. Returns what to leave free until the next read.
-    pub fn record(&mut self, frames: u32, composed: Option<i64>) -> Buffers {
+    /// What to leave free until the next read. Only the first read counts
+    /// because a tick that waited found nothing at first.
+    pub fn record(&mut self, drain: Drain, enabled: bool) -> Buffers {
+        let frames = if enabled && !drain.waited { drain.frames } else { 0 };
+        let composed = self.buffers.composed(drain);
         let last = std::mem::replace(&mut self.last, composed);
         // A tenth of a frame ignores ordinary jitter but catches a step off
         // by one refresh even at 480 Hz and 60 fps.
@@ -103,8 +114,9 @@ impl Thrift {
         let ticks = self.window.ticks();
         self.steady += 1;
         let buffers = self.buffers;
+        let less_even = frames > 0 && buffers != Buffers::Both && self.less_even(uneven);
         self.buffers = match buffers {
-            _ if frames == 0 => self.start_over(),
+            _ if frames == 0 || less_even => self.start_over(),
             Buffers::Both => {
                 self.window.push(frames);
                 self.uneven.push(u32::from(uneven));
@@ -118,7 +130,6 @@ impl Thrift {
                     Buffers::Both
                 }
             }
-            _ if self.less_even(uneven) => self.start_over(),
             Buffers::One => {
                 self.until_check -= 1;
                 if self.until_check == 0 { Buffers::Check } else { Buffers::One }
@@ -171,18 +182,22 @@ mod tests {
 
     const FPS: u32 = 120;
 
+    fn drain(frames: u32, composed: Option<i64>) -> Drain {
+        Drain { frames, oldest: composed, newest: composed, ..Drain::NONE }
+    }
+
     /// The ticks until one free buffer is enough, if it gets there in ten
     /// seconds, with tick `i` finding `frames(i)`.
     fn after(frames: impl Fn(u32) -> u32) -> Option<u32> {
         let mut thrift = Thrift::new(FPS);
-        (0..10 * FPS).find(|&i| thrift.record(frames(i), None) == Buffers::One)
+        (0..10 * FPS).find(|&i| thrift.record(drain(frames(i), None), true) == Buffers::One)
     }
 
     /// One that has just got there.
     fn fast() -> Thrift {
         let mut thrift = Thrift::new(FPS);
         for _ in 0..2 * FPS {
-            thrift.record(2, None);
+            thrift.record(drain(2, None), true);
         }
         assert_eq!(thrift.buffers, Buffers::One);
         thrift
@@ -209,10 +224,10 @@ mod tests {
             for _ in 0..ticks {
                 // With one buffer free, one frame is all there is to see.
                 let frames = if thrift.buffers == Buffers::Check { 2 } else { 1 };
-                assert_ne!(thrift.record(frames, None), Buffers::Both);
+                assert_ne!(thrift.record(drain(frames, None), true), Buffers::Both);
             }
-            assert_eq!(thrift.record(0, None), Buffers::Both);
-            let back = (0..10 * FPS).find(|_| thrift.record(2, None) == Buffers::One);
+            assert_eq!(thrift.record(Drain::NONE, true), Buffers::Both);
+            let back = (0..10 * FPS).find(|_| thrift.record(drain(2, None), true) == Buffers::One);
             assert_eq!(back, Some(4 * FPS - 1));
         }
     }
@@ -221,16 +236,16 @@ mod tests {
     fn short_runs_back_off_until_one_lasts() {
         let mut thrift = Thrift::new(FPS);
         for (i, seconds) in [2, 4, 8, 16, 30, 30, 2].into_iter().enumerate() {
-            let back = (1..=31 * FPS).find(|_| thrift.record(2, None) == Buffers::One);
+            let back = (1..=31 * FPS).find(|_| thrift.record(drain(2, None), true) == Buffers::One);
             assert_eq!(back, Some(seconds * FPS));
             // Stay fast the second time the wait reaches its limit.
             if i == 5 {
                 for _ in 0..10 * FPS {
                     let frames = if thrift.buffers == Buffers::Check { 2 } else { 1 };
-                    assert_ne!(thrift.record(frames, None), Buffers::Both);
+                    assert_ne!(thrift.record(drain(frames, None), true), Buffers::Both);
                 }
             }
-            thrift.record(0, None);
+            thrift.record(Drain::NONE, true);
         }
     }
 
@@ -240,17 +255,17 @@ mod tests {
         let frame = HNS_PER_SECOND / i64::from(FPS);
         for i in 0..1200 {
             let frames = if thrift.buffers == Buffers::Check { 2 } else { 1 };
-            assert_ne!(thrift.record(frames, Some(i * frame + (i % 2) * 2000)), Buffers::Both);
+            assert_ne!(thrift.record(drain(frames, Some(i * frame + (i % 2) * 2000)), true), Buffers::Both);
         }
         // Alternately one refresh short and one long.
-        let ended = (1200..1206).any(|i| thrift.record(1, Some(i * frame + (i % 2) * frame / 2)) == Buffers::Both);
+        let ended = (1200..1206).any(|i| thrift.record(drain(1, Some(i * frame + (i % 2) * frame / 2)), true) == Buffers::Both);
         assert!(ended);
     }
 
     #[test]
     fn a_game_that_slows_to_a_frame_a_tick_is_found_within_a_quarter_second() {
         let mut thrift = fast();
-        let ended = (1..10 * FPS).find(|_| thrift.record(1, None) == Buffers::Both);
+        let ended = (1..10 * FPS).find(|_| thrift.record(drain(1, None), true) == Buffers::Both);
         assert_eq!(ended, Some(FPS / CHECKS + 2));
     }
 
@@ -267,7 +282,7 @@ mod tests {
                 }
                 _ => 1,
             };
-            assert_ne!(thrift.record(frames, None), Buffers::Both);
+            assert_ne!(thrift.record(drain(frames, None), true), Buffers::Both);
         }
         assert!(checks > 60);
     }
