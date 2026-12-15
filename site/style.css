@@ -244,9 +244,14 @@ body {
   .try-touch { display: inline; }
 }
 
-/* Below the first screen: what recording costs, beside Instant Replay. Ordinary page
-   text in a centred column, a little larger on big screens. */
+/* Below the first screen, on white: two points, then what recording costs beside
+   Instant Replay. Ordinary page text in a centred column, a little larger on big
+   screens. The ink is the download button's; --dim is 4.7 to 1 on white. */
 .measured {
+  --fg: var(--ink);
+  --dim: #383b5ab8;
+  --line: #383b5a24;
+  background: #fff;
   padding: clamp(64px, 10svh, 140px) 24px clamp(56px, 8svh, 110px);
   font-size: clamp(16px, 1.05vw, 21px);
 }
@@ -254,7 +259,7 @@ body {
 .measured-in {
   max-width: 46em;
   margin: 0 auto;
-  color: #eeddbed9;
+  color: var(--fg);
   font: 400 1em/1.55 var(--sans);
 }
 
@@ -271,14 +276,14 @@ body {
 .points li {
   position: relative;
   padding-left: 2.6em;
-  color: #eeddbe99;
+  color: var(--dim);
   text-wrap: pretty;
 }
 
 .points strong {
   display: block;
   margin-bottom: .35em;
-  color: var(--cream);
+  color: var(--fg);
   font: 500 1.45em/1.2 var(--sans);
   text-wrap: balance;
 }
@@ -303,7 +308,7 @@ body {
 
 .measured h2 {
   margin: 0 0 1.2em;
-  color: var(--cream);
+  color: var(--fg);
   font: 500 2em/1.15 var(--sans);
   text-wrap: balance;
 }
@@ -321,7 +326,7 @@ body {
 .versus th,
 .versus td {
   padding: .85em 0;
-  border-top: 1px solid #ffffff24;
+  border-top: 1px solid var(--line);
   vertical-align: top;
   text-align: right;
   font-weight: 400;
@@ -330,7 +335,7 @@ body {
 .versus thead th {
   padding: 0 0 .7em;
   border-top: 0;
-  color: #eeddbe99;
+  color: var(--dim);
   font-size: .87em;
   white-space: nowrap;
 }
@@ -342,7 +347,7 @@ body {
 .versus tbody th {
   position: relative;
   padding-left: 2.3em;
-  color: var(--cream);
+  color: var(--fg);
   font: 500 1.1em/1.3 var(--sans);
 }
 
@@ -351,23 +356,23 @@ body {
 .versus small {
   display: block;
   margin-top: .25em;
-  color: #eeddbe99;
+  color: var(--dim);
   font: 400 .79em/1.4 var(--sans);
   text-wrap: pretty;
 }
 
 .versus td {
-  color: #eeddbe99;
+  color: var(--dim);
   font: 500 1.05em/1.36 var(--mono);
   white-space: nowrap;
 }
 
-.versus .best { color: var(--cream); font-weight: 600; }
+.versus .best { color: var(--fg); font-weight: 600; }
 
-.measured .notes { margin-top: 1.2em; color: #eeddbe99; font-size: .87em; line-height: 1.45; }
-.versus + .notes { margin-top: 0; padding-top: 1.6em; border-top: 1px solid #ffffff24; }
+.measured .notes { margin-top: 1.2em; color: var(--dim); font-size: .87em; line-height: 1.45; }
+.versus + .notes { margin-top: 0; padding-top: 1.6em; border-top: 1px solid var(--line); }
 
-.measured .legal { margin-top: 1.2em; color: #eeddbe80; font-size: .8em; line-height: 1.45; }
+.measured .legal { margin-top: 1.2em; color: var(--dim); font-size: .8em; line-height: 1.45; }
 
 /* Motion */
 
@@ -442,7 +447,7 @@ body {
   }
 
   /* The comparison follows on the same page, in the same column */
-  .measured { padding: 0 24px 56px; font-size: 16px; }
+  .measured { padding: 48px 24px 56px; font-size: 16px; }
   .measured-in { max-width: 640px; }
   .points { grid-template-columns: 1fr; gap: 28px; margin-bottom: 64px; }
   .versus th + th, .versus td { width: 5.2em; }
