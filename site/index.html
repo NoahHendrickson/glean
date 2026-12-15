@@ -23,7 +23,7 @@
     // CSS math; this covers browsers that do not accept it inside zoom.
     (function () {
       var root = document.documentElement;
-      // The overlay demo's hint shows only when its script can run
+      // The overlay demo's hint shows only when JavaScript runs
       root.classList.add('js');
       function fit() {
         var w = root.clientWidth, h = window.innerHeight;
@@ -50,44 +50,42 @@
   </script>
 </head>
 <body>
-  <main>
-    <section class="hero">
-      <div class="stage">
-        <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
-        <noscript><img class="portrait" src="img/portrait.svg" width="730" height="1200" alt=""></noscript>
+  <main class="hero">
+    <div class="stage">
+      <canvas class="portrait" width="157" height="229" aria-hidden="true"></canvas>
+      <noscript><img class="portrait" src="img/portrait.svg" width="730" height="1200" alt=""></noscript>
 
-        <div class="copy">
-          <h1 class="lockup">
-            <img src="img/mark.svg" width="95" height="50" alt="">
-            <span>Reverie</span>
-          </h1>
+      <div class="copy">
+        <h1 class="lockup">
+          <img src="img/mark.svg" width="95" height="50" alt="">
+          <span>Reverie</span>
+        </h1>
 
-          <p class="pitch">
-            <span>Lightweight, high quality</span>
-            <span>recording and instant replay</span>
-            <span>for Nvidia GPUs</span>
+        <p class="pitch">
+          <span>Lightweight, high quality</span>
+          <span>recording and instant replay</span>
+          <span>for Nvidia GPUs</span>
+        </p>
+
+        <div class="get">
+          <a class="download" href="https://github.com/NoahHendrickson/reverie/releases/latest/download/reverie.exe">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="28" height="28">
+              <path d="M2.5 2.5h9v9h-9zM12.5 2.5h9v9h-9zM2.5 12.5h9v9h-9zM12.5 12.5h9v9h-9z" fill="currentColor"/>
+            </svg>
+            Download for Windows
+          </a>
+          <p class="meta">
+            <span>Windows 10 and 11 <span aria-hidden="true">&middot;</span> NVIDIA GPU</span>
+            <a href="https://github.com/NoahHendrickson/reverie/releases">All releases on GitHub</a>
           </p>
-
-          <div class="get">
-            <a class="download" href="https://github.com/NoahHendrickson/reverie/releases/latest/download/reverie.exe">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="28" height="28">
-                <path d="M2.5 2.5h9v9h-9zM12.5 2.5h9v9h-9zM2.5 12.5h9v9h-9zM12.5 12.5h9v9h-9z" fill="currentColor"/>
-              </svg>
-              Download for Windows
-            </a>
-            <p class="meta">
-              <span>Windows 10 and 11 <span aria-hidden="true">&middot;</span> NVIDIA GPU</span>
-              <a href="https://github.com/NoahHendrickson/reverie/releases">All releases on GitHub</a>
-            </p>
-            <!-- Opens a working copy of the overlay panel over the page (overlay.js) -->
-            <button class="try" type="button" aria-haspopup="dialog">
-              <span class="try-keys">Press <span class="try-caps"><kbd>Alt</kbd> + <kbd>O</kbd></span> to try the overlay</span>
-              <span class="try-touch">Tap to try the overlay</span>
-            </button>
-          </div>
+          <!-- Opens a working copy of the overlay panel over the page (overlay.js) -->
+          <button class="try" type="button" aria-haspopup="dialog">
+            <span class="try-keys">Press <span class="try-caps"><kbd>Alt</kbd> + <kbd>O</kbd></span> to try the overlay</span>
+            <span class="try-touch">Tap to try the overlay</span>
+          </button>
         </div>
       </div>
-    </section>
+    </div>
   </main>
 </body>
 </html>

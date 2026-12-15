@@ -149,8 +149,6 @@
     return fixed(Math.max(n / 1e3, 1), 0) + ' KB';
   }
 
-  function megabytes(mb) { return mb >= 1000 ? fixed(mb / 1000, 1) + ' GB' : mb + ' MB'; }
-
   function clock(total) {
     const h = Math.floor(total / 3600), m = Math.floor(total / 60) % 60, s = total % 60;
     const two = (n) => String(n).padStart(2, '0');
@@ -588,11 +586,7 @@
       { value: 'mix', label: 'Mix + separate', detail: 'mixed first, then each apart' },
     ];
 
-    const HOTKEYS = {
-      save: { label: 'Save clip', restarts: false },
-      record: { label: 'Start or stop recording', restarts: false },
-      overlay: { label: 'Open this panel', restarts: false },
-    };
+    const HOTKEYS = { save: 'Save clip', record: 'Start or stop recording', overlay: 'Open this panel' };
 
     // Settings dropdowns share one width; the short ones (frame rate, High or Ultra,
     // codec, replay storage) are 104, the audio ones as wide as 380 (view.rs)
@@ -645,9 +639,9 @@
       {
         heading: 'Hotkeys',
         rows: [
-          { label: HOTKEYS.save.label, controls: [{ hotkey: 'save' }] },
-          { label: HOTKEYS.record.label, controls: [{ hotkey: 'record' }] },
-          { label: HOTKEYS.overlay.label, controls: [{ hotkey: 'overlay' }] },
+          { label: HOTKEYS.save, controls: [{ hotkey: 'save' }] },
+          { label: HOTKEYS.record, controls: [{ hotkey: 'record' }] },
+          { label: HOTKEYS.overlay, controls: [{ hotkey: 'overlay' }] },
         ],
         lines: () => (state.hotkeyError ? [[state.hotkeyError, 'c-red']] : []),
       },
@@ -836,7 +830,7 @@
 
     // Four columns: (872 - 3 x 14) / 4, floored, and 16:9
     const cardW = Math.floor((872 - 14 * 3) / 4), cardH = Math.round(cardW * 9 / 16);
-    const grid = h('div.rv-grid', { style: { '--card-w': cardW + 'px', '--card-h': cardH + 'px' } });
+    const grid = h('div.rv-grid');
     grid.style.setProperty('--card-w', cardW + 'px');
     grid.style.setProperty('--card-h', cardH + 'px');
     const gridViewport = h('div.rv-viewport.rv-grid-viewport', null, grid);
@@ -1045,7 +1039,7 @@
 
     // A hotkey: its keys as chips; click to listen for a new combination
     function hotkeyControl(field) {
-      const btn = h('button.rv-hotkey.rv-well', { type: 'button', 'aria-label': HOTKEYS[field].label });
+      const btn = h('button.rv-hotkey.rv-well', { type: 'button', 'aria-label': HOTKEYS[field] });
       const reset = h('button.rv-link', { type: 'button', onclick: () => resetHotkey(field) });
       const note = h('div.rv-row-note.c-3', { role: 'status' });
       const box = h('div', { style: { display: 'flex', alignItems: 'center', minWidth: '0' } }, btn, reset, note);
@@ -1081,7 +1075,7 @@
           });
           setKids(btn, ...kids);
         }
-        btn.setAttribute('aria-label', `${HOTKEYS[field].label}: ${capturing ? 'press the new combination' : cfg.hotkeys[field]}`);
+        btn.setAttribute('aria-label', `${HOTKEYS[field]}: ${capturing ? 'press the new combination' : cfg.hotkeys[field]}`);
         const changed = cfg.hotkeys[field] !== DEFAULT_HOTKEYS[field];
         reset.hidden = capturing || !changed;
         setKids(reset, t(`Reset to ${DEFAULT_HOTKEYS[field]}`));
@@ -1153,7 +1147,7 @@
         for (let j = i + 1; j < fields.length; j++) {
           const a = fields[i], b = fields[j];
           if (cfg.hotkeys[a] === cfg.hotkeys[b]) {
-            return `${cfg.hotkeys[a]} is set for both "${HOTKEYS[a].label}" and "${HOTKEYS[b].label}". Pick a different combination for one of them.`;
+            return `${cfg.hotkeys[a]} is set for both "${HOTKEYS[a]}" and "${HOTKEYS[b]}". Pick a different combination for one of them.`;
           }
         }
       }
@@ -1583,8 +1577,9 @@
 
     function finishSave() {
       state.saveAt = 0;
-      if (duplicateHotkeys()) {
-        state.hotkeyError = duplicateHotkeys();
+      const clash = duplicateHotkeys();
+      if (clash) {
+        state.hotkeyError = clash;
         state.status = { text: 'Not saved: fix the hotkeys.', cls: 'c-red', until: Infinity };
       } else if (state.saveRestarts) {
         // Capture restarts with the new settings, which clears the buffer

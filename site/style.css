@@ -11,11 +11,8 @@
   --mono: "Cinnabar Mono", ui-monospace, Consolas, monospace;
   --out: cubic-bezier(.23, 1, .32, 1);
 
-  /* The overlay window's fill, from theme.rs */
-  --panel: #343434;
-
   /* The first screen is drawn on a 2560 x 1440 stage, like the Figma frame, and scaled to fit.
-     The inline script in index.html sets the same values as plain numbers. */
+     The inline script in index.html sets --s again as a plain number. */
   --s: min(tan(atan2(100vw, 2560px)), tan(atan2(100svh, 1440px)), 1.5);
   color-scheme: light;
 }
@@ -41,7 +38,6 @@ body {
 ::selection { background: var(--cream); color: var(--blue); }
 
 .hero {
-  position: relative;
   min-height: 100svh;
   display: grid;
   place-items: center;

@@ -1,4 +1,4 @@
-/* The overlay demo: a copy of Reverie's Alt+P panel, opened on the download page with
+/* The overlay demo: a copy of Reverie's overlay panel, opened on the download page with
    Alt+O. Built by overlay.js the first time it opens; nothing here applies before that.
 
    Every number comes from the app's own source on main, not from screenshots:
@@ -9,8 +9,8 @@
      src/platform/overlay/shadow.rs  LIST_SHADOW and TOOLTIP_SHADOW (already CSS box-shadows)
      src/platform/overlay/render.rs  the halo rings, the thumbnail fade, cap_drop
      src/platform/overlay/feedback_form.rs, textbox.rs  the feedback form
-   and, from the approved chime-volume change that is not on main yet, the slider (KNOB*,
-   SLIDER_THUMB, SLIDER_TRACK_H) and the panel's 824 DIP height.
+   and, for the chime volume row, view.rs's slider (KNOB*, SLIDER_THUMB, SLIDER_TRACK_H)
+   and the panel's 824 DIP height.
 
    One DIP is one CSS pixel; overlay.js scales the whole panel with `zoom` to fit the
    window, so the text stays crisp. */
@@ -95,7 +95,7 @@
   border-radius: 8px;
   overflow: hidden;
   /* Windows 11 draws its own soft shadow under the window; this is the page's, tinted
-     with its deep blue like the static picture's. */
+     with its deep blue. */
   box-shadow:
     0 1px 2px #061c4a33,
     0 4px 8px -2px #061c4a33,
@@ -177,10 +177,6 @@
 
 /* Everything inside the panel */
 
-.rv-panel *,
-.rv-panel *::before,
-.rv-panel *::after { box-sizing: border-box; }
-
 /* No weight of its own, so every class below wins over it */
 :where(.rv-panel) :where(button, input, textarea) {
   font: inherit;
@@ -214,17 +210,11 @@
   white-space: nowrap;
 }
 
-.rv-ellipsis { overflow: hidden; text-overflow: ellipsis; }
-
 /* The type ramp (theme.rs `Font`) */
 .f-small { font-size: 11px; font-weight: 400; }
 .f-small-medium { font-size: 11px; font-weight: 500; }
 .f-caption { font-size: 12px; font-weight: 400; }
-.f-caption-medium { font-size: 12px; font-weight: 500; }
-.f-body { font-size: 13px; font-weight: 400; }
 .f-body-medium { font-size: 13px; font-weight: 500; }
-.f-control { font-size: 14px; font-weight: 400; }
-.f-control-medium { font-size: 14px; font-weight: 500; }
 
 .c-2 { color: var(--text-2); }
 .c-3 { color: var(--text-3); }
@@ -424,7 +414,6 @@
 
 .rv-view { position: absolute; left: 0; top: 0; width: 920px; height: 824px; pointer-events: none; }
 .rv-view > * { pointer-events: auto; }
-.rv-view[hidden] { display: none; }
 
 /* A scroll viewport. The native scrollbar is hidden; view.rs `scrollbar` draws a thin
    indicator in the right gutter instead. */
@@ -699,9 +688,6 @@
 .rv-select[aria-expanded="true"],
 .rv-select[aria-expanded="true"]:hover { background: var(--face-pressed); }
 
-/* An amber ring like the focus ring: the choice can't be used right now */
-.rv-select.warn:not(:focus-visible) { outline: 1px solid var(--amber); outline-offset: 1px; }
-
 .rv-detail { color: var(--text-2); }
 
 /* A value shown in a control's shape but not editable, at 40% (view.rs `ReadOnly`): its
@@ -826,12 +812,10 @@
 /* While a list or the form is open the rest of the panel takes no pointer: clicks there
    only close it, and nothing under it lights up (panel.rs `hit`). */
 .rv-shield { position: absolute; inset: 0; z-index: 20; }
-.rv-shield[hidden] { display: none; }
 
 /* The layer they float in takes no pointer itself; what floats in it does */
 .rv-floats { position: absolute; inset: 0; z-index: 30; pointer-events: none; }
 .rv-floats > .rv-popover { pointer-events: auto; }
-.rv-popover[hidden] { display: none; }
 
 .rv-popover {
   position: absolute;
