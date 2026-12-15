@@ -343,9 +343,9 @@ mod tests {
         assert_eq!(cards.event(1, failed("x"), t).sound, Some(Chime::ClipFailed));
         let during = t + Chime::ClipFailed.duration() - Duration::from_millis(1);
         assert_eq!(cards.event(2, started("b"), during), Step::default());
-        assert_eq!(cards.expire(t + ERROR_FOR), card(working("b", 1)));
         let after = t + Chime::ClipFailed.duration();
-        assert_eq!(cards.event(3, started("c"), after), chime(working("c", 2)));
+        assert_eq!(cards.event(3, started("c"), after), chime(None));
+        assert_eq!(cards.expire(t + ERROR_FOR), card(working("c", 2)));
         // A refused save plays no failure sound, so it holds back nothing.
         let mut cards = SaveCards::new(ERROR_FOR);
         cards.event(1, failed("capture isn't running"), t);

@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -556,15 +556,12 @@ fn remove_icon(hwnd: HWND) {
 }
 
 /// A chime for a save, unless `notice.sound` is off. Asynchronous: Windows
-/// plays it from Reverie's own copy of the WAV (`crate::chime`), which must
-/// stay alive while it plays, hence the statics.
+/// reads the WAV (`crate::chime`) while it plays, so it must be `'static`.
 fn chime(chime: Chime) {
     if !app::NOTICE_SOUND.load(Ordering::Relaxed) {
         return;
     }
-    static WAVS: OnceLock<[Box<[u8]>; Chime::ALL.len()]> = OnceLock::new();
-    let wavs = WAVS.get_or_init(|| Chime::ALL.map(|c| c.wav().into_boxed_slice()));
-    let wav = &wavs[Chime::ALL.iter().position(|&c| c == chime).unwrap_or(0)];
+    let wav = chime.wav();
     // SND_MEMORY takes the bytes through the string pointer.
     let ok = unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
     if !ok.as_bool() {
