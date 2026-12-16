@@ -121,6 +121,20 @@ reported, and a real collapse would move it, but PSNR and SSIM, whole-frame,
 per stretch and per region, are the numbers that tell two builds or two
 settings apart.
 
+The original scores always use a BT.709 reference. The report also shows
+how much red, green and blue contributed to the recorded brightness on
+up to five frames. If those weights show BT.601, `psnrYMatched` and the
+region scores ending in `PsnrYMatched` use a BT.601 reference. An unclear
+fit gets no extra matrix score. A wrong label can shift colors on playback.
+Baselines carry these warnings forward.
+
+If static text drops below 35 dB and stays at least 6 dB worse than the
+rest of the picture for 50 ms, the report lists the covered frames by
+clip time. That pass can't enter a baseline. Compare `psnrYNoCorner`
+(or `psnrYMatchedNoCorner` for BT.601) across runs. These scores leave
+out the same top right corner on every frame, keeping both stretches
+intact. Older results still compare on the scores they have.
+
 ### How the pieces work
 
 - **The scene** (`lib/scene.cjs`) is generated from integer arithmetic, so
@@ -303,7 +317,8 @@ with known contents and requires the analysis to report them exactly: a
 clean clip measures clean, one repeated and one skipped frame are counted
 as one and one, 80 ms of sound delay is measured as 80 ms, a blurrier
 encode scores lower in every quality metric and is flagged as a
-regression, and a clip that was never saved fails the pass. With
+regression, and a clip that was never saved fails the pass. It also checks
+a BT.601 clip labeled BT.709 and a box covering the text for 36 frames. With
 `--pipeline` the clean stream then goes through Reverie's own
 replay ring and both MP4 writers (`tests/bench_pipeline.rs`), and the files
 they write are held to the same checks: every frame present and in order,

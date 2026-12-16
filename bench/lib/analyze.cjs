@@ -40,7 +40,7 @@ async function analyzeClip(file, { player, sceneData, workDir, expectedStep, wit
         sync: info.audio.length ? measure.sync(frames, await clip.readAudio(file)) : { clicks: 0 },
     };
     if (withQuality) {
-        result.quality = await quality.score(file, frames, sceneData, workDir, quality.window(frames, fps));
+        result.quality = await quality.score(file, frames, sceneData, workDir, { ...quality.window(frames, fps), tagged: info.video.colorSpace });
     }
     return result;
 }
@@ -94,6 +94,12 @@ async function analyzeRun(runDir, sceneData) {
     if (replay) {
         put('quality', { ...replay.quality, bitrateMbps: replay.bitrateMbps, peakSecondMbps: replay.bitrate.peakSecondMbps });
         for (const name of scene.STRETCHES) put(name, { ...replay.quality.stretches[name], bitrateMbps: replay.bitrate.stretches[name] });
+        const { coveredFrames, coveredRanges, stretches } = replay.quality;
+        if (coveredFrames) {
+            const times = coveredRanges.map(([start, end]) => `${start}–${end} s`).join(', ');
+            const affected = scene.STRETCHES.filter(name => stretches[name]?.coveredFrames).map(name => `${name} stretch`);
+            problems.push(`something covered the static text for ${coveredFrames} frames at ${times} in the clip. Scores are too low for the ${['whole picture', ...affected].join(' and ')}`);
+        }
         put('smooth', replay.smooth);
         put('sync', replay.sync);
         put('replay', { playable: replay.playable, ...measure.replayBounds(replay.frames, player, replay.info, 'save') });

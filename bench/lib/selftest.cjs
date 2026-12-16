@@ -45,14 +45,16 @@ function clickAudio(seconds, sourceStart, delayMs) {
 }
 
 // Encodes a clip whose k-th frame shows source present `counters[k]`.
-async function encode(file, sceneData, counters, { crf, delayMs = 0 }) {
+async function encode(file, sceneData, counters, { crf, delayMs = 0, matrix = 'bt709', box = false }) {
     const audio = `${file}.pcm`;
     fs.writeFileSync(audio, clickAudio(counters.length / FPS, counters[0] / SOURCE_HZ, delayMs));
     const frame = Buffer.alloc(scene.WIDTH * scene.HEIGHT * 4);
+    const filters = [`scale=out_color_matrix=${matrix}:out_range=limited`, 'format=yuv420p'];
+    if (box) filters.push(`drawbox=${scene.ROI.hud.join(':')}:white:fill:enable='between(n,24,59)'`);
     await run('ffmpeg', ['-v', 'error', '-nostdin', '-y',
         '-f', 'rawvideo', '-pixel_format', 'bgra', '-video_size', `${scene.WIDTH}x${scene.HEIGHT}`, '-framerate', String(FPS), '-i', 'pipe:0',
         '-f', 's16le', '-ar', String(measure.CLICK_RATE), '-ac', '1', '-i', audio,
-        '-vf', 'scale=out_color_matrix=bt709:out_range=limited,format=yuv420p',
+        '-vf', filters.join(','),
         '-c:v', 'libsvtav1', '-preset', '8', '-crf', String(crf),
         '-svtav1-params', `lp=${Math.min(threads(), 8)}:keyint=${FPS}:irefresh-type=2:scd=0:pred-struct=1:enable-tf=0:color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709:color-range=studio`,
         '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-video_track_timescale', '120000', file], {
@@ -234,6 +236,49 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     near((rate.perSecond[0].mbps + rate.perSecond[1].mbps + rate.perSecond[2].mbps) / 3, c['quality.bitrateMbps'], c['quality.bitrateMbps'] * 0.02, 'seconds add up to the clip');
     log(`stretches: easy ${c['easy.bitrateMbps']} Mbps at ${c['easy.psnrY']} dB, hard ${c['hard.bitrateMbps']} Mbps at ${c['hard.psnrY']} dB`);
 
+    // 4c. Both files say BT.709. Only one used it.
+    const color = runs.clean.details.replay.quality.matrix;
+    assert.equal(color.tagged, 'bt709');
+    assert.equal(color.measured, 'bt709');
+    near(color.weights[1], 0.7152, 0.02, 'BT.709 green weight');
+    assert.equal(c['quality.coveredFrames'], 0);
+    assert.equal(c['quality.psnrYMatched'], undefined);
+    const mislabeled = path.join(workDir, 'mislabeled.mp4');
+    await encode(mislabeled, sceneData, clean.slice(120, 300), { crf: 30, matrix: 'bt601' });
+    const other = await analyze.analyzeRun(fakeRun(path.join(workDir, 'mislabeled'), {
+        seconds, events, clips: { replay: mislabeled },
+    }), sceneData);
+    assert.deepEqual(other.problems, []);
+    const fit = other.details.replay.quality.matrix;
+    assert.equal(fit.tagged, 'bt709');
+    assert.equal(fit.measured, 'bt601');
+    near(fit.weights[1], 0.587, 0.02, 'BT.601 green weight');
+    const m = other.metrics;
+    for (const group of ['quality', 'easy', 'hard']) {
+        assert.ok(m[`${group}.psnrYMatched`] > m[`${group}.psnrY`] + 3, `${group}: BT.601 reference`);
+        for (const name of Object.keys(scene.ROI)) assert.ok(m[`${group}.${name}PsnrYMatched`] > 0);
+    }
+    const pass = { notes: [], valid: true, metrics: {}, scenarios: { test: { recorded: other.details } } };
+    assert.match(compare.assess(pass, null).notes.join(' '), /shifted colors/);
+    log(`BT.709 and mislabeled BT.601 identified, easy PSNR ${m['easy.psnrY']} dB, matched ${m['easy.psnrYMatched']} dB`);
+
+    // 4d. A box over the text leaves the rest of the hard stretch intact.
+    const boxed = path.join(workDir, 'boxed.mp4');
+    await encode(boxed, sceneData, clean.slice(180, 324), { crf: 30, box: true });
+    fakeRun(path.join(workDir, 'boxed'), { seconds, events, clips: { replay: boxed } });
+    fs.writeFileSync(path.join(workDir, 'pass.json'), JSON.stringify({ target: {}, runs: { test: { recorded: 'boxed' } } }));
+    const covered = await analyze.score(workDir, sceneData, { keepClips: true }, () => {});
+    const q = covered.scenarios.test.recorded.replay.quality;
+    assert.equal(q.matrix.measured, 'bt709');
+    assert.equal(q.coveredFrames, 36);
+    assert.deepEqual(q.coveredRanges, [[0.2, 0.5]]);
+    assert.ok(q.stretches.hard.psnrYNoCorner > q.stretches.hard.psnrY + 10);
+    near(q.psnrYNoCorner, c['hard.psnrYNoCorner'], 2, 'PSNR without the covered corner');
+    assert.match(covered.notes.join(' '), /36 frames.*0.2.*0.5.*hard stretch/);
+    assert.equal(covered.valid, false);
+    assert.throws(() => compare.baselineOf([covered]), /usable pass/);
+    log(`box detected on ${q.coveredFrames} frames, PSNR ${q.psnrY} dB, without corner ${q.psnrYNoCorner} dB`);
+
     // 5. Injected faults are measured as injected.
     const f = runs.faulty;
     assert.equal(f.details.replay.smooth.repeats, 1, 'one repeated frame');
@@ -259,6 +304,11 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     const baseline = { metrics: compare.statistics([jitter(-0.1), jitter(0), jitter(0.1)]) };
     const same = compare.judge(cleanMetrics, baseline);
     assert.equal(same.verdict, 'pass', JSON.stringify(same.rows.filter(row => !['ok', 'info'].includes(row.verdict))));
+    // Results from either side of the change still compare.
+    const old = { 'test.quality.psnrY': m['quality.psnrY'] };
+    const current = { ...old, 'test.quality.psnrYMatched': m['quality.psnrYMatched'], 'test.quality.psnrYNoCorner': m['quality.psnrYNoCorner'] };
+    assert.equal(compare.judge(old, { metrics: compare.statistics([current]) }).verdict, 'pass');
+    assert.equal(compare.judge(current, { metrics: compare.statistics([old]) }).verdict, 'pass');
     const worse = compare.judge(blurryMetrics, baseline);
     assert.equal(worse.verdict, 'fail');
     assert.ok(worse.rows.some(row => row.key === 'selftest.quality.vmaf' && row.verdict === 'regression'), 'VMAF regression flagged');
