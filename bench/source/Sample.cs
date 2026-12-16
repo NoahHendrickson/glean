@@ -33,6 +33,10 @@ static partial class Program
         // would cover only the moment since it was opened, not the interval,
         // so their cells are left empty until the next reading.
         public HashSet<string> FreshTypes = new HashSet<string>();
+        // Engine types with a counter that threw when read: a counter's next
+        // good value would span every interval since its last good one, so
+        // the following reading is left empty too.
+        public HashSet<string> ReadFailedTypes = new HashSet<string>();
         public PerformanceCounter Cpu;
         public bool Gone;
     }
@@ -182,6 +186,8 @@ static partial class Program
                     if (w.Gone || Exited(w)) { w.Gone = true; row.Append(",,,,,,"); continue; }
                     w.Process.Refresh();
                     w.FreshTypes.Clear();
+                    w.FreshTypes.UnionWith(w.ReadFailedTypes);
+                    w.ReadFailedTypes.Clear();
                     FindEngines(w, listing);
                     // An engine type whose counter could not be read is left
                     // empty, not written as zero.
@@ -196,6 +202,7 @@ static partial class Program
                         try { value = w.Engines[i].NextValue(); }
                         catch (Exception)
                         {
+                            w.ReadFailedTypes.Add(type);
                             if (type == "3D") threeDFailed = true;
                             else if (type == "VideoEncode") encodeFailed = true;
                             else if (type == "Copy") copyFailed = true;
