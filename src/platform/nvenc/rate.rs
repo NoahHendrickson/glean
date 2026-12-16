@@ -184,13 +184,14 @@ mod tests {
                 RateControl::Quality { .. } => quality_hard.push((codec, run.hard_mbps)),
             }
         }
-        // Per codec, finest level first: a coarser level never costs more
-        // (unless the finer one was already held at the ceiling, where
-        // both spend what the VBV buffer allows), and the finest costs far
-        // more than the coarsest.
+        // Per codec, finest level first: a coarser level never costs more,
+        // and the finest costs far more than the coarsest. H.264 12 and 15
+        // are both held at the ceiling, where each spends what the VBV
+        // buffer allows, so which costs more there is noise.
         for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
             let hard: Vec<f64> = quality_hard.iter().filter(|q| q.0 == codec).map(|q| q.1).collect();
-            let coarser_costs_less = |pair: &[f64]| pair[1] <= pair[0] * 1.05 || pair[0] >= ceiling * 0.95;
+            let at_ceiling = |mbps: f64| codec == VideoCodec::H264 && mbps >= ceiling * 0.95;
+            let coarser_costs_less = |pair: &[f64]| pair[1] <= pair[0] * 1.05 || at_ceiling(pair[0]);
             assert!(hard.windows(2).all(coarser_costs_less), "{codec:?} {hard:?}");
             assert!(hard[0] >= hard[hard.len() - 1] * 2.0, "{codec:?} {hard:?}");
         }

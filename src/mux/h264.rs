@@ -110,9 +110,9 @@ pub fn parse_sps(nal: &[u8]) -> Result<SpsInfo> {
         if chroma_format_idc == 3 {
             separate_planes = r.bit()? == 1;
         }
-        bit_depth_luma = r.ue()? + 8;
-        bit_depth_chroma = r.ue()? + 8;
-        ensure!(bit_depth_luma <= 14 && bit_depth_chroma <= 14, "H.264 SPS: bit depth");
+        let (luma_minus8, chroma_minus8) = (r.ue()?, r.ue()?);
+        ensure!(luma_minus8 <= 6 && chroma_minus8 <= 6, "H.264 SPS: bit depth");
+        (bit_depth_luma, bit_depth_chroma) = (luma_minus8 + 8, chroma_minus8 + 8);
         r.skip(1)?; // qpprime_y_zero_transform_bypass_flag
         if r.bit()? == 1 {
             // seq_scaling_matrix_present_flag: lists 0-5 are 4x4, the rest 8x8.
@@ -142,6 +142,9 @@ pub fn parse_sps(nal: &[u8]) -> Result<SpsInfo> {
     r.skip(1)?; // gaps_in_frame_num_value_allowed_flag
     let width_mbs = r.ue()? + 1;
     let height_map_units = r.ue()? + 1;
+    // Level 6.2's largest frame is 139,264 macroblocks; far past any width
+    // or height, so a damaged SPS can't overflow the sums below.
+    ensure!(width_mbs <= 8192 && height_map_units <= 8192, "H.264 SPS: {width_mbs}x{height_map_units} macroblocks");
     let frame_mbs_only = r.bit()? == 1;
     if !frame_mbs_only {
         r.skip(1)?; // mb_adaptive_frame_field_flag
@@ -159,8 +162,12 @@ pub fn parse_sps(nal: &[u8]) -> Result<SpsInfo> {
             _ => (1, field_factor),
         };
         let (left, right, top, bottom) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
-        width = width.saturating_sub(unit_x * (left + right));
-        height = height.saturating_sub(unit_y * (top + bottom));
+        let crop = |unit: u32, a: u32, b: u32| a.checked_add(b).and_then(|sum| sum.checked_mul(unit));
+        let (crop_x, crop_y) = (crop(unit_x, left, right), crop(unit_y, top, bottom));
+        match (crop_x, crop_y) {
+            (Some(x), Some(y)) if x < width && y < height => (width, height) = (width - x, height - y),
+            _ => bail!("H.264 SPS: cropping {left}+{right}, {top}+{bottom} from {width}x{height}"),
+        }
     }
 
     Ok(SpsInfo {
@@ -182,6 +189,8 @@ pub fn avcc_record(params: &AvcParamSets) -> Result<(Vec<u8>, SpsInfo)> {
         bail!("missing SPS/PPS; the first video packet must be a keyframe with parameter sets");
     }
     ensure!(params.sps.len() <= 31 && params.pps.len() <= 255, "too many H.264 parameter sets");
+    let all = params.sps.iter().chain(&params.pps);
+    ensure!(all.into_iter().all(|nal| nal.len() <= usize::from(u16::MAX)), "an H.264 parameter set is too long for avcC");
     let sps = parse_sps(&params.sps[0]).context("parsing SPS")?;
     let mut b = vec![1, sps.profile_idc, sps.constraint_flags, sps.level_idc];
     b.push(0xFC | 3); // lengthSizeMinusOne = 3
@@ -259,6 +268,47 @@ mod tests {
         assert!(parse_sps(PPS).is_err(), "a PPS is not an SPS");
     }
 
+    /// A Baseline SPS for `width_mbs` x 1 macroblocks with `crop` (left,
+    /// right) in chroma units, written bit by bit.
+    fn baseline_sps(width_mbs: u32, crop: Option<(u32, u32)>) -> Vec<u8> {
+        let mut bits = Vec::new();
+        let mut put = |value: u64, n: u32| bits.extend((0..n).rev().map(|i| (value >> i) & 1 == 1));
+        let ue = |put: &mut dyn FnMut(u64, u32), v: u32| {
+            let n = 64 - u64::from(v + 1).leading_zeros();
+            put(0, n - 1);
+            put(u64::from(v + 1), n);
+        };
+        put(0x67, 8);
+        put(66, 8); // profile_idc
+        put(0, 8); // constraint flags
+        put(30, 8); // level_idc
+        for v in [0, 0, 0, 0, 0] {
+            ue(&mut put, v); // sps id, log2_max_frame_num, poc type 0, its lsb, max refs
+        }
+        put(0, 1); // gaps_in_frame_num
+        ue(&mut put, width_mbs - 1);
+        ue(&mut put, 0); // one macroblock tall
+        put(0b11, 2); // frame_mbs_only, direct_8x8_inference
+        put(u64::from(crop.is_some()), 1);
+        if let Some((left, right)) = crop {
+            for v in [left, right, 0, 0] {
+                ue(&mut put, v);
+            }
+        }
+        put(0b01, 2); // no VUI, then the stop bit
+        bits.resize(bits.len().div_ceil(8) * 8, false);
+        bits.chunks(8).map(|byte| byte.iter().fold(0u8, |acc, &bit| acc << 1 | u8::from(bit))).collect()
+    }
+
+    #[test]
+    fn a_damaged_sps_is_refused_not_overflowed() {
+        let sps = parse_sps(&baseline_sps(120, Some((4, 4)))).unwrap();
+        assert_eq!((sps.profile_idc, sps.width, sps.height), (66, 1904, 16));
+        assert!(parse_sps(&baseline_sps(1 << 28, None)).is_err(), "too wide");
+        assert!(parse_sps(&baseline_sps(120, Some((u32::MAX - 1, 4)))).is_err(), "crop overflows");
+        assert!(parse_sps(&baseline_sps(120, Some((480, 480)))).is_err(), "crops everything");
+    }
+
     #[test]
     fn avcc_record_has_both_parameter_sets_and_the_high_profile_fields() {
         let params = AvcParamSets { sps: vec![SPS_1080.to_vec()], pps: vec![PPS.to_vec()] };
@@ -269,6 +319,7 @@ mod tests {
         want.extend_from_slice(PPS);
         want.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0]);
         assert_eq!(avcc, want);
+        assert!(avcc_record(&AvcParamSets { pps: vec![vec![0x68; 70_000]], ..params.clone() }).is_err(), "too long");
         assert!(avcc_record(&AvcParamSets { pps: vec![], ..params }).is_err());
     }
 

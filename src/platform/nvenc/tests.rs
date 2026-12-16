@@ -302,7 +302,8 @@ fn sizes_past_the_encoders_limit_are_refused() {
     // initialization, as before.
     assert!(check_size(VideoCodec::Hevc, (1920, 1080), (0, 0)).is_ok());
     assert!(check_size(VideoCodec::Hevc, (1920, 1080), (-1, 4096)).is_ok());
-    assert!(check_size(VideoCodec::Hevc, (1920, 5000), (-1, 4096)).is_err());
+    let tall = check_size(VideoCodec::Hevc, (1920, 5000), (-1, 4096)).unwrap_err().to_string();
+    assert!(tall.ends_with("HEVC up to 4096 tall"), "{tall}");
 }
 
 /// A super-ultrawide capture is wider than the H.264 encoder takes on

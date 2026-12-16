@@ -195,12 +195,13 @@ pub enum Select {
 
 /// The codec, replay buffer and audio layout choices, in list order. AV1
 /// by default; H.264 for players that can't open AV1. Windows plays HEVC
-/// only with a paid extension. (A GPU without AV1 encodes H.264 either
+/// only with HEVC Video Extensions (paid, unless the PC maker included
+/// them). (A GPU without AV1 encodes H.264 either
 /// way, or HEVC past H.264's size limit; the capture label says so.)
 const CODEC_CHOICES: [(VideoCodec, &str, &str); 3] = [
-    (VideoCodec::Av1, "AV1", "smallest files"),
-    (VideoCodec::Hevc, "HEVC", "Windows needs a paid add-on"),
-    (VideoCodec::H264, "H.264", "plays everywhere, largest files"),
+    (VideoCodec::Av1, "AV1", "small files"),
+    (VideoCodec::Hevc, "HEVC", "Windows may need a paid add-on"),
+    (VideoCodec::H264, "H.264", "plays most widely, largest files"),
 ];
 /// The quality options. Anything else (another level, or flat or peak set
 /// in reverie.toml) shows as `CUSTOM_QUALITY` and is left alone until one of
@@ -826,9 +827,21 @@ impl Panel {
                     // draft is clean again.
                     // A High or Ultra in the draft stays High or Ultra
                     // (unset, the default, stays unset).
+                    // A saved Custom level only carried over to another
+                    // codec isn't a High or Ultra picked in the draft, even
+                    // where it lands on one (HEVC 15 is H.264's High).
                     let saved = &self.model.settings;
                     let draft = self.settings();
-                    let quality = match (draft.quality_option(), saved.codec(), saved.video.quality) {
+                    let carried = match (saved.codec(), draft.codec(), saved.video.quality) {
+                        (Ok(from), Ok(now), Some(level)) => {
+                            saved.quality_option().is_none()
+                                && draft.video.rate_control == saved.video.rate_control
+                                && draft.video.quality == Some(from.rescale_quality(level, now))
+                        }
+                        _ => false,
+                    };
+                    let option = if carried { None } else { draft.quality_option() };
+                    let quality = match (option, saved.codec(), saved.video.quality) {
                         (Some(option), ..) => draft.video.quality.map(|_| option.level(codec)),
                         (None, Ok(from), Some(level)) => Some(from.rescale_quality(level, codec)),
                         (None, _, quality) => quality,
@@ -2471,6 +2484,19 @@ mod tests {
             p.activate(Id::Choice(Select::Codec, 2));
             assert_eq!(p.settings().video.quality, Some(option.level(VideoCodec::H264)));
             assert_eq!(p.settings().quality_option(), Some(option));
+        }
+        // A Custom level that lands on another codec's High or Ultra on the
+        // way comes back as it was, so capture isn't restarted.
+        for (video, there) in [("codec = \"hevc\"\nquality = 15\n", 2), ("quality = 19\n", 2)] {
+            let mut p = panel(Config::from_toml(&format!("[video]\nrate_control = \"quality\"\n{video}")).unwrap());
+            let back = p.settings().codec().unwrap();
+            let back = CODEC_CHOICES.iter().position(|c| c.0 == back).unwrap();
+            p.activate(Id::Choice(Select::Codec, there));
+            assert!(p.settings().quality_option().is_some(), "{video}: {:?}", p.settings().video.quality);
+            p.activate(Id::Choice(Select::Codec, back));
+            assert_eq!(p.settings(), &p.model.settings, "{video}");
+            p.save_at = Some(Instant::now() - Duration::from_millis(1));
+            assert!(!sends_settings(&p.tick()), "{video}");
         }
     }
 

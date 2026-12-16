@@ -97,8 +97,11 @@ pub(super) fn encode_source(
         .spawn()?;
     let mut raw = decoder.stdout.take().context("no decoder output")?;
     let mut pixels = vec![0u8; w * h * 4];
+    let asked = settings.rate_control;
     let mut enc = Encoder::new(device, settings)?;
     ensure!(enc.codec() == codec, "asked for {codec:?}, got {:?}", enc.codec());
+    // Not flat mode in place of a quality level the driver refused.
+    ensure!(enc.rate_control() == asked, "asked for {asked:?}, got {:?}", enc.rate_control());
     let mut outputs = Vec::new();
     for tick in 0..frames {
         raw.read_exact(&mut pixels).with_context(|| format!("source frame {tick}"))?;

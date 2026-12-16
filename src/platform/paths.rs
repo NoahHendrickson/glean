@@ -59,8 +59,8 @@ const HEADER: &str = "\
 # Edits made in this file apply the next time Reverie starts.
 #
 # video.codec          \"av1\" (default), \"h264\" or \"hevc\". A GPU without AV1 records H.264 instead, or HEVC
-#                      when the capture is bigger than its H.264 encoder takes. H.264 plays everywhere,
-#                      in the largest files; Windows plays HEVC only with a paid extension.
+#                      when the capture is bigger than its H.264 encoder takes. H.264 plays most widely,
+#                      in the largest files; Windows may need a paid extension for HEVC.
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
 # video.max_mbps       maximum bitrate, 1-1000; unset (the default) is Auto, picked from the resolution and
 #                      frame rate (300 at 1440p120). The buffer holds about maximum x replay.seconds / 8.

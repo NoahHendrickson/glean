@@ -355,10 +355,15 @@ fn first_to_start<T>(asked: VideoCodec, mut start: impl FnMut(VideoCodec) -> Res
 /// `nvEncInitializeEncoder` to judge, as before the check.
 fn check_size(codec: VideoCodec, (width, height): (u32, u32), (max_width, max_height): (i32, i32)) -> Result<()> {
     let fits = |size: u32, max: i32| max <= 0 || size <= max as u32;
+    let limit = match (max_width > 0, max_height > 0) {
+        (true, true) => format!("up to {max_width}x{max_height}"),
+        (true, false) => format!("up to {max_width} wide"),
+        _ => format!("up to {max_height} tall"),
+    };
     if fits(width, max_width) && fits(height, max_height) {
         Ok(())
     } else {
-        bail!("the capture is {width}x{height}; this GPU encodes {} up to {max_width}x{max_height}", codec.label())
+        bail!("the capture is {width}x{height}; this GPU encodes {} {limit}", codec.label())
     }
 }
 
@@ -864,7 +869,7 @@ unsafe fn configure_hevc(hevc: &mut NV_ENC_CONFIG_HEVC, settings: &EncoderSettin
     vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
 }
 
-/// H.264: High profile, 8-bit 4:2:0 (what every H.264 player decodes), an
+/// H.264: High profile, 8-bit 4:2:0 (what H.264 players commonly decode), an
 /// IDR with SPS/PPS every GOP, BT.709 limited range. The level stays at
 /// the preset's automatic choice, which follows the size, frame rate and
 /// bitrate (5.2 at 1440p120 with a 300 Mbps maximum on an RTX 5090).
