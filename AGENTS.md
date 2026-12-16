@@ -10,7 +10,7 @@ NVENC AV1 (or HEVC), WASAPI audio, MP4 out. It was called glean until 0.5.0 and 
    no hooks or injection, no input simulation, no topmost or see-through windows, no elevation). If a feature needs one
    of those, it isn't built: a see-through overlay is refused, whether by `WS_EX_LAYERED`, DWM blur or a transparent
    swap chain. `tests/anticheat_guard.rs` fails on forbidden names in code under `src/` or `build.rs`, strings and
-   tests included; only text after `//` is skipped. It can't catch everything, so check new code and crates against
+   tests included; in `src/`, only text after `//` is skipped. It can't catch everything, so check new code and crates against
    the list by hand.
 2. **Updates from 0.5.0 on keep working with no manual steps.** People update in the app, so a release must install
    over any version from 0.5.0. Don't change what an installed copy relies on: the feed URL and `latest.json` fields,
