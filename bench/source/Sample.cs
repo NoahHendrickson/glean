@@ -26,6 +26,7 @@ static partial class Program
         public List<PerformanceCounter> Engines = new List<PerformanceCounter>();
         public List<string> EngineTypes = new List<string>();
         public PerformanceCounter Cpu;
+        public bool Gone;
     }
 
     // Seconds of CPU the process has used, or "" if it can't be read.
@@ -126,31 +127,43 @@ static partial class Program
                 StringBuilder row = new StringBuilder();
                 row.Append(((DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds).ToString("F0", Inv)).Append(',')
                     .Append(cpu.ToString("F2", Inv)).Append(',').Append((memory.AvailPhys / 1048576.0).ToString("F0", Inv));
-                bool gone = false;
                 foreach (Watched w in watched)
                 {
+                    // A process that has exited leaves its cells empty; the
+                    // system's columns and the other processes go on.
+                    if (w.Gone || Exited(w)) { w.Gone = true; row.Append(",,,,,,"); continue; }
                     w.Process.Refresh();
-                    if (Exited(w)) { gone = true; break; }
                     // Engines appear once the process first uses them.
                     if (w.Engines.Count == 0 && tick % 5 == 1) FindEngines(w);
+                    // An engine type whose counter could not be read is left
+                    // empty, not written as zero.
                     double threeD = 0, encode = 0, copyEngine = 0;
+                    bool threeDFailed = false, encodeFailed = false, copyFailed = false;
                     for (int i = 0; i < w.Engines.Count; i++)
                     {
+                        string type = w.EngineTypes[i];
                         float value;
-                        try { value = w.Engines[i].NextValue(); } catch (Exception) { continue; }
-                        if (w.EngineTypes[i] == "3D") threeD += value;
-                        else if (w.EngineTypes[i] == "VideoEncode") encode += value;
-                        else if (w.EngineTypes[i] == "Copy") copyEngine += value;
+                        try { value = w.Engines[i].NextValue(); }
+                        catch (Exception)
+                        {
+                            if (type == "3D") threeDFailed = true;
+                            else if (type == "VideoEncode") encodeFailed = true;
+                            else if (type == "Copy") copyFailed = true;
+                            continue;
+                        }
+                        if (type == "3D") threeD += value;
+                        else if (type == "VideoEncode") encode += value;
+                        else if (type == "Copy") copyEngine += value;
                     }
+                    bool none = w.Engines.Count == 0;
                     Process p = w.Process;
                     row.Append(',').Append(CpuSeconds(w))
                         .Append(',').Append(Mebibytes(() => p.WorkingSet64))
                         .Append(',').Append(Mebibytes(() => p.PrivateMemorySize64))
-                        .Append(',').Append(w.Engines.Count == 0 ? "" : threeD.ToString("F2", Inv))
-                        .Append(',').Append(w.Engines.Count == 0 ? "" : encode.ToString("F2", Inv))
-                        .Append(',').Append(w.Engines.Count == 0 ? "" : copyEngine.ToString("F2", Inv));
+                        .Append(',').Append(none || threeDFailed ? "" : threeD.ToString("F2", Inv))
+                        .Append(',').Append(none || encodeFailed ? "" : encode.ToString("F2", Inv))
+                        .Append(',').Append(none || copyFailed ? "" : copyEngine.ToString("F2", Inv));
                 }
-                if (gone) break;
                 file.WriteLine(row);
                 file.Flush();
             }

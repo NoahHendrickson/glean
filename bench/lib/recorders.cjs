@@ -341,13 +341,34 @@ function instantReplay(ctx, options) {
         async start(runDir, say) {
             await nvidia.setInstantReplay(true);
             await waitFor(() => nvidia.encoderSessions(ctx.gpuIndex) === 1, 20, 'Instant Replay to start encoding');
-            const holders = await nvidia.encoderProcesses(ctx.gpuIndex);
-            if (holders.length === 1) {
-                pid = holders[0].pid;
-                this.process = { pid, name: holders[0].name };
-                say(`recorder: NVIDIA Instant Replay, encoding in ${holders[0].name || 'a program'} (process ${pid})`);
+            // The process counts once it alone has held the encoder across two
+            // looks a second apart, and is one of NVIDIA's: its first moments
+            // may be handed between containers.
+            let found = null;
+            for (let attempt = 0; attempt < 5 && !found; attempt++) {
+                await sleep(1000);
+                const first = await nvidia.encoderProcesses(ctx.gpuIndex);
+                await sleep(1000);
+                const second = await nvidia.encoderProcesses(ctx.gpuIndex);
+                if (first.length === 1 && second.length === 1 && first[0].pid === second[0].pid && /^(nvcontainer|nvidia)/i.test(first[0].name || '')) found = first[0];
+            }
+            if (found) {
+                pid = found.pid;
+                this.process = { pid, name: found.name };
+                say(`recorder: NVIDIA Instant Replay, encoding in ${found.name} (process ${pid})`);
             } else {
-                say('recorder: NVIDIA Instant Replay; the process that encodes could not be found, so it is not sampled on its own');
+                say('recorder: NVIDIA Instant Replay; the process that encodes could not be told for certain, so it is not sampled on its own');
+            }
+        },
+
+        // Called when the scene has ended: if another process holds the
+        // encoder now, the process sampled was not the one doing the work
+        // for the whole run, and its rows are dropped from the result.
+        async confirm() {
+            if (pid === null) return;
+            const holders = await nvidia.encoderProcesses(ctx.gpuIndex);
+            if (holders.length !== 1 || holders[0].pid !== pid) {
+                this.process.changed = holders.length ? nvidia.describeProcesses(holders) : 'no process';
             }
         },
 

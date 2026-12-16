@@ -66,7 +66,18 @@ async function analyzeRun(runDir, sceneData) {
     };
 
     const spent = measure.cost(runDir, player, run.recorder ? run.recorder.name : null);
+    // Instant Replay's process is found when it starts; if another one held
+    // its encoder by the end, the process rows describe the wrong program.
+    if (run.recorder && run.recorder.process && run.recorder.process.changed) {
+        for (const key of Object.keys(spent)) if (key.startsWith('recorder')) delete spent[key];
+        details.processChanged = run.recorder.process.changed;
+    }
     details.cost = spent;
+    // Too few readings in the window (a sampler that stopped early) would
+    // pass the moment they cover off as the whole window.
+    for (const [kind, count] of [['GPU', spent.samples], ['system', spent.systemSamples]]) {
+        if (spent.samplesDue && !(count >= 0.8 * spent.samplesDue)) problems.push(`only ${count} of ${spent.samplesDue} ${kind} readings were taken in the measured window`);
+    }
     if (run.mode === 'off') {
         put('off', spent);
         // With nothing recording, a slow source or a busy encoder is the PC's doing.

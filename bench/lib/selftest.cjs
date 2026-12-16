@@ -333,6 +333,34 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.ok(failed.rows.some(row => row.key === 'selftest.replay.playable' && row.verdict === 'gate'), 'a missing replay breaks a hard limit');
     log('a clip that was never saved fails the pass');
 
+    // 7b. Resource samples with holes. A process whose CPU time couldn't be
+    // read keeps its memory and GPU readings; a sampler that stopped early
+    // makes the run unusable rather than reporting a moment as the window.
+    const rewrite = (dir, edit) => {
+        const file = path.join(dir, 'samples.csv');
+        const [header, ...rows] = fs.readFileSync(file, 'utf8').trim().split('\n');
+        fs.writeFileSync(file, [header, ...edit(rows)].join('\n') + '\n');
+        return dir;
+    };
+    const noCpu = rewrite(fakeRun(path.join(workDir, 'no-cpu'), { seconds, events, clips: {} }), rows => rows.map(row => {
+        const cells = row.split(',');
+        cells[3] = '';
+        return cells.join(',');
+    }));
+    const holed = (await analyze.analyzeRun(noCpu, sceneData)).details.cost;
+    assert.equal(holed.recorderCpuCores, undefined, 'no recorder CPU without CPU readings');
+    near(holed.recorderPrivateMiB, 150, 0.01, 'recorder RAM without CPU readings');
+    near(holed.recorderGpuEncodePct, 20, 0.01, 'recorder encode engine without CPU readings');
+    const short = rewrite(fakeRun(path.join(workDir, 'short'), { seconds, events, clips: {} }), rows => rows.slice(2, 3));
+    const cut = await analyze.analyzeRun(short, sceneData);
+    assert.ok(cut.problems.some(problem => /system readings/.test(problem)), `a sampler that stopped early: ${cut.problems}`);
+    // Instant Replay's process rows are optional in a comparison; Reverie's are not.
+    const withProcess = { 'test.cost.recorderCpuCores': 0.05, 'test.cost.gpuPctOverOff': 5 };
+    const withoutProcess = { 'test.cost.gpuPctOverOff': 5 };
+    assert.equal(compare.judge(withoutProcess, { metrics: compare.statistics([withProcess]) }, 'nvidia').verdict, 'pass');
+    assert.equal(compare.judge(withoutProcess, { metrics: compare.statistics([withProcess]) }, 'reverie').verdict, 'fail');
+    log('process readings with holes are kept apart, a short sampler is caught');
+
     // 8. Reverie's replay ring and MP4 writers, fed the clean stream.
     if (withPipeline) {
         const out = path.join(workDir, 'reverie');

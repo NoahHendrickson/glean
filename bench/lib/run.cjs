@@ -398,6 +398,7 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
         }
         if (code === 2) throw new Refusal('The source was closed from the keyboard, so the benchmark stopped.');
         if (code !== 0) throw new Error(`The source failed: ${errors.trim()}`);
+        if (recorder.confirm) await recorder.confirm();
         clips = await recorder.collect(runDir, scenario);
     } finally {
         if (gpu) await gpu.stop();

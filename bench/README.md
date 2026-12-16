@@ -344,10 +344,12 @@ folder into the result folder (`--nvidia-folder` if yours is elsewhere).
 Compare the two `report.md` files side by side; a baseline is per recorder.
 
 Instant Replay's work is done by NVIDIA's own processes, not one the
-benchmark starts. Once it is encoding, the process that holds its encoder
-session (an `nvcontainer.exe` that runs as SYSTEM, on the NVIDIA app of
+benchmark starts. Once it is encoding, the NVIDIA process that alone holds
+its encoder session across two looks a second apart (an `nvcontainer.exe` that runs as SYSTEM, on the NVIDIA app of
 December 2026) is sampled as the recorder, so the recorder rows have
-numbers for NVIDIA too; `run.json` names the process. Windows doesn't let
+numbers for NVIDIA too; `run.json` names the process. If another process
+holds the encoder when the scene ends, those rows are left out of the
+result, and a comparison with an NVIDIA baseline doesn't require them. Windows doesn't let
 an ordinary account open a SYSTEM process, so its CPU time is read from the
 "Process V2" performance counters instead. The overlay and the desktop
 compositor do part of the work for both recorders (the compositor, `dwm`,
@@ -381,11 +383,13 @@ trusted. Kept clips have the microphone on their second sound track.
 
 ## Limits worth knowing
 
-- Live runs so far are the standard suite, with glean 0.4.3, 0.4.5 and
-  builds of main after it. Three things are written and checked only
-  offline: `--suite pace120`, `--recorder
-  nvidia`, and `--set` against a build that has rate-control settings.
-  Expect the first run of each to need a look.
+- Live runs so far are the standard suite, with glean 0.4.3, 0.4.5,
+  builds of main after it and Reverie 0.5.2; `--recorder nvidia`, including
+  its process sampling, against the NVIDIA app of December 2026; and
+  `--set` with rate-control and sound settings (`video.rate_control=peak`,
+  `audio.clip_tracks=one`) on 0.5.2. `--suite pace120` has also run live.
+  Something not in this list is checked only offline: expect its first run
+  to need a look.
 - **The baseline was taken before the rename** and names its recorder
   `glean`, which the comparison reads as `reverie`. The scene still says
   "GLEAN BENCH": it is pinned by its hash, and a new picture would not
