@@ -98,6 +98,9 @@ static partial class Program
             w.EngineInstances.RemoveAt(i);
         }
         string prefix = "pid_" + w.Pid + "_";
+        // A type that couldn't be read on the last look wasn't read over
+        // this interval either, whatever this look finds.
+        w.FreshTypes.UnionWith(w.FailingTypes);
         w.FailingTypes.Clear();
         foreach (string instance in instances)
         {
