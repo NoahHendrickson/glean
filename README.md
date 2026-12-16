@@ -183,7 +183,7 @@ On Windows: `cargo build --release`.
 
 Run the tests on any OS with `cargo test --locked`. Local runs skip MP4 round trips when `ffmpeg` or `ffprobe` is missing and skip AV1 checks without `libsvtav1`.
 
-On macOS and Linux that covers only the platform-independent core: everything under `src/platform/` (capture, NVENC, audio, the tray and the overlay) is compiled only for Windows. To check that it still compiles from macOS or Linux, run `cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets --locked`. Its tests run only on Windows, in CI or on the PC. [AGENTS.md](AGENTS.md) lists every check, where it runs and how long it takes.
+On macOS and Linux that covers only the platform-independent core: everything under `src/platform/` (capture, NVENC, audio, the tray and the overlay) is compiled only for Windows. To check that it still compiles from macOS or Linux, run `cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets --locked`. Its tests run only on Windows, in CI or on the PC. [AGENTS.md](AGENTS.md) lists the checks to run before a pull request.
 
 Every pull request and push to `main` builds `reverie.exe` and runs the tests on Windows. CI requires the media checks to run. To reproduce that locally, install FFmpeg with `libx265`, `libsvtav1`, HEVC and AV1 decoding, and put both `ffmpeg` and `ffprobe` on PATH.
 
