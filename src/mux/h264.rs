@@ -83,7 +83,9 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Result<()> {
     let (mut last, mut next) = (8i32, 8i32);
     for _ in 0..size {
         if next != 0 {
-            next = (last + r.se()? + 256).rem_euclid(256);
+            let delta = r.se()?;
+            ensure!((-128..=127).contains(&delta), "H.264 SPS: scaling list delta {delta}");
+            next = (last + delta + 256).rem_euclid(256);
         }
         if next != 0 {
             last = next;
@@ -169,6 +171,9 @@ pub fn parse_sps(nal: &[u8]) -> Result<SpsInfo> {
             _ => bail!("H.264 SPS: cropping {left}+{right}, {top}+{bottom} from {width}x{height}"),
         }
     }
+
+    // An MP4 sample entry holds 16-bit sizes.
+    ensure!(width <= 0xffff && height <= 0xffff, "H.264 SPS: {width}x{height} pictures");
 
     Ok(SpsInfo {
         profile_idc,
@@ -305,6 +310,8 @@ mod tests {
         let sps = parse_sps(&baseline_sps(120, Some((4, 4)))).unwrap();
         assert_eq!((sps.profile_idc, sps.width, sps.height), (66, 1904, 16));
         assert!(parse_sps(&baseline_sps(1 << 28, None)).is_err(), "too wide");
+        assert!(parse_sps(&baseline_sps(4096, None)).is_err(), "too wide for an MP4 sample entry");
+        assert_eq!(parse_sps(&baseline_sps(4095, None)).unwrap().width, 65520);
         assert!(parse_sps(&baseline_sps(120, Some((u32::MAX - 1, 4)))).is_err(), "crop overflows");
         assert!(parse_sps(&baseline_sps(120, Some((480, 480)))).is_err(), "crops everything");
     }

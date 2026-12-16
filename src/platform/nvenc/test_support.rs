@@ -130,9 +130,9 @@ pub(super) fn score(encoded: &Path, stretch: &Stretch) -> Result<(f64, f64)> {
     let Stretch { source, start, frames, warmup } = *stretch;
     let (w, h) = (2560, 1440);
     let graph = format!(
-        "[0:v]trim=start_frame={warmup},format=yuv420p,setpts=N/120/TB,split[d1][d2];\
+        "[0:v]trim=start_frame={warmup},format=yuv420p,settb=1/120,setpts=N,split[d1][d2];\
          [1:v]trim=start_frame={warmup}:end_frame={frames},scale={w}:{h},{SOURCE_TO_BGRA},\
-         scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setpts=N/120/TB,split[r1][r2];\
+         scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,settb=1/120,setpts=N,split[r1][r2];\
          [d1][r1]libvmaf=n_threads=16;[d2][r2]psnr"
     );
     let out = Command::new("ffmpeg")

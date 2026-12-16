@@ -418,6 +418,9 @@ pub struct Panel {
     pub confirm_delete: Option<(PathBuf, Instant)>,
     /// Edited settings; None while they match the model.
     pub draft: Option<Config>,
+    /// High or Ultra was picked in the draft (not just reached by moving a
+    /// saved Custom level to another codec). Cleared with the draft.
+    pub quality_picked: bool,
     /// The hotkey field listening for a combination.
     pub capture: Option<HotkeyField>,
     /// Whether the app was last told to suspend its global hotkeys, so
@@ -481,6 +484,7 @@ impl Panel {
             scroll_max: [0.0; 2],
             confirm_delete: None,
             draft: None,
+            quality_picked: false,
             capture: None,
             hotkeys_suspended: false,
             hotkey_error: None,
@@ -806,6 +810,7 @@ impl Panel {
                         c.video.rate_control = RateControl::QUALITY.into();
                         c.video.quality = Some(option.level(codec));
                     });
+                    self.quality_picked = true;
                 }
             }
             Select::MaxBitrate => {
@@ -828,27 +833,28 @@ impl Panel {
                     // A High or Ultra in the draft stays High or Ultra
                     // (unset, the default, stays unset).
                     // A saved Custom level only carried over to another
-                    // codec isn't a High or Ultra picked in the draft, even
-                    // where it lands on one (HEVC 15 is H.264's High).
+                    // codec isn't a High or Ultra, even where it lands on
+                    // one (HEVC 15 is H.264's High), unless one was picked.
                     let saved = &self.model.settings;
                     let draft = self.settings();
-                    let carried = match (saved.codec(), draft.codec(), saved.video.quality) {
-                        (Ok(from), Ok(now), Some(level)) => {
-                            saved.quality_option().is_none()
-                                && draft.video.rate_control == saved.video.rate_control
-                                && draft.video.quality == Some(from.rescale_quality(level, now))
-                        }
-                        _ => false,
+                    let option = if self.quality_picked || saved.quality_option().is_some() {
+                        draft.quality_option()
+                    } else {
+                        None
                     };
-                    let option = if carried { None } else { draft.quality_option() };
                     let quality = match (option, saved.codec(), saved.video.quality) {
                         (Some(option), ..) => draft.video.quality.map(|_| option.level(codec)),
                         (None, Ok(from), Some(level)) => Some(from.rescale_quality(level, codec)),
                         (None, _, quality) => quality,
                     };
+                    // The saved codec keeps its spelling ("avc" stays "avc").
+                    let name = match saved.codec() {
+                        Ok(from) if from == codec => saved.video.codec.clone(),
+                        _ => codec.config_name().into(),
+                    };
                     self.edit(|c| {
                         c.video.quality = quality;
-                        c.video.codec = codec.config_name().into();
+                        c.video.codec = name;
                     });
                 }
             }
@@ -977,6 +983,7 @@ impl Panel {
         }
         if self.draft.as_ref() == Some(&self.model.settings) {
             self.draft = None;
+            self.quality_picked = false;
         }
         if let Some((path, _)) = &self.confirm_delete
             && !self.model.clips.iter().any(|c| &c.path == path)
@@ -1006,6 +1013,7 @@ impl Panel {
         if let Some(sent) = self.sent.take_if(|s| s.at.elapsed() >= SAVE_TIMEOUT) {
             if self.draft.as_ref() == Some(&sent.settings) {
                 self.draft = None;
+                self.quality_picked = false;
             }
             self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
         }
@@ -2487,7 +2495,7 @@ mod tests {
         }
         // A Custom level that lands on another codec's High or Ultra on the
         // way comes back as it was, so capture isn't restarted.
-        for (video, there) in [("codec = \"hevc\"\nquality = 15\n", 2), ("quality = 19\n", 2)] {
+        for (video, there) in [("codec = \"hevc\"\nquality = 15\n", 2), ("quality = 19\n", 2), ("codec = \"AVC\"\n", 0)] {
             let mut p = panel(Config::from_toml(&format!("[video]\nrate_control = \"quality\"\n{video}")).unwrap());
             let back = p.settings().codec().unwrap();
             let back = CODEC_CHOICES.iter().position(|c| c.0 == back).unwrap();
@@ -2498,6 +2506,13 @@ mod tests {
             p.save_at = Some(Instant::now() - Duration::from_millis(1));
             assert!(!sends_settings(&p.tick()), "{video}");
         }
+        // High picked over that Custom level stays High through the same trip.
+        let mut p = panel(Config::from_toml("[video]\ncodec = \"hevc\"\nrate_control = \"quality\"\nquality = 15\n").unwrap());
+        p.activate(Id::Choice(Select::Quality, 0));
+        p.activate(Id::Choice(Select::Codec, 2));
+        assert_eq!(p.settings().video.quality, Some(QualityOption::High.level(VideoCodec::H264)));
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.quality, Some(QualityOption::High.level(VideoCodec::Hevc)));
     }
 
     #[test]
