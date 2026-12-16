@@ -99,7 +99,7 @@ impl Panel {
     }
 
     /// Clipboard text for the box (`Effect::Paste`).
-    pub(super) fn form_paste(&mut self, s: &str) {
+    pub fn form_paste(&mut self, s: &str) {
         if self.feedback.open && !self.feedback.locked() {
             self.focus = Some(Id::Form(Part::Text));
             self.feedback.text.insert(s);
@@ -108,7 +108,7 @@ impl Panel {
 
     /// Cuts the selection (`Effect::Cut`): `write` puts it on the clipboard
     /// and says whether that worked.
-    pub(super) fn form_cut(&mut self, write: impl FnOnce(&str) -> bool) {
+    pub fn form_cut(&mut self, write: impl FnOnce(&str) -> bool) {
         if self.feedback.open && !self.feedback.locked() {
             self.feedback.text.cut(write);
         }
@@ -282,7 +282,7 @@ mod tests {
         click(&mut p, &text, Id::Form(Part::Feedback));
         let out = p.on_close();
         assert_eq!(suspends(&out), [false]);
-        let next = Panel::new(kept(&out, p.model.clone()), (PANEL_WIDTH, PANEL_HEIGHT));
+        let next = Panel::new(kept(&out, p.model.clone()), (PANEL_WIDTH, PANEL_HEIGHT), super::super::TEST_SYSTEM);
         assert!(!next.feedback.open);
         assert_eq!(next.feedback.text.text(), "half a thought");
         assert_eq!(next.feedback.kind, ReportKind::Feedback);
@@ -418,7 +418,7 @@ mod tests {
         // on it without the note: it was shown.
         let m = kept(&p.on_close(), p.model.clone());
         assert_eq!(m.feedback.draft.text, "crash on save, and on export");
-        let next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT));
+        let next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT), super::super::TEST_SYSTEM);
         assert_eq!(next.feedback.text.text(), "crash on save, and on export");
         assert_eq!(*next.feedback.phase(), Phase::Editing);
     }
@@ -474,13 +474,13 @@ mod tests {
         // The outcome arrives with no overlay open.
         assert!(app_send(&mut m, id, started, &report.text, Some(Outcome::Sent { number: None })));
         assert_eq!(m.feedback.draft.text, "");
-        let mut next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT));
+        let mut next = Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT), super::super::TEST_SYSTEM);
         next.relayout(&text);
         assert!(matches!(next.feedback.phase(), Phase::Sent { shown: None, .. }));
         open(&mut next, &text);
         assert!(matches!(next.feedback.phase(), Phase::Sent { shown: Some(_), .. }));
         // Shown once: the overlay after that opens on a fresh form.
         let m = kept(&next.on_close(), next.model.clone());
-        assert!(matches!(Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT)).feedback.phase(), Phase::Editing));
+        assert!(matches!(Panel::new(m, (PANEL_WIDTH, PANEL_HEIGHT), super::super::TEST_SYSTEM).feedback.phase(), Phase::Editing));
     }
 }

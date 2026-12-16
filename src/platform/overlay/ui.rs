@@ -122,7 +122,7 @@ impl Overlay {
                 model,
                 on_action: RefCell::new(on_action),
                 queued: RefCell::new(Vec::new()),
-                panel: RefCell::new(Panel::new(first, (PANEL_WIDTH, PANEL_HEIGHT))),
+                panel: RefCell::new(Panel::new(first, (PANEL_WIDTH, PANEL_HEIGHT), super::SYSTEM)),
                 renderer: RefCell::new(renderer),
                 thumbs: RefCell::new(thumbs),
                 dpi: Cell::new(window_dpi),

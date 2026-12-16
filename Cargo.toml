@@ -20,6 +20,11 @@ embed-resource = "3.0.12"
 [dev-dependencies]
 ico = "0.6"
 
+# Off Windows, the overlay's tests measure text in the embedded font with
+# this (`src/overlay/test_text.rs`); on Windows they use DirectWrite.
+[target."cfg(not(windows))".dev-dependencies]
+rustybuzz = "0.20.1"
+
 [target."cfg(windows)".dependencies]
 windows-core = "0.101"
 windows = { version = "0.101.0", features = [

@@ -25,9 +25,9 @@ use super::format::{
     self, Mods, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_SPACE,
     VK_TAB, VK_UP,
 };
-use super::render::Text;
+use super::textwrap::TextMetrics;
 use super::view::{Item, Kind, slider_value, slider_x};
-use super::{Action, Model};
+use super::{Action, Model, System};
 
 /// How long "Click again to delete" stays armed.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
@@ -456,11 +456,13 @@ pub struct Panel {
     /// go is what plays the new level, so a key some other control took
     /// is never heard here.
     volume_stepped: Option<u16>,
+    /// Expands `%VARIABLES%` in the clips folder, for showing it.
+    pub(super) expand: fn(&str) -> String,
 }
 
 impl Panel {
-    pub fn new(model: Model, size: (f32, f32)) -> Self {
-        let feedback = FeedbackForm::new(&model.feedback);
+    pub fn new(model: Model, size: (f32, f32), system: System) -> Self {
+        let feedback = FeedbackForm::new(&model.feedback, system.read_system);
         Self {
             autostart_sent: None,
             model,
@@ -492,6 +494,7 @@ impl Panel {
             feedback,
             volume_grab: None,
             volume_stepped: None,
+            expand: system.expand,
         }
     }
 
@@ -642,7 +645,7 @@ impl Panel {
                 ..Choice::new("Start with Windows")
             },
             MenuItem::ChangeFolder => {
-                let folder = super::view::short_folder(&crate::platform::paths::expand(&self.settings().output.folder));
+                let folder = super::view::short_folder(&(self.expand)(&self.settings().output.folder));
                 Choice { detail: Some(folder), ..Choice::new("Change clips folder\u{2026}") }
             }
             MenuItem::Updates => match Self::updates_row(&self.model) {
@@ -1057,7 +1060,7 @@ impl Panel {
             .collect()
     }
 
-    pub fn relayout(&mut self, text: &Text) {
+    pub fn relayout(&mut self, text: &impl TextMetrics) {
         self.prepare_feedback(text);
         let (mut items, scroll_max, rows) = self.build(text);
         // The open picker's visible rows depend on where its button is; if
@@ -1801,12 +1804,13 @@ fn sentence(s: &str) -> String {
 mod tests {
     use super::*;
     use super::super::test_release as release;
+    use super::super::test_text::Text;
     use crate::max_bitrate::Running;
     use crate::update::CheckOutcome;
     use super::super::view::{ButtonStyle, DROPDOWN_MAX_W, Icon, IconFace, MENU_DIVIDER_H, Mark};
 
     fn panel(cfg: Config) -> Panel {
-        let mut p = Panel::new(super::super::test_model(cfg), (920.0, 944.0));
+        let mut p = Panel::new(super::super::test_model(cfg), (920.0, 944.0), super::super::TEST_SYSTEM);
         p.tab = Tab::Settings;
         p
     }
@@ -2162,7 +2166,7 @@ mod tests {
                 if on(3) {
                     let mut unknown = p.model.clone();
                     unknown.update.available = None;
-                    assert_eq!(row, menu_row(&Panel::new(unknown, p.size), 2), "state {bits:05b} {:?}", p.model.update.last_check);
+                    assert_eq!(row, menu_row(&Panel::new(unknown, p.size, super::super::TEST_SYSTEM), 2), "state {bits:05b} {:?}", p.model.update.last_check);
                 }
                 // A click installs exactly when the row is enabled and reads
                 // "Update to"; otherwise an enabled row checks.
@@ -2631,7 +2635,7 @@ mod tests {
         let tip = |i: &Item| if let Kind::MenuTip { row, lines } = &i.kind { Some((*row, lines.join(" "), i.rect)) } else { None };
         let tips = |p: &Panel| p.items.iter().filter_map(tip).collect::<Vec<_>>();
         let menu = |size: (f32, f32), failed: bool| {
-            let mut p = Panel::new(super::super::test_model(Config::default()), size);
+            let mut p = Panel::new(super::super::test_model(Config::default()), size, super::super::TEST_SYSTEM);
             if failed {
                 p.model.update.finish_check(Err(reason.into()));
             }
@@ -3406,7 +3410,7 @@ mod tests {
     fn on_a_narrow_panel_test_stays_inside_the_window_or_is_left_out() {
         let text = Text::new().unwrap();
         let at = |w: f32| {
-            let mut p = Panel::new(super::super::test_model(Config::default()), (w, 944.0));
+            let mut p = Panel::new(super::super::test_model(Config::default()), (w, 944.0), super::super::TEST_SYSTEM);
             p.tab = Tab::Settings;
             p.relayout(&text);
             p

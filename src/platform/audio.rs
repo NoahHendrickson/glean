@@ -323,25 +323,7 @@ impl Input {
     }
 }
 
-/// An audio endpoint, as the overlay's device pickers list it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AudioDevice {
-    /// Endpoint ID, as stored in `audio.mic_device` / `audio.system_device`.
-    pub id: String,
-    /// Friendly name, e.g. "Wave Link MicrophoneFX (Elgato Wave:XLR)".
-    pub name: String,
-    /// The Windows default for its direction.
-    pub is_default: bool,
-}
-
-/// The active endpoints, by direction.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AudioDevices {
-    /// Playback devices (recorded by loopback as system audio).
-    pub outputs: Vec<AudioDevice>,
-    /// Recording devices (mics).
-    pub inputs: Vec<AudioDevice>,
-}
+pub use crate::overlay::{AudioDevice, AudioDevices};
 
 /// Lists the active playback and recording endpoints. Needs COM on the
 /// calling thread. Only reads the endpoint list and names, like the
