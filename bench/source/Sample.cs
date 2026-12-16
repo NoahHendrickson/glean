@@ -25,7 +25,7 @@ static partial class Program
         public Process Process;
         public List<PerformanceCounter> Engines = new List<PerformanceCounter>();
         public List<string> EngineTypes = new List<string>();
-        public HashSet<string> EngineInstances = new HashSet<string>();
+        public List<string> EngineInstances = new List<string>();
         // Engine types with an instance that could not be opened on the last
         // look: their cells are left empty until it can be.
         public HashSet<string> FailingTypes = new HashSet<string>();
@@ -64,16 +64,32 @@ static partial class Program
 
     static long FileTime(Native.FILETIME t) { return ((long)t.High << 32) | t.Low; }
 
-    // Adds the process's GPU engine counters not yet watched. An engine is
-    // added only once its counter has been opened and read, so one that
-    // fails is simply tried again on a later look; and a look that finds
-    // only some engines (say 3D before the encoder is first used) doesn't
-    // stop later looks from finding the rest.
-    static void FindEngines(Watched w)
+    // The GPU Engine instance names, listed once per look for every watched
+    // process; null if they can't be listed.
+    static string[] EngineInstanceNames()
     {
-        string[] instances;
-        try { instances = new PerformanceCounterCategory("GPU Engine").GetInstanceNames(); }
-        catch (Exception) { return; }
+        try { return new PerformanceCounterCategory("GPU Engine").GetInstanceNames(); }
+        catch (Exception) { return null; }
+    }
+
+    // Brings the process's GPU engine counters in line with a listing: an
+    // engine that is no longer listed is dropped (the process may go on on
+    // another one), and one not yet watched is added once its counter has
+    // been opened and read, so one that fails is tried again on a later
+    // look, and a look that finds only some engines (say 3D before the
+    // encoder is first used) doesn't stop later looks finding the rest.
+    static void FindEngines(Watched w, string[] instances)
+    {
+        if (instances == null) return;
+        HashSet<string> listed = new HashSet<string>(instances);
+        for (int i = w.Engines.Count - 1; i >= 0; i--)
+        {
+            if (listed.Contains(w.EngineInstances[i])) continue;
+            w.Engines[i].Dispose();
+            w.Engines.RemoveAt(i);
+            w.EngineTypes.RemoveAt(i);
+            w.EngineInstances.RemoveAt(i);
+        }
         string prefix = "pid_" + w.Pid + "_";
         w.FailingTypes.Clear();
         foreach (string instance in instances)
@@ -100,6 +116,7 @@ static partial class Program
         int seconds = Number(options, "seconds", 600);
         if (outFile == null) throw new BenchError("sample needs --out");
         List<Watched> watched = new List<Watched>();
+        string[] firstListing = options.ContainsKey("pid") ? EngineInstanceNames() : null;
         if (options.ContainsKey("pid"))
         {
             foreach (string spec in options["pid"])
@@ -113,7 +130,7 @@ static partial class Program
                 // system's columns and the other processes are still sampled.
                 try { w.Process = Process.GetProcessById(w.Pid); }
                 catch (ArgumentException) { w.Gone = true; Console.Error.WriteLine("sample: process " + w.Pid + " (" + w.Name + ") has exited; its columns are left empty"); }
-                if (!w.Gone) FindEngines(w);
+                if (!w.Gone) FindEngines(w, firstListing);
                 watched.Add(w);
             }
         }
@@ -144,14 +161,16 @@ static partial class Program
                 StringBuilder row = new StringBuilder();
                 row.Append(((DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds).ToString("F0", Inv)).Append(',')
                     .Append(cpu.ToString("F2", Inv)).Append(',').Append((memory.AvailPhys / 1048576.0).ToString("F0", Inv));
+                // Engines appear once a process first uses them, and may be
+                // replaced: one listing every 5 readings serves every process.
+                string[] listing = tick % 5 == 1 && watched.Count > 0 ? EngineInstanceNames() : null;
                 foreach (Watched w in watched)
                 {
                     // A process that has exited leaves its cells empty; the
                     // system's columns and the other processes go on.
                     if (w.Gone || Exited(w)) { w.Gone = true; row.Append(",,,,,,"); continue; }
                     w.Process.Refresh();
-                    // Engines appear once the process first uses them.
-                    if (tick % 5 == 1) FindEngines(w);
+                    FindEngines(w, listing);
                     // An engine type whose counter could not be read is left
                     // empty, not written as zero.
                     double threeD = 0, encode = 0, copyEngine = 0;

@@ -362,6 +362,11 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     }), 'nvidia.csv');
     const unread = await analyze.analyzeRun(blank, sceneData);
     assert.ok(unread.problems.some(problem => /GPU readings/.test(problem)), `GPU rows without numbers: ${unread.problems}`);
+    // A sampler that died before its header leaves an empty file.
+    const emptyDir = fakeRun(path.join(workDir, 'empty-samples'), { seconds, events, clips: {} });
+    fs.writeFileSync(path.join(emptyDir, 'samples.csv'), '');
+    const empty = await analyze.analyzeRun(emptyDir, sceneData);
+    assert.ok(empty.problems.some(problem => /0 complete system readings/.test(problem)), `an empty sample file: ${empty.problems}`);
     // Instant Replay's process rows are optional in a comparison; Reverie's are not.
     const withProcess = { 'test.cost.recorderCpuCores': 0.05, 'test.cost.gpuPctOverOff': 5 };
     const withoutProcess = { 'test.cost.gpuPctOverOff': 5 };

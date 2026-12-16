@@ -280,6 +280,9 @@ const sampleHeader = (...names) => ['utcMs', 'systemCpuPct', 'availableMiB', ...
 function readCsv(file) {
     if (!fs.existsSync(file)) return [];
     const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+    // A sampler that died before writing its header leaves an empty file:
+    // no readings, which the coverage checks then report.
+    if (!lines.length) return [];
     const header = lines.shift().split(',');
     return lines.map(line => {
         const cells = line.split(',');
