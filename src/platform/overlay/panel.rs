@@ -342,9 +342,9 @@ pub enum Id {
     Mute,
     /// "Test" after the slider's value: plays the clip-saved chime once.
     TestChime,
-    /// "Update to X.Y.Z" in the header, once an update is known: installs
-    /// it, like the menu's updates row.
-    UpdateLink,
+    /// The download button in the header, once an update is known:
+    /// installs it, like the menu's updates row.
+    UpdateButton,
     /// The bug button in the header, which opens the feedback form.
     Feedback,
     /// A control in the feedback form (`feedback_form.rs`).
@@ -1327,10 +1327,10 @@ impl Panel {
                     self.open_dropdown(select);
                 }
             }
-            // From the keyboard, the header's "Update to X.Y.Z" opens the
+            // From the keyboard, the header's update button opens the
             // menu on the updates row rather than installing: an install
             // restarts Reverie, so a stray key must not start one.
-            VK_RETURN | VK_SPACE if self.focus == Some(Id::UpdateLink) => {
+            VK_RETURN | VK_SPACE if self.focus == Some(Id::UpdateButton) => {
                 self.focus_visible = true;
                 self.open_dropdown_at(Select::Menu, MenuItem::Updates.index());
             }
@@ -1691,7 +1691,7 @@ impl Panel {
                 self.edit(|c| *field.get_mut(c) = field.default_value());
                 self.hotkey_error = duplicate_hotkeys(self.settings());
             }
-            Id::UpdateLink => self.install(&mut out),
+            Id::UpdateButton => self.install(&mut out),
             Id::Feedback => self.toggle_feedback(&mut out),
             Id::Form(part) => self.form_activate(part, &mut out),
         }
@@ -1803,7 +1803,7 @@ mod tests {
     use super::super::test_release as release;
     use crate::max_bitrate::Running;
     use crate::update::CheckOutcome;
-    use super::super::view::{ButtonStyle, DROPDOWN_MAX_W, Icon, MENU_DIVIDER_H, Mark};
+    use super::super::view::{ButtonStyle, DROPDOWN_MAX_W, Icon, IconFace, MENU_DIVIDER_H, Mark};
 
     fn panel(cfg: Config) -> Panel {
         let mut p = Panel::new(super::super::test_model(cfg), (920.0, 944.0));
@@ -2192,7 +2192,7 @@ mod tests {
         }
         let out = p.key_down(VK_RETURN, Mods::default()).unwrap();
         assert!(!installs(&out) && !sends(&out, |a| matches!(a, Action::SetAutostart(_))));
-        assert!(!installs(&p.activate(Id::UpdateLink)));
+        assert!(!installs(&p.activate(Id::UpdateButton)));
         // Half a second on, a click installs.
         p.install_armed_at = Some(Instant::now() - Duration::from_millis(1));
         assert!(installs(&p.activate(Id::Choice(Select::Menu, 2))));
@@ -2209,7 +2209,7 @@ mod tests {
         // straight away.
         let mut cfg_panel = panel(Config::default());
         cfg_panel.model.update.available = Some(release("9.9.9"));
-        assert!(installs(&cfg_panel.activate(Id::UpdateLink)));
+        assert!(installs(&cfg_panel.activate(Id::UpdateButton)));
     }
 
     #[test]
@@ -2239,10 +2239,10 @@ mod tests {
     fn enter_on_the_header_button_opens_the_menu_instead_of_installing() {
         let mut p = panel(Config::default());
         p.model.update.available = Some(release("9.9.9"));
-        p.focus = Some(Id::UpdateLink);
+        p.focus = Some(Id::UpdateButton);
         for key in [VK_RETURN, VK_SPACE] {
             p.dropdown = None;
-            p.focus = Some(Id::UpdateLink);
+            p.focus = Some(Id::UpdateButton);
             let out = p.key_down(key, Mods::default()).unwrap();
             assert!(!installs(&out));
             let d = p.dropdown.expect("the menu");
@@ -2261,28 +2261,33 @@ mod tests {
         let mut p = panel(Config::default());
         p.model.update.available = Some(release("9.9.9"));
         p.relayout(&text);
-        let header = p.items.iter().find(|i| i.id == Some(Id::UpdateLink)).expect("the header button");
+        let header = p.items.iter().find(|i| i.id == Some(Id::UpdateButton)).expect("the header button");
         assert!(header.enabled);
-        assert!(matches!(&header.kind, Kind::Button { label, .. } if label == "Update to 9.9.9"));
-        assert_eq!(p.tooltip(Id::UpdateLink).unwrap()[0], "Downloads the update and restarts Reverie.");
-        let out = p.activate(Id::UpdateLink);
+        assert!(matches!(header.kind, Kind::IconButton { icon: Icon::Download, face: IconFace::Accent }));
+        assert_eq!(p.tooltip(Id::UpdateButton).unwrap(), ["Update to 9.9.9", "Downloads it and restarts Reverie."]);
+        let out = p.activate(Id::UpdateButton);
         assert!(installs(&out));
         assert!(p.dropdown.is_none(), "it opened the menu");
 
         // During a recording: there, but faded and not clickable.
         p.model.recording = Some(Duration::from_secs(5));
         p.relayout(&text);
-        let header = p.items.iter().find(|i| i.id == Some(Id::UpdateLink)).unwrap();
+        let header = p.items.iter().find(|i| i.id == Some(Id::UpdateButton)).unwrap();
         assert!(!header.enabled);
         assert!(p.items.iter().any(|i| matches!(&i.kind, Kind::Label { text, .. } if text == "stop recording first")));
-        assert!(!installs(&p.activate(Id::UpdateLink)));
+        assert!(!installs(&p.activate(Id::UpdateButton)));
 
-        // Downloading: the status in its place.
+        // Downloading: the same, with the status.
         p.model.recording = None;
         p.model.update.downloading = true;
         p.relayout(&text);
-        assert!(!p.items.iter().any(|i| i.id == Some(Id::UpdateLink)));
+        assert!(p.items.iter().any(|i| i.id == Some(Id::UpdateButton) && !i.enabled));
         assert!(p.items.iter().any(|i| matches!(&i.kind, Kind::Label { text, .. } if text == "Downloading...")));
+
+        // No update known: no button.
+        p.model.update = Default::default();
+        p.relayout(&text);
+        assert!(!p.items.iter().any(|i| i.id == Some(Id::UpdateButton)));
     }
 
     #[test]
@@ -2298,7 +2303,7 @@ mod tests {
         // Recording, a game and a blocked update: all three chips fit only
         // without the word. The mark stays.
         p.model.recording = Some(Duration::from_secs(754));
-        p.model.game = Some("Destiny 2".into());
+        p.model.game = Some("Destiny 2: Renegades".into());
         p.model.update.available = Some(release("9.9.9"));
         p.relayout(&text);
         assert!(!word(&p) && mark(&p));

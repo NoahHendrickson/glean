@@ -359,7 +359,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("header-update-hover", |p, t| {
             p.set_model(with_update(|u| u.available = Some(release())));
             p.relayout(t);
-            hover(p, t, Id::UpdateLink);
+            hover(p, t, Id::UpdateButton);
         }),
         ("header-install-error-hover", |p, t| {
             p.set_model(with_update(|u| {
@@ -367,7 +367,7 @@ fn scenes() -> Vec<(&'static str, Setup)> {
                 u.install_error = Some("Reverie's folder can't be written to".into());
             }));
             p.relayout(t);
-            hover(p, t, Id::UpdateLink);
+            hover(p, t, Id::UpdateButton);
         }),
         ("header-update-recording", |p, t| {
             let mut m = with_update(|u| u.available = Some(release()));

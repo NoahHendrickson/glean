@@ -46,6 +46,8 @@ pub enum Icon {
     Speaker,
     /// `VolumeMute02Icon`: the same button while the chime is off.
     SpeakerMuted,
+    /// `Download01Icon`: the header's update button.
+    Download,
     /// The app's mark, from the Reverie design: 95 x 50. Filled.
     Logo,
     /// The word "Reverie" as outlines, from the same design: 297 x 52, its
@@ -59,7 +61,7 @@ pub enum Icon {
 pub const WORDMARK_BASELINE: f32 = 50.4718;
 
 impl Icon {
-    pub const ALL: [Icon; 16] = [
+    pub const ALL: [Icon; 17] = [
         Icon::Close,
         Icon::Minus,
         Icon::Plus,
@@ -74,6 +76,7 @@ impl Icon {
         Icon::Gameboy,
         Icon::Speaker,
         Icon::SpeakerMuted,
+        Icon::Download,
         Icon::Logo,
         Icon::Wordmark,
     ];
@@ -194,6 +197,11 @@ impl Icon {
                  C3.40084 15.5713 4.10257 15.5713 5.50604 15.5713C7.11085 15.5713 7.75439 15.8264 8.88232 16.9781\
                  C11.0603 19.2021 12.1494 20.3141 13.0747 19.9227C14 19.5313 14 17.9587 14 14.8135Z \
                  M18 10L22 14M18 14L22 10"
+            }
+            Icon::Download => {
+                "M3 17C3 17.93 3 18.395 3.1022 18.7765C3.3796 19.8117 4.1883 20.6204 5.2235 20.8978C5.605 21 6.07 21 7 21H17\
+                 C17.93 21 18.395 21 18.7765 20.8978C19.8117 20.6204 20.6204 19.8117 20.8978 18.7765C21 18.395 21 17.93 21 17 \
+                 M16.5 11.5C16.5 11.5 13.1858 16 12 16C10.8142 16 7.5 11.5 7.5 11.5 M12 15V3"
             }
             // Exported from the design as is: one path each, holes by even-odd.
             Icon::Logo => {
