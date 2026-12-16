@@ -68,10 +68,13 @@ impl RateControl {
         }
     }
 
-    /// The same setting for HEVC, when AV1 isn't available.
-    pub fn for_hevc_fallback(self) -> Self {
+    /// The same setting for `to`, when the encoder runs `to` in place of
+    /// `from`, the codec asked for (a GPU without AV1). A quality level
+    /// moves with `QualityOption::move_level`; the other modes are in Mbps
+    /// and stay as they are.
+    pub fn for_codec(self, from: VideoCodec, to: VideoCodec) -> Self {
         match self {
-            Self::Quality { level } => Self::Quality { level: VideoCodec::Av1.rescale_quality(level, VideoCodec::Hevc) },
+            Self::Quality { level } => Self::Quality { level: QualityOption::move_level(level, from, to) },
             other => other,
         }
     }
@@ -92,9 +95,8 @@ impl Config {
     }
 }
 
-/// The quality options Settings offers, coarsest first. Each is an AV1
-/// level; other codecs get the same option through
-/// `VideoCodec::rescale_quality`.
+/// The quality options Settings offers, coarsest first, a level for each
+/// codec (`QualityOption::level`).
 ///
 /// Measured in Destiny at 1440p120 with a 300 Mbps maximum on an RTX 5090:
 /// High kept fights clean at 180-192 Mbps (finer than NVIDIA Instant Replay
@@ -107,6 +109,29 @@ pub enum QualityOption {
     High,
     Ultra,
 }
+
+/// H.264's High and Ultra levels: (High, Ultra).
+///
+/// Measured on 16 December 2026 on an RTX 5090 at 2560x1440, 120 fps,
+/// with a 300 Mbps maximum, on the benchmark's recorded scene (one
+/// synthetic scene): luma PSNR against the frames encoded, over a busy and
+/// a calm two-second stretch, each after a second to settle
+/// (`hardware_quality_levels_across_codecs`). The coarsest H.264 level at
+/// least as fine as both AV1's and HEVC's option on both stretches:
+///
+/// | | busy dB | calm dB | busy Mbps | calm Mbps |
+/// |---|---|---|---|---|
+/// | High: AV1 20 / HEVC 16 / H.264 15 | 42.1 / 42.0 / 42.3 | 47.9 / 47.4 / 48.4 | 222 / 241 / 275 | 109 / 97 / 126 |
+/// | Ultra: AV1 15 / HEVC 12 / H.264 12 | 44.7 / 44.2 / 45.1 | 50.0 / 50.2 / 50.4 | 294 / 304 / 354 | 161 / 171 / 180 |
+///
+/// H.264 16 fell 0.8 dB short of HEVC 16 on the busy stretch, and 13 just
+/// short of HEVC 12. Busy H.264 at Ultra wants more than 300 Mbps: in a
+/// long busy scene the maximum holds it to 300, as it does AV1's Ultra.
+const H264_MATCH: (u32, u32) = (15, 12);
+
+/// About how many more bits H.264 spends than AV1 at the matching level:
+/// 1.12 to 1.24 in the measurement above. HEVC spent about the same as AV1.
+const H264_BITS_OVER_AV1: f64 = 1.2;
 
 /// Typical bitrates in a busy game, in Mbps: measured in Destiny on 13
 /// December 2026 at 2560x1440, 120 fps, AV1, with this build. One game at
@@ -126,8 +151,30 @@ pub const ULTRA_BUSY_MBPS: f64 = 285.0;
 pub const NORMAL_BUSY_MBPS: f64 = 115.0;
 /// Normal's AV1 level: about 40% smaller files than High in those clips,
 /// stopping short of the coarser levels for the picture's sake
-/// (`NORMAL_BUSY_MBPS`).
+/// (`NORMAL_BUSY_MBPS`). HEVC's is the same level moved along the scales
+/// (`VideoCodec::rescale_quality`), as High's and Ultra's are; not measured.
 const NORMAL_AV1: u32 = 25;
+const NORMAL_HEVC: u32 = 20;
+/// Normal's H.264 level, by the rule `H264_MATCH` follows: the coarsest
+/// level at least as fine as AV1's Normal. The same two Ultra clips were
+/// re-encoded offline on 16 December 2026 with ffmpeg's H.264 NVENC set up
+/// as Reverie sets it at 1440p120 (P5, two B-frames, VBR with a quality
+/// target, 300 Mbps maximum, spatial AQ) and scored the same way:
+///
+/// | | PSNR-Y mean dB | PSNR-Y 5th pct dB | Mbps | vs H.264 15 |
+/// |---|---|---|---|---|
+/// | AV1 25 | 44.9 / 45.2 | 41.7 / 41.8 | 115 / 118 | |
+/// | H.264 18 | 45.4 / 45.5 | 42.0 / 41.9 | 170 / 172 | 0.70 |
+/// | H.264 19 | 44.7 / 44.8 | 41.3 / 41.2 | 150 / 153 | 0.62 |
+///
+/// 19 would save as much over High as AV1's Normal does, but looks a
+/// little worse than it; 18 is about 30% smaller than High.
+const NORMAL_H264: u32 = 18;
+/// Normal's busy rate in H.264: High's (`H264_BITS_OVER_AV1`) times the
+/// 0.70 measured between H.264 18 and 15 above, so the two keep their
+/// measured ratio. The re-encodes themselves ran at 170-172 Mbps, where
+/// H.264 15 ran at 243-245, 1.3 times AV1 20.
+pub const NORMAL_H264_BUSY_MBPS: f64 = HIGH_BUSY_MBPS * H264_BITS_OVER_AV1 * 0.7;
 /// The pixel rate (width x height x fps) they were measured at.
 pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
 
@@ -156,28 +203,52 @@ impl QualityOption {
     /// What an unset `video.quality` means.
     pub const DEFAULT: Self = Self::High;
 
-    /// The `video.quality` level for `codec`.
+    /// The `video.quality` level for `codec`. HEVC's are AV1's moved along
+    /// the scales (`VideoCodec::rescale_quality`), which spent about the
+    /// same bits. H.264's were measured to match HEVC's and AV1's picture:
+    /// see `H264_MATCH` and `NORMAL_H264`.
     pub fn level(self, codec: VideoCodec) -> u32 {
-        let av1 = match self {
-            Self::Normal => NORMAL_AV1,
-            Self::High => 20,
-            Self::Ultra => 15,
-        };
-        VideoCodec::Av1.rescale_quality(av1, codec)
+        match (self, codec) {
+            (Self::Normal, VideoCodec::Av1) => NORMAL_AV1,
+            (Self::High, VideoCodec::Av1) => 20,
+            (Self::Ultra, VideoCodec::Av1) => 15,
+            (Self::Normal, VideoCodec::Hevc) => NORMAL_HEVC,
+            (Self::High, VideoCodec::Hevc) => 16,
+            (Self::Ultra, VideoCodec::Hevc) => 12,
+            (Self::Normal, VideoCodec::H264) => NORMAL_H264,
+            (Self::High, VideoCodec::H264) => H264_MATCH.0,
+            (Self::Ultra, VideoCodec::H264) => H264_MATCH.1,
+        }
     }
 
-    /// About what a busy game costs with this option, in Mbps, at
-    /// `pixel_rate` (width x height x fps): the rate measured at 2560x1440,
-    /// 120 fps, moved along the same curve as Auto's maximum
+    /// A quality level for `from` moved to `to`'s scale: an option's level
+    /// becomes that option's level for `to`, so an option stays the same
+    /// option; any other level is stretched along the scales
+    /// (`VideoCodec::rescale_quality`).
+    pub fn move_level(level: u32, from: VideoCodec, to: VideoCodec) -> u32 {
+        match Self::ALL.into_iter().find(|option| option.level(from) == level) {
+            Some(option) => option.level(to),
+            None => from.rescale_quality(level, to),
+        }
+    }
+
+    /// About what a busy game costs with this option in `codec`, in Mbps,
+    /// at `pixel_rate` (width x height x fps): the AV1 rate measured at
+    /// 2560x1440, 120 fps, moved along the same curve as Auto's maximum
     /// (`PIXEL_RATE_EXPONENT`), capped at the maximum bitrate. Used for
     /// HEVC too, an assumption: Destiny was measured in AV1 only, and on the
-    /// synthetic benchmark scene only Normal's pair was compared (AV1 25 at
-    /// 141 Mbps, HEVC 20 at 149).
-    pub fn busy_mbps(self, pixel_rate: u64, max_mbps: u32) -> f64 {
-        let measured = match self {
-            Self::Normal => NORMAL_BUSY_MBPS,
-            Self::High => HIGH_BUSY_MBPS,
-            Self::Ultra => ULTRA_BUSY_MBPS,
+    /// synthetic benchmark scene HEVC's matching levels spent about the same
+    /// bits. H.264 spends more: a fifth more for High and Ultra
+    /// (`H264_BITS_OVER_AV1`), and Normal has its own figure
+    /// (`NORMAL_H264_BUSY_MBPS`).
+    pub fn busy_mbps(self, pixel_rate: u64, max_mbps: u32, codec: VideoCodec) -> f64 {
+        let measured = match (self, codec) {
+            (Self::Normal, VideoCodec::H264) => NORMAL_H264_BUSY_MBPS,
+            (Self::Normal, _) => NORMAL_BUSY_MBPS,
+            (Self::High, VideoCodec::H264) => HIGH_BUSY_MBPS * H264_BITS_OVER_AV1,
+            (Self::High, _) => HIGH_BUSY_MBPS,
+            (Self::Ultra, VideoCodec::H264) => ULTRA_BUSY_MBPS * H264_BITS_OVER_AV1,
+            (Self::Ultra, _) => ULTRA_BUSY_MBPS,
         };
         scale(pixel_rate, measured).min(f64::from(max_mbps))
     }
@@ -289,9 +360,9 @@ mod tests {
         assert_eq!(hevc.rate_control(hevc.max_mbps(None)).unwrap(), RateControl::Quality { level: 16 });
         // An AV1 level moved to HEVC's scale for a GPU without AV1.
         for (av1, hevc) in [(1, 1), (25, 20), (30, 24), (63, 51)] {
-            assert_eq!(RateControl::Quality { level: av1 }.for_hevc_fallback(), RateControl::Quality { level: hevc });
+            assert_eq!(RateControl::Quality { level: av1 }.for_codec(VideoCodec::Av1, VideoCodec::Hevc), RateControl::Quality { level: hevc });
         }
-        assert_eq!(RateControl::Flat.for_hevc_fallback(), RateControl::Flat);
+        assert_eq!(RateControl::Flat.for_codec(VideoCodec::Av1, VideoCodec::Hevc), RateControl::Flat);
         for (hevc, av1) in [(1, 1), (20, 25), (51, 63)] {
             assert_eq!(VideoCodec::Hevc.rescale_quality(hevc, VideoCodec::Av1), av1);
         }
@@ -301,7 +372,7 @@ mod tests {
         assert_eq!(VideoCodec::Hevc.rescale_quality(u32::MAX, VideoCodec::Av1), 63);
         assert_eq!(VideoCodec::Av1.rescale_quality(0, VideoCodec::Hevc), 1);
         assert_eq!(VideoCodec::Hevc.rescale_quality(0, VideoCodec::Av1), 1);
-        assert_eq!(RateControl::Quality { level: u32::MAX }.for_hevc_fallback(), RateControl::Quality { level: 51 });
+        assert_eq!(RateControl::Quality { level: u32::MAX }.for_codec(VideoCodec::Av1, VideoCodec::Hevc), RateControl::Quality { level: 51 });
         for (codec, level, ok) in
             [("av1", 1, true), ("av1", 63, true), ("av1", 64, false), ("av1", 0, false), ("hevc", 51, true), ("hevc", 52, false)]
         {
@@ -351,34 +422,79 @@ mod tests {
         assert_eq!(QualityOption::of(hevc, VideoCodec::Hevc), Some(QualityOption::High));
         for option in QualityOption::ALL {
             let av1 = RateControl::Quality { level: option.level(VideoCodec::Av1) };
-            assert_eq!(QualityOption::of(av1.for_hevc_fallback(), VideoCodec::Hevc), Some(option));
+            for to in [VideoCodec::Hevc, VideoCodec::H264] {
+                assert_eq!(QualityOption::of(av1.for_codec(VideoCodec::Av1, to), to), Some(option), "{to:?}");
+            }
         }
+    }
+
+    #[test]
+    fn h264_has_its_own_measured_levels_and_moves_like_the_others() {
+        let level = |option: QualityOption| option.level(VideoCodec::H264);
+        assert_eq!((level(QualityOption::High), level(QualityOption::Ultra)), H264_MATCH);
+        assert_eq!(level(QualityOption::Normal), 18);
+        // HEVC's are still AV1's stretched along the scales.
+        for option in QualityOption::ALL {
+            assert_eq!(VideoCodec::Av1.rescale_quality(option.level(VideoCodec::Av1), VideoCodec::Hevc), option.level(VideoCodec::Hevc));
+        }
+        let codecs = [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+        for from in codecs {
+            for to in codecs {
+                for option in QualityOption::ALL {
+                    // An option stays the option, and comes back exactly.
+                    let moved = QualityOption::move_level(option.level(from), from, to);
+                    assert_eq!(moved, option.level(to), "{option:?} {from:?} to {to:?}");
+                    assert_eq!(QualityOption::move_level(moved, to, from), option.level(from));
+                }
+                // Another level stretches along the scales and stays in range.
+                for custom in [1, 25, 40, u32::MAX] {
+                    if QualityOption::ALL.iter().all(|o| o.level(from) != custom) {
+                        let moved = QualityOption::move_level(custom, from, to);
+                        assert_eq!(moved, from.rescale_quality(custom, to));
+                        assert!(to.quality_range().contains(&moved));
+                    }
+                }
+            }
+        }
+        // H.264 takes HEVC's 1-51 scale.
+        let cfg = Config::from_toml("[video]\ncodec = \"h264\"\nrate_control = \"quality\"\nquality = 51\n").unwrap();
+        assert_eq!(cfg.rate_control(cfg.max_mbps(None)).unwrap(), RateControl::Quality { level: 51 });
+        assert!(Config::from_toml("[video]\ncodec = \"h264\"\nquality = 52\n").is_err());
+        let unset = Config::from_toml("[video]\ncodec = \"h264\"\n").unwrap();
+        assert_eq!(unset.rate_control(unset.max_mbps(None)).unwrap(), RateControl::Quality { level: H264_MATCH.0 });
+        assert_eq!(unset.quality_option(), Some(QualityOption::High));
     }
 
     #[test]
     fn busy_rates_follow_the_auto_curve_and_stop_at_the_maximum() {
         let (normal, high, ultra) = (QualityOption::Normal, QualityOption::High, QualityOption::Ultra);
-        let busy = |max| QualityOption::ALL.map(|option| option.busy_mbps(BUSY_PIXEL_RATE, max));
-        assert_eq!(busy(300), [NORMAL_BUSY_MBPS, 185.0, 285.0]);
-        let [normal_mbps, high_mbps, _] = busy(300);
+        let busy = |max, codec| QualityOption::ALL.map(|option| option.busy_mbps(BUSY_PIXEL_RATE, max, codec));
+        assert_eq!(busy(300, VideoCodec::Av1), [NORMAL_BUSY_MBPS, 185.0, 285.0]);
+        let [normal_mbps, high_mbps, _] = busy(300, VideoCodec::Av1);
         assert!(normal_mbps < 0.7 * high_mbps, "Normal is clearly smaller than High");
         // 1080p60 has 0.28 of 1440p120's pixel rate, and gets 0.39 of its
         // bits, as Auto's maximum does (116 of 300 Mbps before rounding).
         let p1080_60 = 1920 * 1080 * 60;
         let share = 0.28125_f64.powf(0.75);
-        assert!((high.busy_mbps(p1080_60, 300) - 185.0 * share).abs() < 1e-9);
-        assert!((ultra.busy_mbps(p1080_60, 300) - 285.0 * share).abs() < 1e-9);
-        assert!((normal.busy_mbps(p1080_60, 300) - NORMAL_BUSY_MBPS * share).abs() < 1e-9);
-        assert!((71.0..72.0).contains(&high.busy_mbps(p1080_60, 300)));
+        assert!((high.busy_mbps(p1080_60, 300, VideoCodec::Av1) - 185.0 * share).abs() < 1e-9);
+        assert!((ultra.busy_mbps(p1080_60, 300, VideoCodec::Av1) - 285.0 * share).abs() < 1e-9);
+        assert!((normal.busy_mbps(p1080_60, 300, VideoCodec::Av1) - NORMAL_BUSY_MBPS * share).abs() < 1e-9);
+        assert!((71.0..72.0).contains(&high.busy_mbps(p1080_60, 300, VideoCodec::Av1)));
         // Ultra stays under Auto's maximum at every pixel rate below 400.
         for fps in [30, 60, 120, 144, 240] {
             let rate = pixel_rate((1920, 1080), fps);
-            assert!(ultra.busy_mbps(rate, 1000) < f64::from(auto_max_mbps(rate)) + 5.0, "{fps}");
+            assert!(ultra.busy_mbps(rate, 1000, VideoCodec::Av1) < f64::from(auto_max_mbps(rate)) + 5.0, "{fps}");
         }
         // 4K120 would want more than the maximum: High and Ultra stop there.
-        assert_eq!(high.busy_mbps(3840 * 2160 * 120, 300), 300.0);
+        assert_eq!(high.busy_mbps(3840 * 2160 * 120, 300, VideoCodec::Av1), 300.0);
         // A low maximum caps every option at the same rate.
-        assert_eq!(busy(100), [100.0; 3]);
+        assert_eq!(busy(100, VideoCodec::Av1), [100.0; 3]);
+        // HEVC as AV1; H.264 more, still capped, Normal on its own figure.
+        assert_eq!(busy(300, VideoCodec::Hevc), busy(300, VideoCodec::Av1));
+        let [normal_h264, high_h264, ultra_h264] = busy(300, VideoCodec::H264);
+        assert!((high_h264 - 222.0).abs() < 1e-9);
+        assert_eq!((normal_h264, ultra_h264), (NORMAL_H264_BUSY_MBPS, 300.0));
+        assert!((normal_h264 / high_h264 - 0.7).abs() < 1e-9, "Normal is clearly smaller than High in H.264 too");
         assert_eq!(clip_bytes(185.0, 30), 693_750_000);
         assert_eq!(clip_bytes(300.0, 90), 3_375_000_000);
     }

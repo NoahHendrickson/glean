@@ -4,13 +4,14 @@
 //! sample's size is the stored packet's length and saving a clip never has
 //! to convert (or copy) a payload: `write_mp4` can lay out the whole file
 //! from the packet index alone and stream the bytes straight from the
-//! buffer. What the sample entry needs (`hvcC` or `av1C`) is collected
+//! buffer. What the sample entry needs (`hvcC`, `avcC` or `av1C`) is collected
 //! during the conversion and travels with the stream's `VideoParams`.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::av1::{OBU_SEQUENCE_HEADER, TemporalUnits, parse_obus, tu_to_sample};
+use super::h264::{self, AvcParamSets};
 use super::hevc::{ParamSets, annexb_to_sample};
 use crate::media::VideoCodec;
 
@@ -25,6 +26,9 @@ pub enum CodecConfig {
     /// `av1C`). Sequence headers also stay in the samples, as sync
     /// samples need.
     Av1 { seq_obu: Vec<u8> },
+    /// Every distinct SPS and PPS seen, in order (for `avcC`). They are not
+    /// in the samples.
+    H264(AvcParamSets),
 }
 
 impl CodecConfig {
@@ -32,6 +36,7 @@ impl CodecConfig {
         match self {
             CodecConfig::Hevc(_) => VideoCodec::Hevc,
             CodecConfig::Av1 { .. } => VideoCodec::Av1,
+            CodecConfig::H264(_) => VideoCodec::H264,
         }
     }
 }
@@ -39,8 +44,9 @@ impl CodecConfig {
 /// Converts one stream's encoder packets to MP4 samples, in order, and
 /// collects its `CodecConfig`.
 ///
-/// - HEVC: one Annex B access unit becomes 4-byte length-prefixed NAL units;
-///   parameter sets move to the config and access unit delimiters go.
+/// - HEVC and H.264: one Annex B access unit becomes 4-byte length-prefixed
+///   NAL units; parameter sets move to the config and access unit
+///   delimiters go.
 /// - AV1: one temporal unit loses its temporal delimiter, padding,
 ///   redundant frame headers and tile lists, and every OBU gets a size
 ///   field. Key frames are still recognised by `av1::is_sync_sample`.
@@ -55,6 +61,7 @@ pub struct SampleConverter {
 enum State {
     Hevc(ParamSets),
     Av1(Option<Vec<u8>>),
+    H264(AvcParamSets),
 }
 
 impl SampleConverter {
@@ -62,7 +69,7 @@ impl SampleConverter {
         let state = match codec {
             VideoCodec::Hevc => State::Hevc(ParamSets::default()),
             VideoCodec::Av1 => State::Av1(None),
-            VideoCodec::H264 => bail!("H.264 clips are not supported"),
+            VideoCodec::H264 => State::H264(AvcParamSets::default()),
         };
         Ok(Self { state, changed: false })
     }
@@ -82,11 +89,17 @@ impl SampleConverter {
                 self.changed |= !had && seq_obu.is_some();
                 Ok(sample)
             }
+            State::H264(ps) => {
+                let before = (ps.sps.len(), ps.pps.len());
+                let sample = h264::annexb_to_sample(data, ps);
+                self.changed |= before != (ps.sps.len(), ps.pps.len());
+                Ok(sample)
+            }
         }
     }
 
     pub fn convert_av1_buffer(&mut self, units: &mut TemporalUnits, data: &[u8]) -> Result<Vec<Vec<u8>>> {
-        let State::Av1(seq_obu) = &mut self.state else { bail!("AV1 buffer sent to HEVC converter") };
+        let State::Av1(seq_obu) = &mut self.state else { bail!("AV1 buffer sent to another codec's converter") };
         let samples = units.push_samples(data)?;
         if seq_obu.is_none() {
             for sample in &samples {
@@ -101,11 +114,13 @@ impl SampleConverter {
     }
 
     /// The configuration collected so far, once it is complete: HEVC needs
-    /// a VPS, an SPS and a PPS, AV1 a sequence header.
+    /// a VPS, an SPS and a PPS, H.264 an SPS and a PPS, AV1 a sequence
+    /// header.
     pub fn config(&self) -> Option<CodecConfig> {
         match &self.state {
             State::Hevc(ps) => ps.is_complete().then(|| CodecConfig::Hevc(ps.clone())),
             State::Av1(seq_obu) => seq_obu.clone().map(|seq_obu| CodecConfig::Av1 { seq_obu }),
+            State::H264(ps) => ps.is_complete().then(|| CodecConfig::H264(ps.clone())),
         }
     }
 
@@ -146,6 +161,26 @@ mod tests {
         conv.convert(&key).unwrap();
         assert!(conv.new_config().is_none());
         assert_eq!(conv.config().unwrap().codec(), VideoCodec::Hevc);
+    }
+
+    #[test]
+    fn h264_config_arrives_with_the_first_keyframe_and_only_changes_once() {
+        let key = [
+            0, 0, 0, 1, 0x09, 0x10, // AUD
+            0, 0, 0, 1, 0x67, 0x64, 0, 0x34, // SPS
+            0, 0, 0, 1, 0x68, 0xeb, // PPS
+            0, 0, 0, 1, 0x65, 0x88, 0x84, // IDR slice
+        ];
+        let inter = [0, 0, 0, 1, 0x41, 0x9a, 0x22];
+        let mut conv = SampleConverter::new(VideoCodec::H264).unwrap();
+        assert_eq!(conv.convert(&inter).unwrap(), [0, 0, 0, 3, 0x41, 0x9a, 0x22]);
+        assert!(conv.new_config().is_none());
+        assert_eq!(conv.convert(&key).unwrap(), [0, 0, 0, 3, 0x65, 0x88, 0x84]);
+        let Some(CodecConfig::H264(ps)) = conv.new_config() else { panic!("no config") };
+        assert_eq!((ps.sps.len(), ps.pps.len()), (1, 1));
+        conv.convert(&key).unwrap();
+        assert!(conv.new_config().is_none());
+        assert_eq!(conv.config().unwrap().codec(), VideoCodec::H264);
     }
 
     #[test]

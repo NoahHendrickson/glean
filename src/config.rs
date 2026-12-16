@@ -28,8 +28,9 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct VideoConfig {
-    /// "av1" (the default) or "hevc". If the GPU can't encode AV1, Reverie
-    /// falls back to HEVC. "h264" is not supported.
+    /// "av1" (the default), "hevc" or "h264". If the GPU can't encode AV1,
+    /// Reverie uses H.264 instead, or HEVC when the capture is bigger than
+    /// the GPU's H.264 encoder takes (`platform::nvenc::Encoder::new`).
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
@@ -499,8 +500,8 @@ impl Config {
         match self.video.codec.to_ascii_lowercase().as_str() {
             "hevc" | "h265" => Ok(VideoCodec::Hevc),
             "av1" => Ok(VideoCodec::Av1),
-            "h264" | "avc" => bail!("video.codec = \"h264\" is not supported; use \"av1\" or \"hevc\""),
-            other => bail!("unknown video.codec {other:?}"),
+            "h264" | "avc" => Ok(VideoCodec::H264),
+            other => bail!("video.codec must be \"av1\", \"hevc\" or \"h264\", got {other:?}"),
         }
     }
 
@@ -570,9 +571,11 @@ impl Config {
 
     /// The RAM the replay buffer may use, in MB, on a PC with
     /// `system_ram_mb` of memory. Automatic mode allows 1.25x the estimate:
-    /// every rate-control mode is capped at the maximum bitrate (a single
-    /// second ran up to 15% over in one GPU's tests), so the margin mainly
-    /// covers the extra keyframe interval the buffer keeps and audio. If a
+    /// every rate-control mode is capped at the maximum bitrate, with a
+    /// one-second VBV buffer (a stretch takes at most a second's worth more:
+    /// in one GPU's tests a single second ran up to 15% over with HEVC and
+    /// 64% with H.264), so the margin mainly covers that second, the extra
+    /// keyframe interval the buffer keeps and audio. If a
     /// burst ever outruns it, the ring evicts its oldest GOPs early: less
     /// history, nothing corrupted. Never more than half
     /// of the PC's RAM, so a long buffer can't starve games of memory.
@@ -721,7 +724,9 @@ mod tests {
         assert_eq!(Config::from_toml("[video]\ncodec = \"AV1\"\n").unwrap().codec().unwrap(), VideoCodec::Av1);
         assert_eq!(Config::from_toml("[video]\ncodec = \"hevc\"\n").unwrap().codec().unwrap(), VideoCodec::Hevc);
         assert_eq!(Config::from_toml("[video]\ncodec = \"h265\"\n").unwrap().codec().unwrap(), VideoCodec::Hevc);
-        assert!(Config::from_toml("[video]\ncodec = \"h264\"\n").is_err());
+        assert_eq!(Config::from_toml("[video]\ncodec = \"h264\"\n").unwrap().codec().unwrap(), VideoCodec::H264);
+        assert_eq!(Config::from_toml("[video]\ncodec = \"AVC\"\n").unwrap().codec().unwrap(), VideoCodec::H264);
+        assert!(Config::from_toml("[video]\ncodec = \"vp9\"\n").is_err());
     }
 
     #[test]

@@ -178,7 +178,7 @@ pub enum Select {
     MaxBitrate,
     /// The frame rate.
     Fps,
-    /// AV1 or HEVC.
+    /// AV1, HEVC or H.264.
     Codec,
     /// SSD or Memory for the replay buffer.
     Storage,
@@ -194,12 +194,33 @@ pub enum Select {
 }
 
 /// The codec, replay buffer and audio layout choices, in list order. AV1
-/// by default; HEVC for players that can't open AV1. (A GPU without AV1
-/// encodes HEVC either way; the capture label says so.)
-const CODEC_CHOICES: [(VideoCodec, &str, &str); 2] = [
-    (VideoCodec::Av1, "AV1", "smallest files"),
-    (VideoCodec::Hevc, "HEVC", "plays almost everywhere"),
+/// by default; H.264 for players that can't open AV1. Windows plays HEVC
+/// only with HEVC Video Extensions (paid, unless the PC maker included
+/// them). (A GPU without AV1 encodes H.264 either
+/// way, or HEVC past H.264's size limit; the capture label says so.)
+const CODEC_CHOICES: [(VideoCodec, &str, &str); 3] = [
+    (VideoCodec::Av1, "AV1", "small files"),
+    (VideoCodec::Hevc, "HEVC", "Windows may need a paid add-on"),
+    (VideoCodec::H264, "H.264", "plays most widely, largest files"),
 ];
+
+/// A quality level and the codec whose scale it is on, and whether it is
+/// Normal, High or Ultra there (`Panel::quality_source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualitySource {
+    /// None if the settings name no codec Reverie knows.
+    pub codec: Option<VideoCodec>,
+    /// `video.quality`; None is unset.
+    pub level: Option<u32>,
+    pub option: Option<QualityOption>,
+}
+
+impl QualitySource {
+    fn of(cfg: &Config) -> Self {
+        Self { codec: cfg.codec().ok(), level: cfg.video.quality, option: cfg.quality_option() }
+    }
+}
+
 /// The quality options, each row with its estimated clip size
 /// (`format::quality_choice_detail`). Anything else (another level, or flat
 /// or peak set in reverie.toml) shows as `CUSTOM_QUALITY` and is left alone
@@ -414,6 +435,10 @@ pub struct Panel {
     pub confirm_delete: Option<(PathBuf, Instant)>,
     /// Edited settings; None while they match the model.
     pub draft: Option<Config>,
+    /// Where the draft's quality level came from: the settings it was
+    /// made from, or the option picked since. A codec change moves
+    /// the level from here (`QualitySource`). Cleared with the draft.
+    pub quality_source: Option<QualitySource>,
     /// The hotkey field listening for a combination.
     pub capture: Option<HotkeyField>,
     /// Whether the app was last told to suspend its global hotkeys, so
@@ -477,6 +502,7 @@ impl Panel {
             scroll_max: [0.0; 2],
             confirm_delete: None,
             draft: None,
+            quality_source: None,
             capture: None,
             hotkeys_suspended: false,
             hotkey_error: None,
@@ -500,6 +526,17 @@ impl Panel {
     /// The settings shown on the Settings tab: the draft if any.
     pub fn settings(&self) -> &Config {
         self.draft.as_ref().unwrap_or(&self.model.settings)
+    }
+
+    /// The codec the clip size estimates are for: the one set on the
+    /// Settings tab, unless capture runs with another in its place (a GPU
+    /// without AV1 encodes H.264), whose sizes those clips then have.
+    pub fn estimate_codec(&self) -> VideoCodec {
+        let set = self.settings().codec().unwrap_or(VideoCodec::Av1);
+        match self.model.codec_fallback {
+            Some((asked, running)) if asked == set => running,
+            _ => set,
+        }
     }
 
     /// The choices a device picker lists: "Windows default" first, then
@@ -674,7 +711,7 @@ impl Panel {
             Select::Quality => QUALITY_CHOICES
                 .iter()
                 .map(|&(option, label)| {
-                    let detail = format::quality_choice_detail(self.settings(), self.model.capture_size, option);
+                    let detail = format::quality_choice_detail(self.settings(), self.model.capture_size, self.estimate_codec(), option);
                     Choice { detail: Some(detail), ..Choice::new(label) }
                 })
                 .collect(),
@@ -808,6 +845,8 @@ impl Panel {
                         c.video.rate_control = RateControl::QUALITY.into();
                         c.video.quality = Some(option.level(codec));
                     });
+                    let level = Some(option.level(codec));
+                    self.quality_source = Some(QualitySource { codec: Some(codec), level, option: Some(option) });
                 }
             }
             Select::MaxBitrate => {
@@ -824,21 +863,30 @@ impl Panel {
                 if let Some(&(codec, ..)) = CODEC_CHOICES.get(index) {
                     // A quality level set for one codec's scale moves to the
                     // other's, so it stays valid (and about as fine). Always
-                    // from the saved codec and level, so going back to the
-                    // saved codec restores the saved level exactly and the
-                    // draft is clean again.
-                    // A Normal, High or Ultra in the draft stays the same
-                    // option (unset, the default, stays unset).
+                    // from where the draft's level came from, so going back
+                    // to that codec restores the level exactly. A Normal,
+                    // High or Ultra stays the same option (unset, the
+                    // default, stays unset); a Custom level stays Custom,
+                    // even where it lands on another codec's High (HEVC 15
+                    // is H.264's).
+                    let source = self.quality_source.unwrap_or_else(|| QualitySource::of(&self.model.settings));
+                    let quality = match source {
+                        QualitySource { option: Some(option), level, .. } => level.map(|_| option.level(codec)),
+                        // Back to its own codec exactly, even a level past the
+                        // scale that flat mode leaves unused.
+                        QualitySource { codec: Some(from), level: Some(level), .. } if from == codec => Some(level),
+                        QualitySource { codec: Some(from), level: Some(level), .. } => Some(from.rescale_quality(level, codec)),
+                        QualitySource { .. } => self.settings().video.quality,
+                    };
                     let saved = &self.model.settings;
-                    let draft = self.settings();
-                    let quality = match (draft.quality_option(), saved.codec(), saved.video.quality) {
-                        (Some(option), ..) => draft.video.quality.map(|_| option.level(codec)),
-                        (None, Ok(from), Some(level)) => Some(from.rescale_quality(level, codec)),
-                        (None, _, quality) => quality,
+                    // The saved codec keeps its spelling ("avc" stays "avc").
+                    let name = match saved.codec() {
+                        Ok(from) if from == codec => saved.video.codec.clone(),
+                        _ => codec.config_name().into(),
                     };
                     self.edit(|c| {
                         c.video.quality = quality;
-                        c.video.codec = codec.config_name().into();
+                        c.video.codec = name;
                     });
                 }
             }
@@ -967,6 +1015,7 @@ impl Panel {
         }
         if self.draft.as_ref() == Some(&self.model.settings) {
             self.draft = None;
+            self.quality_source = None;
         }
         if let Some((path, _)) = &self.confirm_delete
             && !self.model.clips.iter().any(|c| &c.path == path)
@@ -996,6 +1045,7 @@ impl Panel {
         if let Some(sent) = self.sent.take_if(|s| s.at.elapsed() >= SAVE_TIMEOUT) {
             if self.draft.as_ref() == Some(&sent.settings) {
                 self.draft = None;
+                self.quality_source = None;
             }
             self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
         }
@@ -1577,6 +1627,9 @@ impl Panel {
     /// Edit the draft, creating it from the current settings on first use,
     /// and save it shortly (see `tick`).
     fn edit(&mut self, f: impl FnOnce(&mut Config)) {
+        if self.draft.is_none() {
+            self.quality_source = Some(QualitySource::of(&self.model.settings));
+        }
         let draft = self.draft.get_or_insert_with(|| self.model.settings.clone());
         f(draft);
         self.status = None;
@@ -1811,7 +1864,7 @@ mod tests {
     use super::super::test_release as release;
     use super::super::test_text::Text;
     use crate::max_bitrate::{Running, pixel_rate};
-    use crate::rate_control::{NORMAL_BUSY_MBPS, clip_bytes};
+    use crate::rate_control::{NORMAL_BUSY_MBPS, NORMAL_H264_BUSY_MBPS, clip_bytes};
     use crate::update::CheckOutcome;
     use super::super::view::{ButtonStyle, DROPDOWN_MAX_W, Icon, IconFace, MENU_DIVIDER_H, Mark};
 
@@ -2426,6 +2479,9 @@ mod tests {
         assert_eq!(p.settings().video.codec, "hevc");
         assert_eq!(p.settings().codec().unwrap(), VideoCodec::Hevc);
         assert_eq!(p.select_label(Select::Codec), "HEVC");
+        p.activate(Id::Choice(Select::Codec, 2));
+        assert_eq!(p.settings().video.codec, "h264");
+        assert_eq!(p.select_label(Select::Codec), "H.264");
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings().codec().unwrap(), VideoCodec::Av1);
     }
@@ -2460,11 +2516,57 @@ mod tests {
         let mut p = panel(Config::from_toml("[video]\nrate_control = \"flat\"\nquality = 33\n").unwrap());
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings().video.quality, Some(33));
+        // An inactive level past the scale, which flat mode accepts,
+        // comes back as it was too.
+        let mut p = panel(Config::from_toml("[video]\nrate_control = \"flat\"\nquality = 99\n").unwrap());
+        p.activate(Id::Choice(Select::Codec, 2));
+        p.activate(Id::Choice(Select::Codec, 0));
+        assert_eq!(p.settings(), &p.model.settings);
+        let mut p = panel(Config::from_toml("[video]\nrate_control = \"flat\"\nquality = 33\n").unwrap());
+        p.activate(Id::Choice(Select::Codec, 0));
         // An inactive level in flat mode round-trips the same way.
         p.activate(Id::Choice(Select::Codec, 1));
         assert_eq!(p.settings().video.quality, Some(27));
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings(), &p.model.settings);
+        // Normal, High and Ultra stay the same option on H.264, at its own
+        // levels.
+        for option in QualityOption::ALL {
+            let level = option.level(VideoCodec::Av1);
+            let mut p = panel(Config::from_toml(&format!("[video]\nrate_control = \"quality\"\nquality = {level}\n")).unwrap());
+            p.activate(Id::Choice(Select::Codec, 2));
+            assert_eq!(p.settings().video.quality, Some(option.level(VideoCodec::H264)));
+            assert_eq!(p.settings().quality_option(), Some(option));
+        }
+        // A Custom level that lands on another codec's High or Ultra on the
+        // way comes back as it was, so capture isn't restarted.
+        for (video, there) in [("codec = \"hevc\"\nquality = 15\n", 2), ("quality = 19\n", 2), ("codec = \"AVC\"\n", 0)] {
+            let mut p = panel(Config::from_toml(&format!("[video]\nrate_control = \"quality\"\n{video}")).unwrap());
+            let back = p.settings().codec().unwrap();
+            let back = CODEC_CHOICES.iter().position(|c| c.0 == back).unwrap();
+            p.activate(Id::Choice(Select::Codec, there));
+            assert!(p.settings().quality_option().is_some(), "{video}: {:?}", p.settings().video.quality);
+            p.activate(Id::Choice(Select::Codec, back));
+            assert_eq!(p.settings(), &p.model.settings, "{video}");
+            p.save_at = Some(Instant::now() - Duration::from_millis(1));
+            assert!(!sends_settings(&p.tick()), "{video}");
+        }
+        // Settings put back underneath an edited draft (a save that failed
+        // to apply) don't change where the draft's level came from: its
+        // Ultra stays Ultra.
+        let ultra = QualityOption::Ultra.level(VideoCodec::Av1);
+        let mut p = panel(Config::from_toml(&format!("[video]\nrate_control = \"quality\"\nquality = {ultra}\n")).unwrap());
+        p.activate(Id::Choice(Select::Storage, 1));
+        p.model.settings = Config::from_toml("[video]\nrate_control = \"quality\"\nquality = 40\n").unwrap();
+        p.activate(Id::Choice(Select::Codec, 2));
+        assert_eq!(p.settings().video.quality, Some(QualityOption::Ultra.level(VideoCodec::H264)));
+        // High picked over that Custom level stays High through the same trip.
+        let mut p = panel(Config::from_toml("[video]\ncodec = \"hevc\"\nrate_control = \"quality\"\nquality = 15\n").unwrap());
+        p.activate(Id::Choice(Select::Quality, 1));
+        p.activate(Id::Choice(Select::Codec, 2));
+        assert_eq!(p.settings().video.quality, Some(QualityOption::High.level(VideoCodec::H264)));
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.settings().video.quality, Some(QualityOption::High.level(VideoCodec::Hevc)));
     }
 
     #[test]
@@ -2534,7 +2636,7 @@ mod tests {
     fn quality_info_button_holds_the_size_tooltip() {
         let mut p = panel(Config::from_toml("[video]\nmax_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
         p.model.capture_size = Some((2560, 1440));
-        let expected = format::quality_tooltip(p.settings(), p.model.capture_size);
+        let expected = format::quality_tooltip(p.settings(), p.model.capture_size, p.estimate_codec());
         assert_eq!(p.tooltip(Id::QualityInfo), Some(expected));
         // In one place only: the dropdowns themselves have none.
         assert_eq!(p.tooltip(Id::Select(Select::Quality)), None);
@@ -2591,7 +2693,7 @@ mod tests {
         p.activate(Id::Choice(Select::MaxBitrate, 0));
         p.activate(Id::Choice(Select::Fps, 0));
         p.edit(|c| c.replay.seconds = 60);
-        let high60 = clip_bytes(QualityOption::High.busy_mbps(pixel_rate((2560, 1440), 60), 180), 60);
+        let high60 = clip_bytes(QualityOption::High.busy_mbps(pixel_rate((2560, 1440), 60), 180, VideoCodec::Av1), 60);
         assert_eq!(details(&p)[1], format!("est. {} per 1 min clip", format::bytes(high60)));
         // Capture size not known yet: 1440p120's figures, whatever the frame
         // rate, and the row says so, as the tooltip does.
@@ -2604,6 +2706,37 @@ mod tests {
             details(&p),
             ["everyday clips, smallest files", "clean in fast action, smaller files", "finest detail for editing, larger files"]
         );
+    }
+
+    #[test]
+    fn quality_estimates_are_for_the_codec_capture_runs_with() {
+        let details = |p: &Panel| p.choices(Select::Quality).into_iter().map(|c| c.detail.unwrap()).collect::<Vec<_>>();
+        let est = |mbps| format!("est. {} per 30 s clip", format::bytes(clip_bytes(mbps, 30)));
+        let mut p = panel(Config::from_toml("[video]\nmax_mbps = 300\n[replay]\nseconds = 30\n").unwrap());
+        p.model.capture_size = Some((2560, 1440));
+        let av1 = details(&p);
+        assert_eq!(av1[0], est(NORMAL_BUSY_MBPS));
+        // AV1 set, but this GPU has none and encodes H.264: its sizes, in the
+        // list and the tooltip alike.
+        p.model.codec_fallback = Some((VideoCodec::Av1, VideoCodec::H264));
+        assert_eq!(p.estimate_codec(), VideoCodec::H264);
+        let h264 = details(&p);
+        assert_eq!(h264, [est(NORMAL_H264_BUSY_MBPS), est(222.0), est(300.0)]);
+        assert_ne!(h264[..2], av1[..2]);
+        let tooltip = p.tooltip(Id::QualityInfo).unwrap();
+        assert_eq!(tooltip, format::quality_tooltip(p.settings(), p.model.capture_size, VideoCodec::H264));
+        // Another codec picked in the draft: that one's, as it will run.
+        p.activate(Id::Choice(Select::Codec, 1));
+        assert_eq!(p.estimate_codec(), VideoCodec::Hevc);
+        assert_eq!(details(&p), av1, "HEVC is estimated as AV1");
+        p.activate(Id::Choice(Select::Codec, 2));
+        assert_eq!(details(&p), h264);
+        // Back to the codec that fell back: the running one's again.
+        p.activate(Id::Choice(Select::Codec, 0));
+        assert_eq!(details(&p), h264);
+        // No fallback: the codec set.
+        p.model.codec_fallback = None;
+        assert_eq!(details(&p), av1);
     }
 
     fn labels(p: &Panel) -> Vec<String> {

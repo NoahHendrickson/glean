@@ -39,7 +39,7 @@ jobs:
           }
           "$PWD\MediaTools" >> $env:GITHUB_PATH
 
-      - name: Run Rust tests including HEVC and AV1 round trips
+      - name: Run Rust tests including HEVC, AV1 and H.264 round trips
         env:
           REVERIE_REQUIRE_MEDIA: '1'
         run: cargo test --locked

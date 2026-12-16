@@ -404,6 +404,11 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.relayout(t);
             click(p, t, Id::Select(Select::Quality));
         }),
+        ("settings-codec-open", |p, t| {
+            p.tab = Tab::Settings;
+            p.relayout(t);
+            click(p, t, Id::Select(Select::Codec));
+        }),
         ("settings-device-scrolls", |p, t| {
             p.tab = Tab::Settings;
             p.relayout(t);

@@ -505,7 +505,7 @@ impl Panel {
                 }
                 Some(lines)
             }
-            Id::QualityInfo => Some(format::quality_tooltip(self.settings(), self.model.capture_size)),
+            Id::QualityInfo => Some(format::quality_tooltip(self.settings(), self.model.capture_size, self.estimate_codec())),
             _ => None,
         }
     }
