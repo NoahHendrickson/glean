@@ -1008,6 +1008,8 @@ impl App {
                 };
                 let video = shared.video.lock().unwrap_or_else(PoisonError::into_inner);
                 let size = video.as_ref().filter(|_| shared.health.capture_error().is_none()).map(|v| (v.width, v.height));
+                // Kept while capture restarts, unlike the size: the GPU is
+                // the same, so a card without AV1 falls back again.
                 let set = self.cfg.codec().ok();
                 let fallback = video.as_ref().and_then(|v| set.filter(|&s| s != v.codec).map(|s| (s, v.codec)));
                 let label = match (&*video, shared.health.capture_error()) {

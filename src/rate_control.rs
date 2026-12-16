@@ -156,7 +156,9 @@ pub const NORMAL_BUSY_MBPS: f64 = 115.0;
 const NORMAL_AV1: u32 = 25;
 const NORMAL_HEVC: u32 = 20;
 /// Normal's H.264 level, by the rule `H264_MATCH` follows: the coarsest
-/// level at least as fine as AV1's Normal. The same two Ultra clips were
+/// level at least as fine as AV1's Normal, here on luma PSNR, mean and
+/// fifth percentile, in both clips. Against AV1 only: HEVC's Normal wasn't
+/// measured. The same two Ultra clips were
 /// re-encoded offline on 16 December 2026 with ffmpeg's H.264 NVENC set up
 /// as Reverie sets it at 1440p120 (P5, two B-frames, VBR with a quality
 /// target, 300 Mbps maximum, spatial AQ) and scored the same way:
@@ -167,8 +169,9 @@ const NORMAL_HEVC: u32 = 20;
 /// | H.264 18 | 45.4 / 45.5 | 42.0 / 41.9 | 170 / 172 | 0.70 |
 /// | H.264 19 | 44.7 / 44.8 | 41.3 / 41.2 | 150 / 153 | 0.62 |
 ///
-/// 19 would save as much over High as AV1's Normal does, but looks a
-/// little worse than it; 18 is about 30% smaller than High.
+/// 19 would save as much over High as AV1's Normal does, but scored under
+/// it (VMAF's fifth percentile too, by about 0.4); 18 is about 30%
+/// smaller than High. Scores only: not compared by eye.
 const NORMAL_H264: u32 = 18;
 /// Normal's busy rate in H.264: High's (`H264_BITS_OVER_AV1`) times the
 /// 0.70 measured between H.264 18 and 15 above, so the two keep their
@@ -205,8 +208,9 @@ impl QualityOption {
 
     /// The `video.quality` level for `codec`. HEVC's are AV1's moved along
     /// the scales (`VideoCodec::rescale_quality`), which spent about the
-    /// same bits. H.264's were measured to match HEVC's and AV1's picture:
-    /// see `H264_MATCH` and `NORMAL_H264`.
+    /// same bits. H.264's were measured to match the others' picture: High
+    /// and Ultra against AV1's and HEVC's (`H264_MATCH`), Normal against
+    /// AV1's (`NORMAL_H264`).
     pub fn level(self, codec: VideoCodec) -> u32 {
         match (self, codec) {
             (Self::Normal, VideoCodec::Av1) => NORMAL_AV1,
@@ -236,7 +240,7 @@ impl QualityOption {
     /// at `pixel_rate` (width x height x fps): the AV1 rate measured at
     /// 2560x1440, 120 fps, moved along the same curve as Auto's maximum
     /// (`PIXEL_RATE_EXPONENT`), capped at the maximum bitrate. Used for
-    /// HEVC too, an assumption: Destiny was measured in AV1 only, and on the
+    /// HEVC too, an assumption: Destiny was recorded live in AV1 only, and on the
     /// synthetic benchmark scene HEVC's matching levels spent about the same
     /// bits. H.264 spends more: a fifth more for High and Ultra
     /// (`H264_BITS_OVER_AV1`), and Normal has its own figure
