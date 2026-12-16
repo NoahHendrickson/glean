@@ -62,7 +62,8 @@ NVENC AV1 (or HEVC), WASAPI audio, MP4 out. More in [README.md](README.md) (user
 - `main` takes changes only through pull requests with two passing checks (`.github/workflows/checks.yml`).
 - Merging, releasing, tagging, deleting and deploying the feedback relay need the owner's approval.
 - A release is a pull request that bumps `version` in `Cargo.toml` and `Cargo.lock`; the owner then runs
-  `scripts/release.sh` (README, "Releases and updates"). Its notes are public, so write them for users.
+  `scripts/release.sh` on the merged main (README, "Releases and updates"). It refuses until main's required checks
+  pass on that commit. Its notes are public, so write them for users.
 - No emojis anywhere. End each commit message with a `Co-Authored-By:` line and each PR description with a line
   naming the model that did the work.
 - Write docs in plain, short sentences that say what happens. When behaviour changes, update the README section
