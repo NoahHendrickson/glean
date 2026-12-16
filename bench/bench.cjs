@@ -184,7 +184,8 @@ async function commandRun(options) {
 
 function writeBaseline(results, dir, options) {
     const { baseline, noise, left } = compare.baselineOf(results);
-    for (const result of left) log(`left out, not usable: ${result.label} (${result.notes.join('; ')})`);
+    for (const warning of baseline.matrixWarnings) log(`baseline: ${warning}`);
+    for (const result of left) log(`left out: ${result.label} (${[...result.notes, ...(result.covered || [])].join('; ')})`);
     fs.writeFileSync(path.join(dir, 'baseline.json'), JSON.stringify(baseline, null, 2) + '\n');
     fs.writeFileSync(path.join(dir, 'noise.md'), noise);
     const file = baselineFile(options);

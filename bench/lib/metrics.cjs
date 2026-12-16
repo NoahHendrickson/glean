@@ -136,6 +136,21 @@ const METRICS = {
     'health.logWarnings': { unit: '', better: 'lower', floor: 0, label: 'Warnings in the log' },
 };
 
+// These scores are absent from older runs. Matched scores apply only
+// when the measured matrix differs from the usual reference.
+for (const group of ['quality', 'easy', 'hard']) {
+    const psnr = METRICS[`${group}.psnrY`];
+    METRICS[`${group}.coveredFrames`] = { unit: 'frames', better: null, label: 'Static text covered' };
+    for (const [key, suffix] of [['NoCorner', 'without top right'], ['Matched', 'matched matrix'], ['MatchedNoCorner', 'matched matrix without top right']]) {
+        METRICS[`${group}.psnrY${key}`] = { ...psnr, optional: true, label: `${psnr.label}, ${suffix}` };
+    }
+    for (const name of ['detail', 'dark', 'grain', 'hud']) {
+        const key = `${group}.${name}PsnrY`;
+        const spec = METRICS[key] || METRICS[`quality.${name}PsnrY`];
+        METRICS[`${key}Matched`] = { ...spec, optional: true, label: `${spec.label}, matched matrix` };
+    }
+}
+
 function describe(key) {
     const name = key.slice(key.indexOf('.') + 1);
     return METRICS[name] || { unit: '', better: null, label: name };

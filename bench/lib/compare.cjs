@@ -13,6 +13,7 @@
 // within reach of picture, ...) hold whatever the baseline says.
 
 const { describe } = require('./metrics.cjs');
+const { COVERED_DB } = require('./quality.cjs');
 const { mean, sd, median, round } = require('./tools.cjs');
 
 const SIGMAS = 3;
@@ -71,7 +72,7 @@ function judge(metrics, baseline) {
     }
     // Metrics the baseline has and this run lacks would otherwise vanish silently.
     const missing = baseline && baseline.metrics
-        ? Object.keys(baseline.metrics).filter(key => describe(key).better && typeof metrics[key] !== 'number')
+        ? Object.keys(baseline.metrics).filter(key => describe(key).better && !describe(key).optional && typeof metrics[key] !== 'number')
         : [];
     const count = verdict => rows.filter(row => row.verdict === verdict).length;
     const failed = count('gate') + count('regression') + count('changed') + missing.length > 0;
@@ -96,6 +97,25 @@ const bySecond = bitrate => bitrate.perSecond.map(second => `${second.stretch[0]
 function bitrateOf(result, scenario) {
     const recorded = result.scenarios && result.scenarios[scenario] && result.scenarios[scenario].recorded;
     return recorded && recorded.replay && recorded.replay.bitrate && recorded.replay.bitrate.perSecond.length ? recorded.replay.bitrate : null;
+}
+
+// Only scored replays have a fit. Older results have just the file tag.
+function matrixNotes(result, warningsOnly = false) {
+    const notes = [];
+    for (const [name, scenario] of Object.entries(result.scenarios || {})) {
+        const matrix = scenario.recorded?.replay?.quality?.matrix;
+        if (!matrix) continue;
+        const { measured, tagged, weights } = matrix;
+        const label = value => value === 'bt709' ? 'BT.709' : value === 'bt601' ? 'BT.601' : value;
+        const tag = ['smpte170m', 'bt470bg'].includes(tagged) ? 'bt601' : tagged;
+        let warning = '';
+        if (measured === 'unclear') warning = ' The matrix is unclear, so there is no matched score.';
+        else if (tag && measured !== tag) warning = " The file's colors don't match its label. Players may show shifted colors.";
+        if (warningsOnly && !warning) continue;
+        const fit = !warningsOnly && weights ? ` (RGB weights ${weights.join(', ')})` : '';
+        notes.push(`${name}: measured ${label(measured)}${fit}, tagged ${label(tagged) || 'unknown'}.${warning}`);
+    }
+    return notes;
 }
 
 // A target's recorder. Results and baselines taken before the rename to
@@ -125,7 +145,7 @@ const headline = (valid, verdict) => (!valid ? 'NOT USABLE' : verdict.verdict ==
 // Returns the verdict, the notes to show with it, the baseline as it was
 // used (null when the two can't be compared) and whether they could be.
 function assess(result, baseline, baselineName) {
-    const notes = [...result.notes];
+    const notes = [...result.notes, ...(result.covered || []), ...matrixNotes(result)];
     let reasons = [];
     if (baseline) {
         reasons = incomparable(result, baseline);
@@ -133,6 +153,11 @@ function assess(result, baseline, baselineName) {
             notes.push(`not compared with ${baselineName}: ${reasons.join('; ')}`);
             baseline = null;
         } else {
+            for (const warning of baseline.matrixWarnings || []) notes.push(`baseline: ${warning}`);
+            // Baselines taken before covers were looked for can hold one.
+            if (Object.entries(baseline.metrics).some(([key, stats]) => key.endsWith('.quality.hudPsnrY') && stats.median < COVERED_DB)) {
+                notes.push('baseline: something covered the static text, so its picture scores are too low');
+            }
             if (result.env.driver !== baseline.env.driver) notes.push(`the baseline was taken on driver ${baseline.env.driver}, this run on ${result.env.driver}`);
             // A pass is judged on the scenarios it ran.
             const ran = new Set(Object.keys(result.metrics).map(key => key.split('.')[0]));
@@ -144,10 +169,12 @@ function assess(result, baseline, baselineName) {
 }
 
 // A baseline from passes of one build, and the report of how far they
-// disagreed. Passes that can't be trusted are left out and returned in `left`.
+// disagreed. Passes that can't be trusted, or whose
+// picture was covered, are left out and returned in `left`.
 function baselineOf(results) {
-    const usable = results.filter(result => result.valid);
-    const left = results.filter(result => !result.valid);
+    const clean = result => result.valid && !result.covered?.length;
+    const usable = results.filter(clean);
+    const left = results.filter(result => !clean(result));
     if (!usable.length) throw new Error('A baseline needs at least one usable pass');
     const first = usable[0];
     for (const result of usable.slice(1)) {
@@ -158,6 +185,7 @@ function baselineOf(results) {
         schema: 1, createdAt: new Date().toISOString(), runs: usable.length, suite: first.suite, replayOnly: Boolean(first.replayOnly),
         target: first.target, env: first.env, profile: first.profile, tool: first.tool,
         metrics: statistics(usable.map(result => result.metrics)),
+        matrixWarnings: [...new Set(usable.flatMap(result => matrixNotes(result, true)))],
     };
     const noise = [
         `# Noise: ${usable.length} passes of ${baseline.target.kind} ${baseline.target.version || ''} on ${baseline.env.machine}`, '',
@@ -166,6 +194,7 @@ function baselineOf(results) {
             ? `**Only ${usable.length} pass${usable.length === 1 ? '' : 'es'}: the noise is not measured yet.** Tolerances below are mostly the metrics' floors. Add passes with "baseline --from".`
             : 'Each metric over passes of one unchanged build.',
         `Tolerance is how far a later run may move before it is flagged: the largest of the metric's floor, ${SIGMAS} standard deviations, and the whole range seen here.`, '',
+        ...baseline.matrixWarnings.map(warning => `- Note: ${warning}\n`),
         noiseMarkdown(baseline), '',
     ].join('\n');
     return { baseline, noise, left };
@@ -229,6 +258,7 @@ function table(results) {
     const lines = ['| Run | Settings | Mbps | Busiest second | Easy: Mbps | Easy: VMAF | Easy: PSNR | Hard: Mbps | Hard: VMAF | Hard: worst 5% | Hard: PSNR | Hard: dark PSNR | Unique fps | NVENC % |',
         '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'];
     const seconds = [];
+    const picture = [];
     for (const result of results) {
         const scenario = Object.keys(result.scenarios)[0];
         const cell = name => format(result.metrics[`${scenario}.${name}`]);
@@ -238,9 +268,12 @@ function table(results) {
         lines.push(`| ${name} | ${result.target.kind} ${result.target.version || ''}: ${describeProfile(result.profile)}${mode ? ` (${mode})` : ''} | ` +
             ['quality.bitrateMbps', 'quality.peakSecondMbps', 'easy.bitrateMbps', 'easy.vmaf', 'easy.psnrY', 'hard.bitrateMbps', 'hard.vmaf', 'hard.vmafP05',
                 'hard.psnrY', 'hard.darkPsnrY', 'smooth.uniqueFps', 'cost.encoderPct'].map(cell).join(' | ') + ' |');
+        for (const note of matrixNotes(result)) picture.push(`- ${name}: ${note}`);
+        for (const cover of result.covered || []) picture.push(`- ${name}: ${cover}`);
         const bitrate = bitrateOf(result, scenario);
         if (bitrate) seconds.push(`- ${name}: ${bySecond(bitrate)}`);
     }
+    if (picture.length) lines.push('', ...picture);
     if (seconds.length) lines.push('', 'Bit rate of each replay, second by second, in Mbps (e easy, h hard, m both):', '', ...seconds);
     return lines.join('\n');
 }

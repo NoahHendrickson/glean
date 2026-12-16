@@ -40,19 +40,21 @@ async function analyzeClip(file, { player, sceneData, workDir, expectedStep, wit
         sync: info.audio.length ? measure.sync(frames, await clip.readAudio(file)) : { clicks: 0 },
     };
     if (withQuality) {
-        result.quality = await quality.score(file, frames, sceneData, workDir, quality.window(frames, fps));
+        result.quality = await quality.score(file, frames, sceneData, workDir, { ...quality.window(frames, fps), tagged: info.video.colorSpace });
     }
     return result;
 }
 
 // Scores one run folder. Returns its metrics (grouped names, no scenario
-// prefix yet), any reasons the run can't be trusted, and details.
+// prefix yet), any reasons the run can't be trusted, what covered the
+// picture, and details.
 async function analyzeRun(runDir, sceneData) {
     const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
     const player = clip.readPlayer(runDir);
     const scenario = run.scenario;
     const health = measure.sourceHealth(player, scenario.expectFps, run.inFront);
     const problems = [...health.problems];
+    const covered = [];
     const metrics = {};
     const details = { mode: run.mode, title: scenario.title || scenario.name };
     // The registry in metrics.cjs is the list of what is reported: of
@@ -70,7 +72,7 @@ async function analyzeRun(runDir, sceneData) {
         // With nothing recording, a slow source or a busy encoder is the PC's doing.
         if (health.missedSeconds) problems.push(`with nothing recording, the source missed ${scenario.expectFps} fps in ${health.missedSeconds} of ${health.seconds} s`);
         if (spent.encoderSessions > 0) problems.push('a video encoder session was open while nothing was recording');
-        return { metrics, problems, details };
+        return { metrics, problems, covered, details };
     }
     // With the recorder running they are the recorder's, and are judged.
     put('cost', { ...spent, sourceMissedSeconds: health.missedSeconds });
@@ -94,6 +96,12 @@ async function analyzeRun(runDir, sceneData) {
     if (replay) {
         put('quality', { ...replay.quality, bitrateMbps: replay.bitrateMbps, peakSecondMbps: replay.bitrate.peakSecondMbps });
         for (const name of scene.STRETCHES) put(name, { ...replay.quality.stretches[name], bitrateMbps: replay.bitrate.stretches[name] });
+        const { coveredFrames, coveredRanges, stretches } = replay.quality;
+        if (coveredFrames) {
+            const times = coveredRanges.map(([start, end]) => `${start}–${end} s`).join(', ');
+            const affected = scene.STRETCHES.filter(name => stretches[name]?.coveredFrames).map(name => `${name} stretch`);
+            covered.push(`something covered the static text for ${coveredFrames} frames at ${times} in the clip. The picture scores are too low for the ${['whole picture', ...affected].join(' and ')}, except those without the top right corner`);
+        }
         put('smooth', replay.smooth);
         put('sync', replay.sync);
         put('replay', { playable: replay.playable, ...measure.replayBounds(replay.frames, player, replay.info, 'save') });
@@ -125,7 +133,7 @@ async function analyzeRun(runDir, sceneData) {
         details.log = { ...log, saved: undefined, tail: undefined };
         if (log.rejected) problems.push("the recorder rejected the benchmark's settings and ran on its defaults");
     }
-    return { metrics, problems, details };
+    return { metrics, problems, covered, details };
 }
 
 // Joins a scenario's recording-off run and recorder run: adds the
@@ -166,6 +174,9 @@ async function score(passDir, sceneData, options, log) {
     const metrics = {};
     const scenarios = {};
     const notes = [];
+    // A covered picture spoils the picture scores, not the cost or the
+    // motion, so the pass stays usable. It can't enter a baseline.
+    const covered = [];
     let version = null;
     for (const [name, dirs] of Object.entries(captured.runs)) {
         log(`scoring ${name}`);
@@ -175,13 +186,14 @@ async function score(passDir, sceneData, options, log) {
         scenarios[name] = { title: (recorded || off).details.title, off: off ? off.details : null, recorded: recorded ? recorded.details : null };
         for (const part of [off, recorded]) {
             for (const problem of part ? part.problems : []) notes.push(`${name}: ${problem}`);
+            for (const cover of part ? part.covered : []) covered.push(`${name}: ${cover}`);
         }
         if (recorded && recorded.details.log && recorded.details.log.version) version = recorded.details.log.version;
     }
     const { runs, ...header } = captured;
     const result = {
         ...header, target: { ...captured.target, version: version || captured.target.version || null },
-        valid: notes.length === 0, notes, metrics, scenarios,
+        valid: notes.length === 0, notes, covered, metrics, scenarios,
     };
     fs.writeFileSync(path.join(passDir, 'result.json'), JSON.stringify(result, null, 2) + '\n');
     // Clips are large (about 0.6 GB a pass). They are kept when asked, and
