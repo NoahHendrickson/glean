@@ -99,7 +99,7 @@ Reverie has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table s
 
    If NVIDIA's overlay still owns one of these, Reverie shows a notification; change it in Settings.
 
-   Saves and recordings are confirmed with a short, quiet chime (two or three soft marimba notes) and a small card in a corner of a monitor Reverie isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens and sound > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. With only one monitor, Reverie confirms with a tray notification when nothing is fullscreen, and over a game only the chime plays: the clip appears in the overlay. A clip's chime plays as the save starts, about half a second after you press the hotkey and before the file is written (if the save then fails, a second, falling sound follows); a recording's plays once its file is written. Neither is in the file it confirms, but the PC sound tracks of a later clip or of a running recording can pick it up. Set its volume under Settings > Screens and sound > Chime volume: the clip chime plays at the new level when you let go, and Test plays it again. 67% (the default) plays it as designed, 100% is 12 dB louder, and 0 is off (`notice.volume` in the settings file). The speaker button before the slider turns the chime off in one click and back on with another, keeping the volume (`notice.sound` in the settings file).
+   Saves and recordings are confirmed with a short, quiet chime (two or three soft marimba notes) and a small card in a corner of a monitor Reverie isn't recording (and that has no fullscreen window): bottom left by default, or another corner or off under Settings > Screens and sound > Saved notice. It never takes focus and disappears after a few seconds; click it to dismiss it sooner. The Saved notice setting applies to every card Reverie shows, not only "Clip saved": with it off, finished saves and other notices become tray notifications, shown only when the window in front isn't fullscreen ("Saving clip" is left out). With only one monitor, Reverie confirms with a tray notification when nothing is fullscreen, and over a game only the chime plays: the clip appears in the overlay. A clip's chime plays as the save starts, about half a second after you press the hotkey and before the file is written (if the save then fails, a second, falling sound follows); a recording's plays once its file is written. Neither is in the file it confirms, but the PC sound tracks of a later clip or of a running recording can pick it up. Set its volume under Settings > Screens and sound > Chime volume: the clip chime plays at the new level when you let go, and Test plays it again. 67% (the default) plays it as designed, 100% is 12 dB louder, and 0 is off (`notice.volume` in the settings file). The speaker button before the slider turns the chime off in one click and back on with another, keeping the volume (`notice.sound` in the settings file).
 3. **The overlay (Alt+O)** is a panel centered on your primary monitor (or, under Settings > Screens and sound, on the monitor you're using) with:
    - a header with a pause/resume button for the replay buffer, its status and how much is buffered, and the game Reverie detected;
    - a Save clip button;
@@ -176,12 +176,14 @@ Measured in Destiny 2 with v0.1.0 (PresentMon, 1440p, 120 fps AV1, NVIDIA Instan
 
 From macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
 
-    cargo xwin build --release --target x86_64-pc-windows-msvc
+    cargo xwin build --release --locked --target x86_64-pc-windows-msvc
     # -> target/x86_64-pc-windows-msvc/release/reverie.exe
 
 On Windows: `cargo build --release`.
 
 Run the tests on any OS with `cargo test --locked`. Local runs skip MP4 round trips when `ffmpeg` or `ffprobe` is missing and skip AV1 checks without `libsvtav1`.
+
+On macOS and Linux that covers only the platform-independent core: everything under `src/platform/` (capture, NVENC, audio, the tray and the overlay) is compiled only for Windows. To check that it still compiles from macOS or Linux, run `cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets --locked`. Its tests run only on Windows, in CI or on the PC. [AGENTS.md](AGENTS.md) lists the checks to run before a pull request.
 
 Every pull request and push to `main` builds `reverie.exe` and runs the tests on Windows. CI requires the media checks to run. To reproduce that locally, install FFmpeg with `libx265`, `libsvtav1`, HEVC and AV1 decoding, and put both `ffmpeg` and `ffprobe` on PATH.
 
@@ -195,12 +197,12 @@ The NVENC bindings in `src/platform/nvenc_sys.rs` are generated from `third_part
 
 To publish a release:
 
-1. Bump `version` in `Cargo.toml`, commit and push.
-2. Run `scripts/release.sh notes.md` (or pass the notes as text: `scripts/release.sh "Fixes audio drift."`).
+1. Bump `version` in `Cargo.toml` (and `Cargo.lock`, which `cargo build` updates) in a pull request, and merge it: `main` only takes changes through pull requests.
+2. Once the checks on the merged `main` pass, run `scripts/release.sh /path/to/notes.md` from `main`, with the notes file outside the repository (an untracked file inside it counts as a dirty tree), or pass the notes as text: `scripts/release.sh "Fixes audio drift."`.
 
 The script refuses if the tree is dirty, the commit isn't pushed, or the tag `v<version>` already exists. It runs the tests, builds `dist/reverie.exe`, signs it with the minisign key at `~/.config/rewind-release/rewind.key` (trusted comment `reverie <version>`; the key keeps the app's first name), checks the signature against the public key in `src/update.rs`, writes `dist/latest.json`, and creates the GitHub release with all three files.
 
-The repository, `NoahHendrickson/reverie`, is named once in the app (`repo!` in `src/update.rs`), once in `scripts/release.sh` and once in the feedback relay (`DEFAULT_REPO` in `feedback-relay/lib/relay.js`).
+The repository, `NoahHendrickson/reverie`, is named once in the app (`repo!` in `src/update.rs`), once in `scripts/release.sh`, once in the feedback relay (`DEFAULT_REPO` in `feedback-relay/lib/relay.js`) and in the download page's links (`site/index.html`).
 
 How a running Reverie updates (`src/update.rs`, `src/platform/updater.rs`):
 
@@ -223,7 +225,7 @@ After changing the logo, regenerate both files on any OS and commit them with th
 
 ## First run on the PC: what to check
 
-These are the build plan's milestones M1 to M5. Do them in order, at the desktop first, then in a game's menus, then in real play.
+A hand check of a new build on the Windows PC. Do the steps in order, at the desktop first, then in a game's menus, then in real play.
 
 1. **It starts.** The tray icon appears, and the log shows "replay buffer: 60 s on the SSD, ... MB file ... RAM overhead about 5 MB", the GPU, "starting encoder WxH @ 120 fps ... AV1", "NVENC AV1: ... B-frame(s)" (no "using HEVC instead" warning) and "audio: system = ..." and "audio: mic = ..." naming the devices in use. A line "NVENC AV1: a ...-byte buffer ... regrouping" is fine; it records how the driver packs AV1 output.
 2. **A desktop clip.** Move some windows around, then press Alt+F10. The "Clip saved" card should appear on the other monitor, and a file in the clips folder.
@@ -238,6 +240,6 @@ These are the build plan's milestones M1 to M5. Do them in order, at the desktop
    - your password manager
    - the lock screen
 5. **Game and PC sounds tracks.** Record in a borderless game with Discord or a browser playing: the Game track should contain only the game, and PC sounds everything but the game. Switch to another game during the recording; both should follow it.
-6. **Cost.** Do the PresentMon comparison from the test plan: nothing recording, NVIDIA Instant Replay, then Reverie. Once a minute the `nvenc: lock wait` log reports average and maximum waits per output, then the time to drain a whole batch, including sample conversion and input unmapping. A batch can contain several outputs when B-frames are enabled.
+6. **Cost.** Compare frame rates with PresentMon: nothing recording, NVIDIA Instant Replay, then Reverie. `node bench/bench.cjs run` measures recording's cost on a scene it draws itself (see [bench/README.md](bench/README.md)). Once a minute the `nvenc: lock wait` log reports average and maximum waits per output, then the time to drain a whole batch, including sample conversion and input unmapping. A batch can contain several outputs when B-frames are enabled.
 7. **Recording.** Press Alt+F9, play for a few minutes with an alt-tab in the middle, then press Alt+F9 again. The file should play from start to end with its audio, and the replay buffer should keep working throughout.
 8. **Overlay and the mouse.** In a game's menus, open and close Alt+O a few times, then check that aiming and mouse speed feel exactly the same as before (compare a 360-degree turn distance on the mousepad). The overlay never touches mouse settings, so any difference is a bug to report.

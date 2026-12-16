@@ -2,7 +2,8 @@
 //!
 //! The platform-independent core (settings, the replay buffer in RAM or on
 //! the SSD, the MP4 writer and the update checks) lives here and is tested on any OS.
-//! Capture, encoding, audio and the tray app live under `platform::windows`.
+//! Capture, encoding, audio and the tray app live under `platform`, which is
+//! compiled only for Windows.
 //!
 //! Read ANTICHEAT.md before changing anything that touches other processes.
 

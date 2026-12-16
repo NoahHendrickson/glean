@@ -12,7 +12,7 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
 2. **Never inject, hook or patch.** No DLL injection, no `SetWindowsHookEx` of any kind (including low-level keyboard and mouse hooks), no detours, no IAT or vtable hooks, no `Present` hooks, and no graphics-hook DLLs. That rules out OBS-style Game Capture.
 3. **Never read or write another process's memory.** No `ReadProcessMemory` or `WriteProcessMemory`, and no shared-memory tricks with the game.
 4. **Never simulate input.** No `SendInput`, `keybd_event` or `mouse_event`.
-5. **Never draw into or permanently over the game.** No in-game overlay (that needs injection), and no always-on-top (`WS_EX_TOPMOST`), click-through (`WS_EX_TRANSPARENT`) or invisible windows lying over the game. Those are how cheat overlays (ESP) work, and anti-cheats scan for them.
+5. **Never draw into or permanently over the game.** No in-game overlay (that needs injection), and no always-on-top (`WS_EX_TOPMOST`), click-through (`WS_EX_TRANSPARENT`), see-through (`WS_EX_LAYERED`, DWM blur or a transparent swap chain) or invisible windows lying over the game. Those are how cheat overlays (ESP) work, and anti-cheats scan for them.
    - The Reverie overlay (Alt+O) is an ordinary window. It is only created when the user presses the hotkey, takes focus the way alt-tabbing to Discord does, accepts mouse and keyboard input, and is destroyed when closed.
    - It uses the real Windows cursor and never touches the game's input. On close it hands focus back to the window that had it.
    - Over a borderless game it looks like an overlay because the game stays visible behind it.
@@ -40,6 +40,8 @@ Nobody outside an anti-cheat vendor can guarantee how its closed detection behav
 
 ## Review checklist for every change
 
-- [ ] No new Win32 call from the "Never" list. Grep for `OpenProcess`, `SetWindowsHookEx`, `ReadProcessMemory`, `WriteProcessMemory`, `SendInput`, `CreateRemoteThread`, `VirtualAllocEx`, `SeDebugPrivilege`, `SetFileValidData`, `SeManageVolumePrivilege`, `WS_EX_TOPMOST`, `WS_EX_TRANSPARENT`, `ClipCursor` and `SetCursorPos`.
+`tests/anticheat_guard.rs` runs with `cargo test` and fails the build on these names and more, anywhere in code under `src/` or in `build.rs`; it can't see what a dependency does inside, so the rest of the list is by hand.
+
+- [ ] No new Win32 call from the "Never" list. Grep for `OpenProcess`, `SetWindowsHookEx`, `ReadProcessMemory`, `WriteProcessMemory`, `SendInput`, `CreateRemoteThread`, `VirtualAllocEx`, `SeDebugPrivilege`, `SetFileValidData`, `SeManageVolumePrivilege`, `WS_EX_TOPMOST`, `WS_EX_TRANSPARENT`, `WS_EX_LAYERED`, `SetLayeredWindowAttributes`, `SetWindowDisplayAffinity`, `ClipCursor` and `SetCursorPos`.
 - [ ] No new dependency that does any of those things internally. Check the crates added to `Cargo.toml`.
 - [ ] Still runs as a normal user with no manifest elevation.
