@@ -89,6 +89,9 @@ static partial class Program
         for (int i = w.Engines.Count - 1; i >= 0; i--)
         {
             if (listed.Contains(w.EngineInstances[i])) continue;
+            // Its share of this interval can no longer be read: the type is
+            // left empty in this reading rather than summed without it.
+            w.FreshTypes.Add(w.EngineTypes[i]);
             w.Engines[i].Dispose();
             w.Engines.RemoveAt(i);
             w.EngineTypes.RemoveAt(i);

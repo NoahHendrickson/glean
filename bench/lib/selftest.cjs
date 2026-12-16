@@ -95,12 +95,13 @@ function fakeRun(dir, { seconds, events, clips, mode = 'reverie', expect = clips
     }));
     const gpu = [nvidia.HEADER];
     const system = [measure.sampleHeader('reverie', 'dwm')];
-    // Recording takes 300 MiB of video memory, 200 MiB of RAM and 0.03
-    // cores of the compositor's CPU over recording off.
+    // Recording takes 300 MiB of video memory, 200 MiB of RAM, 0.03 cores
+    // of the compositor's CPU and 1.5 points of its 3D engine over
+    // recording off.
     const off = mode === 'off';
     for (let ms = 0; ms <= seconds * 1000; ms += 250) {
         gpu.push([startUtcMs + ms, 40, off ? 0 : 20, off ? 0 : 1, 120, off ? 3000 : 3300, 150, 50, 2700].join(','));
-        system.push([startUtcMs + ms, 5, off ? 20000 : 19800, (ms / 1000) * 0.1, 200, 150, 4, 20, 0, (ms / 1000) * (off ? 0.05 : 0.08), 120, 400, 2, 0, 0].join(','));
+        system.push([startUtcMs + ms, 5, off ? 20000 : 19800, (ms / 1000) * 0.1, 200, 150, 4, 20, 0, (ms / 1000) * (off ? 0.05 : 0.08), 120, 400, off ? 2 : 3.5, 0, 0].join(','));
     }
     fs.writeFileSync(path.join(dir, 'nvidia.csv'), gpu.join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'samples.csv'), system.join('\n') + '\n');
@@ -306,6 +307,7 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     near(cleanMetrics['selftest.cost.gpuMemoryMiBOverOff'], 300, 0.5, 'video memory over off');
     near(cleanMetrics['selftest.cost.availableMiBDropOverOff'], 200, 0.5, 'RAM taken from programs');
     near(cleanMetrics['selftest.cost.dwmCpuCoresOverOff'], 0.03, 0.001, 'compositor CPU over off');
+    near(cleanMetrics['selftest.cost.dwmGpu3dPctOverOff'], 1.5, 0.01, 'compositor 3D engine over off');
     const jitter = offset => Object.fromEntries(Object.entries(cleanMetrics).map(([key, value]) => [key, key.endsWith('quality.vmaf') ? value + offset : value]));
     const baseline = { metrics: compare.statistics([jitter(-0.1), jitter(0), jitter(0.1)]) };
     const same = compare.judge(cleanMetrics, baseline);
