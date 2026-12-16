@@ -58,7 +58,9 @@ const HEADER: &str = "\
 # Reverie settings. Change them here or in the overlay (Alt+O > Settings).
 # Edits made in this file apply the next time Reverie starts.
 #
-# video.codec          \"av1\" (default; falls back to HEVC if the GPU lacks AV1) or \"hevc\"
+# video.codec          \"av1\" (default), \"h264\" or \"hevc\". A GPU without AV1 records H.264 instead, or HEVC
+#                      when the capture is bigger than its H.264 encoder takes. H.264 plays everywhere,
+#                      in the largest files; Windows plays HEVC only with a paid extension.
 # video.fps            output frame rate (constant), e.g. 60, 120, 144, 240
 # video.max_mbps       maximum bitrate, 1-1000; unset (the default) is Auto, picked from the resolution and
 #                      frame rate (300 at 1440p120). The buffer holds about maximum x replay.seconds / 8.
@@ -68,8 +70,9 @@ const HEADER: &str = "\
 #                      or by hand \"flat\" (busy scenes run at the maximum) or \"peak\" (averages
 #                      video.average_mbps, half the maximum unless set, the maximum if set above it,
 #                      and climbs in hard scenes)
-# video.quality        AV1 1-63 / HEVC 1-51, lower is finer. Settings' High = AV1 20 / HEVC 16 (the
-#                      default when unset), Ultra = AV1 15 / HEVC 12; other levels show as Custom.
+# video.quality        AV1 1-63 / HEVC and H.264 1-51, lower is finer. Settings' High = AV1 20 / HEVC 16 /
+#                      H.264 15 (the default when unset), Ultra = AV1 15 / HEVC 12 / H.264 12; other
+#                      levels show as Custom.
 #                      Versions 0.4.3 and earlier refuse a file with rate_control, quality or average_mbps
 #                      and start from defaults.
 # video.monitor        0 = primary, 1.. = other monitors

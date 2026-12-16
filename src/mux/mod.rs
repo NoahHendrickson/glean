@@ -1,4 +1,4 @@
-//! Clip writing: HEVC or AV1 video plus AAC audio into MP4.
+//! Clip writing: AV1, HEVC or H.264 video plus AAC audio into MP4.
 //!
 //! Packets are converted to MP4 samples once, as they are encoded
 //! (`SampleConverter`). `write_mp4` writes a finished clip, streaming its
@@ -11,6 +11,7 @@ pub mod aac;
 pub mod av1;
 pub mod bits;
 mod duration;
+pub mod h264;
 pub mod hevc;
 mod journal;
 mod movie;

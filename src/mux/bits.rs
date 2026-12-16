@@ -73,6 +73,12 @@ impl<'a> BitReader<'a> {
         let rest = self.bits(zeros)? as u32;
         Ok((1u32 << zeros) - 1 + rest)
     }
+
+    /// Signed Exp-Golomb: 1, 2, 3, 4 read as 1, -1, 2, -2.
+    pub fn se(&mut self) -> Result<i32> {
+        let k = i64::from(self.ue()?);
+        Ok(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) } as i32)
+    }
 }
 
 #[cfg(test)]
@@ -92,6 +98,10 @@ mod tests {
         let mut r = BitReader::new(&data);
         for want in 0..5 {
             assert_eq!(r.ue().unwrap(), want);
+        }
+        let mut r = BitReader::new(&data);
+        for want in [0, 1, -1, 2, -2] {
+            assert_eq!(r.se().unwrap(), want);
         }
     }
 }

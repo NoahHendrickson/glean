@@ -1,11 +1,11 @@
-//! End-to-end check of the MP4 writer against ffmpeg: encode a real HEVC or
-//! AV1 + AAC source with ffmpeg, convert its video packets to samples as
+//! End-to-end check of the MP4 writer against ffmpeg: encode a real HEVC,
+//! AV1 or H.264 + AAC source with ffmpeg, convert its video packets to samples as
 //! the encoder wrapper does, feed them through the replay ring and the
 //! muxer, then verify ffmpeg decodes our file to the exact same frames and
 //! samples. The streaming recorder is held to the same bar.
-//! Every check runs for both codecs. Outside CI, skipped with a note if
-//! ffmpeg/ffprobe aren't installed; the AV1 checks also need ffmpeg built
-//! with libsvtav1 (encode) and an AV1 decoder.
+//! Every check runs for every codec. Outside CI, skipped with a note if
+//! ffmpeg/ffprobe aren't installed, or if ffmpeg lacks the encoder a codec's
+//! source needs: libx265, libsvtav1 (and an AV1 decoder) or libx264.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +15,7 @@ use reverie::media::{AudioParams, HNS_PER_SECOND, Packet, StreamId, VideoCodec, 
 use reverie::mux::aac::split_adts;
 use reverie::mux::av1::{is_sync_sample, split_temporal_units};
 use reverie::mux::hevc::split_access_units;
+use reverie::mux::h264;
 use reverie::mux::{Clip, MovieTimes, Mp4Recorder, SampleConverter, write_mp4};
 use reverie::disk_ring::{DiskOptions, DiskRing, FileStore, WriteStats};
 use reverie::ring::ReplayRing;
@@ -56,12 +57,15 @@ fn can_test(codec: VideoCodec) -> bool {
             return false;
         }
     }
-    if codec == VideoCodec::Av1 {
-        let encoders = Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output().unwrap();
-        if !String::from_utf8_lossy(&encoders.stdout).contains("libsvtav1") {
-            eprintln!("ffmpeg lacks libsvtav1; skipping");
-            return false;
-        }
+    let encoder = match codec {
+        VideoCodec::Av1 => "libsvtav1",
+        VideoCodec::Hevc => "libx265",
+        VideoCodec::H264 => "libx264",
+    };
+    let encoders = Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output().unwrap();
+    if !String::from_utf8_lossy(&encoders.stdout).contains(encoder) {
+        eprintln!("ffmpeg lacks {encoder}; skipping");
+        return false;
     }
     true
 }
@@ -95,10 +99,7 @@ struct Fixture {
 }
 
 fn tag(codec: VideoCodec) -> &'static str {
-    match codec {
-        VideoCodec::Av1 => "av1",
-        _ => "hevc",
-    }
+    codec.config_name()
 }
 
 fn fixture(name: &str, codec: VideoCodec) -> Fixture {
@@ -117,10 +118,19 @@ fn fixture(name: &str, codec: VideoCodec) -> Fixture {
             "-svtav1-params",
             "lp=1:keyint=60:irefresh-type=2:scd=0:color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709:color-range=studio",
         ],
-        _ => &[
+        VideoCodec::Hevc => &[
             "-c:v", "libx265", "-pix_fmt", "yuv420p",
             // Closed GOPs (IDR keyframes), like NVENC produces.
             "-x265-params", "bframes=3:b-pyramid=1:keyint=60:min-keyint=60:scenecut=0:open-gop=0:log-level=error",
+        ],
+        VideoCodec::H264 => &[
+            "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p",
+            // High profile, closed GOPs (IDR keyframes) and B-frames used
+            // as references, like NVENC's H.264 with B-frames. BT.709
+            // limited range in the stream, as NVENC is told to write.
+            "-x264-params",
+            "bframes=3:b-pyramid=normal:keyint=60:min-keyint=60:scenecut=0:open-gop=0:log-level=error:\
+             colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv",
         ],
     };
     run(ffmpeg()
@@ -143,10 +153,15 @@ fn fixture(name: &str, codec: VideoCodec) -> Fixture {
             run(ffmpeg().arg("-i").arg(&src).args(["-map", "0:v", "-c", "copy", "-f", "obu"]).arg(&raw_v));
             split_temporal_units(&std::fs::read(&raw_v).unwrap()).unwrap()
         }
-        _ => {
+        VideoCodec::Hevc => {
             let raw_v = dir.join("v.hevc");
             run(ffmpeg().arg("-i").arg(&src).args(["-map", "0:v", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc"]).arg(&raw_v));
             split_access_units(&std::fs::read(&raw_v).unwrap())
+        }
+        VideoCodec::H264 => {
+            let raw_v = dir.join("v.h264");
+            run(ffmpeg().arg("-i").arg(&src).args(["-map", "0:v", "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264"]).arg(&raw_v));
+            h264::split_access_units(&std::fs::read(&raw_v).unwrap())
         }
     };
     let vinfo = probe_packets(&src, "v:0");
@@ -350,8 +365,8 @@ fn tracks() -> Vec<(u8, AudioParams)> {
 }
 
 /// One `#[test]` per codec for each check.
-macro_rules! both_codecs {
-    ($check:ident: $hevc:ident, $av1:ident) => {
+macro_rules! every_codec {
+    ($check:ident: $hevc:ident, $av1:ident, $h264:ident) => {
         #[test]
         fn $hevc() {
             $check(VideoCodec::Hevc);
@@ -360,17 +375,21 @@ macro_rules! both_codecs {
         fn $av1() {
             $check(VideoCodec::Av1);
         }
+        #[test]
+        fn $h264() {
+            $check(VideoCodec::H264);
+        }
     };
 }
 
-both_codecs!(full_clip_decodes_identically: full_clip_decodes_identically_hevc, full_clip_decodes_identically_av1);
-both_codecs!(ring_snapshot_clip_is_clean: ring_snapshot_clip_is_clean_hevc, ring_snapshot_clip_is_clean_av1);
-both_codecs!(recorder_full_source_decodes_identically: recorder_full_source_decodes_identically_hevc, recorder_full_source_decodes_identically_av1);
-both_codecs!(recorder_started_mid_stream_is_clean: recorder_started_mid_stream_is_clean_hevc, recorder_started_mid_stream_is_clean_av1);
-both_codecs!(recorder_writes_moov_after_mdat: recorder_writes_moov_after_mdat_hevc, recorder_writes_moov_after_mdat_av1);
-both_codecs!(clip_ends_with_its_audio: clip_ends_with_its_audio_hevc, clip_ends_with_its_audio_av1);
-both_codecs!(disk_clip_is_byte_identical: disk_clip_is_byte_identical_hevc, disk_clip_is_byte_identical_av1);
-both_codecs!(recorder_late_track_stays_in_sync: recorder_late_track_stays_in_sync_hevc, recorder_late_track_stays_in_sync_av1);
+every_codec!(full_clip_decodes_identically: full_clip_decodes_identically_hevc, full_clip_decodes_identically_av1, full_clip_decodes_identically_h264);
+every_codec!(ring_snapshot_clip_is_clean: ring_snapshot_clip_is_clean_hevc, ring_snapshot_clip_is_clean_av1, ring_snapshot_clip_is_clean_h264);
+every_codec!(recorder_full_source_decodes_identically: recorder_full_source_decodes_identically_hevc, recorder_full_source_decodes_identically_av1, recorder_full_source_decodes_identically_h264);
+every_codec!(recorder_started_mid_stream_is_clean: recorder_started_mid_stream_is_clean_hevc, recorder_started_mid_stream_is_clean_av1, recorder_started_mid_stream_is_clean_h264);
+every_codec!(recorder_writes_moov_after_mdat: recorder_writes_moov_after_mdat_hevc, recorder_writes_moov_after_mdat_av1, recorder_writes_moov_after_mdat_h264);
+every_codec!(clip_ends_with_its_audio: clip_ends_with_its_audio_hevc, clip_ends_with_its_audio_av1, clip_ends_with_its_audio_h264);
+every_codec!(disk_clip_is_byte_identical: disk_clip_is_byte_identical_hevc, disk_clip_is_byte_identical_av1, disk_clip_is_byte_identical_h264);
+every_codec!(recorder_late_track_stays_in_sync: recorder_late_track_stays_in_sync_hevc, recorder_late_track_stays_in_sync_av1, recorder_late_track_stays_in_sync_h264);
 
 /// A recording's own tracks (Game, PC sounds, Mic with the defaults) are
 /// only captured once the recording starts, so their first packet can come
@@ -504,8 +523,11 @@ fn full_clip_decodes_identically(codec: VideoCodec) {
     .unwrap();
 
     let bytes = std::fs::read(&out).unwrap();
-    let has = |fourcc: &[u8]| bytes.windows(4).any(|w| w == fourcc);
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
     assert!(has(b"colr"));
+    // nclx BT.709 (1, 1, 1), limited range, whatever the stream itself says
+    // (newer ffprobe builds report the stream's own colour over colr).
+    assert!(has(b"colrnclx\0\x01\0\x01\0\x01\0"), "colr is BT.709 limited");
     if codec == VideoCodec::Av1 {
         assert!(has(b"av1C") && has(b"av01"));
         // Temporal units are in presentation order: no composition offsets.
@@ -539,7 +561,13 @@ fn full_clip_decodes_identically(codec: VideoCodec) {
         VideoCodec::Av1 => {
             assert!(streams.contains("codec_name=av1") && streams.contains("codec_tag_string=av01"), "{streams}")
         }
-        _ => assert!(streams.contains("codec_name=hevc") && streams.contains("codec_tag_string=hvc1"), "{streams}"),
+        VideoCodec::Hevc => {
+            assert!(streams.contains("codec_name=hevc") && streams.contains("codec_tag_string=hvc1"), "{streams}")
+        }
+        VideoCodec::H264 => {
+            assert!(streams.contains("codec_name=h264") && streams.contains("codec_tag_string=avc1"), "{streams}");
+            assert!(has(b"avcC") && has(b"ctts"), "avcC, and composition offsets for the B-frames");
+        }
     }
     // The colr box: BT.709, limited range.
     for want in ["color_range=tv", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"] {
@@ -861,7 +889,7 @@ fn av1_regrouping_restores_temporal_units() {
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
-both_codecs!(tracks_follow_the_layout: tracks_follow_the_layout_hevc, tracks_follow_the_layout_av1);
+every_codec!(tracks_follow_the_layout: tracks_follow_the_layout_hevc, tracks_follow_the_layout_av1, tracks_follow_the_layout_h264);
 
 /// The replay buffer and the recording tap carry every audio stream either
 /// layout needs. Each file gets only its own layout's streams, in the
@@ -922,7 +950,7 @@ fn tracks_follow_the_layout(codec: VideoCodec) {
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
-both_codecs!(recording_cut_short_is_recovered: recording_cut_short_is_recovered_hevc, recording_cut_short_is_recovered_av1);
+every_codec!(recording_cut_short_is_recovered: recording_cut_short_is_recovered_hevc, recording_cut_short_is_recovered_av1, recording_cut_short_is_recovered_h264);
 
 /// A recording cut short by a crash (nothing flushed after the last
 /// checkpoint, no `moov`) is rebuilt from its journal: it decodes cleanly,

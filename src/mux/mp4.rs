@@ -1,4 +1,4 @@
-//! A small, non-fragmented MP4 writer for finished clips: one HEVC or AV1
+//! A small, non-fragmented MP4 writer for finished clips: one AV1, HEVC or H.264
 //! video track plus any number of AAC tracks. The whole clip is known up
 //! front, so `moov` is written before `mdat` (fast start).
 //!

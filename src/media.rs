@@ -103,8 +103,7 @@ impl VideoCodec {
     }
 
     /// NVENC's constant-quality scale (`video.quality`), finest first.
-    /// H.264 shares HEVC's QP scale; settings refuse H.264, so its arms
-    /// are never used and are spelled out only to keep the match complete.
+    /// H.264 shares HEVC's QP scale.
     pub fn quality_range(self) -> RangeInclusive<u32> {
         match self {
             VideoCodec::Av1 => 1..=63,

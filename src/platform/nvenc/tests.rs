@@ -15,14 +15,14 @@ const FAST: Tuning =
     Tuning { preset: Preset::P3, b_frames: 0, b_ref_middle: false, keep: READBACK_DELAY - 1, rate: RateControl::Flat };
 
 #[test]
-#[ignore = "requires a Windows NVIDIA adapter with AV1 and HEVC, and ffmpeg"]
+#[ignore = "requires a Windows NVIDIA adapter with AV1, HEVC and H.264, and ffmpeg"]
 fn hardware_readback_roundtrip() -> Result<()> {
     use crate::media::HNS_PER_SECOND;
 
     let (device, context) = crate::platform::video::create_device()?;
     let duration = HNS_PER_SECOND / i64::from(SETTINGS.fps);
     let mut pixels = vec![0xff303030u32; (SETTINGS.width * SETTINGS.height) as usize];
-    for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+    for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
         for length in [1usize, 2, 3, 4, 5, 6, 7, 8, 120, 121, 122, 123, 124] {
             let mut enc = Encoder::new(&device, EncoderSettings { codec, ..SETTINGS })?;
             assert_eq!(enc.codec(), codec);
@@ -60,7 +60,8 @@ fn hardware_readback_roundtrip() -> Result<()> {
                 assert!(outputs.iter().any(|packet| packet.pts == 53 * duration && packet.keyframe));
             }
             let mut pts: Vec<_> = outputs.iter().map(|packet| packet.pts).collect();
-            if codec == VideoCodec::Hevc {
+            if codec != VideoCodec::Av1 {
+                // Decode order: B-frames come after the frame they precede.
                 pts.sort_unstable();
             }
             assert_eq!(pts, (0..length as i64).map(|tick| tick * duration).collect::<Vec<_>>());
@@ -250,4 +251,131 @@ fn only_p3_has_a_distinct_av1_retry() {
     assert_eq!(flat(tuning, single), None);
     assert_eq!(flat(STANDARD, CAPS), None);
     assert_eq!(flat(FAST, CAPS), Some(STANDARD));
+}
+
+#[test]
+fn a_gpu_without_av1_gets_h264_then_hevc() {
+    use std::cell::RefCell;
+
+    use crate::rate_control::QualityOption;
+    // `start` stands in for the GPU: it starts only the codecs in `works`
+    // and notes each one tried.
+    let pick = |asked, works: &[VideoCodec]| {
+        let tried = RefCell::new(Vec::new());
+        let started = first_to_start(asked, |codec| {
+            tried.borrow_mut().push(codec);
+            if works.contains(&codec) { Ok(codec) } else { Err(anyhow!("no {}", codec.label())) }
+        });
+        (started.map_err(|e| e.to_string()), tried.into_inner())
+    };
+    let (av1, hevc, h264) = (VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264);
+    let every = [av1, hevc, h264];
+    // A card with AV1 keeps AV1; one without it gets H.264, or HEVC when
+    // H.264 can't start either (a capture past its size limit).
+    assert_eq!(pick(av1, &every), (Ok(av1), vec![av1]));
+    assert_eq!(pick(av1, &[hevc, h264]), (Ok(h264), vec![av1, h264]));
+    assert_eq!(pick(av1, &[hevc]), (Ok(hevc), vec![av1, h264, hevc]));
+    assert_eq!(pick(av1, &[]), (Err("no HEVC".into()), vec![av1, h264, hevc]));
+    // HEVC asked for is HEVC only, whatever else the card has.
+    assert_eq!(pick(hevc, &every), (Ok(hevc), vec![hevc]));
+    assert_eq!(pick(hevc, &[av1, h264]), (Err("no HEVC".into()), vec![hevc]));
+    // H.264 asked for, past its limit, still records, in HEVC.
+    assert_eq!(pick(h264, &every), (Ok(h264), vec![h264]));
+    assert_eq!(pick(h264, &[av1, hevc]), (Ok(hevc), vec![h264, hevc]));
+    // A quality level follows the codec that runs.
+    let high = RateControl::Quality { level: 20 };
+    assert_eq!(high.for_codec(av1, h264), RateControl::Quality { level: QualityOption::High.level(h264) });
+    assert_eq!(high.for_codec(av1, av1), high);
+}
+
+#[test]
+fn sizes_past_the_encoders_limit_are_refused() {
+    let h264_max = (4096, 4096);
+    assert!(check_size(VideoCodec::H264, (2560, 1440), h264_max).is_ok());
+    assert!(check_size(VideoCodec::H264, (3840, 2160), h264_max).is_ok());
+    assert!(check_size(VideoCodec::H264, (4096, 4096), h264_max).is_ok());
+    let wide = check_size(VideoCodec::H264, (5120, 1440), h264_max).unwrap_err().to_string();
+    assert_eq!(wide, "the capture is 5120x1440; this GPU encodes H.264 up to 4096x4096");
+    assert!(check_size(VideoCodec::H264, (1440, 5120), h264_max).is_err());
+    assert!(check_size(VideoCodec::Hevc, (5120, 1440), (8192, 8192)).is_ok());
+    // A limit the driver doesn't give (0, or a bad value) is left to
+    // initialization, as before.
+    assert!(check_size(VideoCodec::Hevc, (1920, 1080), (0, 0)).is_ok());
+    assert!(check_size(VideoCodec::Hevc, (1920, 1080), (-1, 4096)).is_ok());
+    assert!(check_size(VideoCodec::Hevc, (1920, 5000), (-1, 4096)).is_err());
+}
+
+/// A super-ultrawide capture is wider than the H.264 encoder takes on
+/// current NVIDIA cards, so H.264 asked for records HEVC, and says so.
+#[test]
+#[ignore = "requires a Windows NVIDIA adapter with HEVC and H.264"]
+fn hardware_h264_past_its_size_limit_records_hevc() -> Result<()> {
+    let (device, _) = crate::platform::video::create_device()?;
+    let settings = EncoderSettings { codec: VideoCodec::H264, width: 5120, height: 1440, ..SETTINGS };
+    let probe = Encoder::open(&device, settings.clone())?;
+    let max = (probe.cap(NV_ENC_CAPS_WIDTH_MAX)?, probe.cap(NV_ENC_CAPS_HEIGHT_MAX)?);
+    drop(probe);
+    println!("H.264 encoder limit on this GPU: {}x{}", max.0, max.1);
+    let enc = Encoder::new(&device, settings.clone())?;
+    let expected = if check_size(VideoCodec::H264, (5120, 1440), max).is_ok() { VideoCodec::H264 } else { VideoCodec::Hevc };
+    assert_eq!(enc.codec(), expected);
+    // A size H.264 takes stays H.264.
+    let enc = Encoder::new(&device, EncoderSettings { width: 2560, ..settings })?;
+    assert_eq!(enc.codec(), VideoCodec::H264);
+    Ok(())
+}
+
+/// The H.264 level NVENC writes for common captures with Auto's maximum
+/// (`max_bitrate::auto_max_mbps`) and a fixed 400 Mbps: printed (run with
+/// `--nocapture`), and 5.2 for 1440p120 at Auto's 300 Mbps, which most
+/// hardware decoders take.
+#[test]
+#[ignore = "requires a Windows NVIDIA adapter with H.264"]
+fn hardware_h264_levels() -> Result<()> {
+    use crate::max_bitrate::{auto_max_mbps, pixel_rate};
+    use crate::media::HNS_PER_SECOND;
+    use crate::mux::CodecConfig;
+    use crate::mux::h264::parse_sps;
+
+    let (device, _) = crate::platform::video::create_device()?;
+    let level_cap = {
+        let probe = Encoder::open(&device, EncoderSettings { codec: VideoCodec::H264, ..SETTINGS })?;
+        probe.cap(NV_ENC_CAPS_LEVEL_MAX)?
+    };
+    println!("H.264 encoder level limit: {level_cap}");
+    println!("size | fps | max Mbps | level");
+    let mut at_1440p120 = None;
+    for ((width, height), fps) in
+        [((1920, 1080), 60), ((1920, 1080), 120), ((1920, 1080), 240), ((2560, 1440), 120), ((2560, 1440), 144), ((3840, 2160), 60), ((3840, 2160), 120)]
+    {
+        let auto = auto_max_mbps(pixel_rate((width, height), fps));
+        for mbps in [auto, 400] {
+            let settings = EncoderSettings {
+                codec: VideoCodec::H264,
+                width,
+                height,
+                fps,
+                bitrate_bps: mbps * 1_000_000,
+                rate_control: RateControl::Quality { level: 15 },
+                gop: fps,
+            };
+            let mut enc = Encoder::new(&device, settings)?;
+            if enc.codec() != VideoCodec::H264 {
+                println!("{width}x{height} | {fps} | {mbps} | none: {} instead", enc.codec().label());
+                continue;
+            }
+            for tick in 0..3 {
+                enc.encode(tick * HNS_PER_SECOND / i64::from(fps))?;
+            }
+            enc.flush()?;
+            let Some(CodecConfig::H264(ps)) = enc.samples.config() else { panic!("no H.264 config") };
+            let level = parse_sps(&ps.sps[0])?.level_idc;
+            println!("{width}x{height} | {fps} | {mbps} | {}.{}", level / 10, level % 10);
+            if (width, fps, mbps) == (2560, 120, auto) {
+                at_1440p120 = Some((mbps, level));
+            }
+        }
+    }
+    assert_eq!(at_1440p120, Some((300, 52)));
+    Ok(())
 }

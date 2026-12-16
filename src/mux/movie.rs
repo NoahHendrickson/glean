@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::aac::audio_specific_config;
 use super::av1::av1c_record;
+use super::h264::avcc_record;
 use super::hevc::hvcc_record;
 use super::sample::CodecConfig;
 use crate::media::{AudioParams, HNS_PER_SECOND, VideoCodec, VideoParams};
@@ -143,6 +144,7 @@ impl Track {
 enum VideoEntry {
     Hevc { hvcc: Vec<u8> },
     Av1 { av1c: Vec<u8> },
+    Avc { avcc: Vec<u8> },
 }
 
 fn rescale(v: u64, from: u64, to: u64) -> u64 {
@@ -161,12 +163,12 @@ fn hns_to(v: i64, timescale: u32) -> i64 {
 /// What the sample entry says about the video, from its codec config.
 pub(super) struct VideoInfo {
     entry: VideoEntry,
-    /// The coded picture size from the HEVC SPS, if it says (0 if not).
+    /// The picture size from the HEVC or H.264 SPS, if it says (0 if not).
     sps_size: Option<(u32, u32)>,
     colour: Colour,
 }
 
-/// The sample entry's codec record (`hvcC` or `av1C`) and colour for
+/// The sample entry's codec record (`hvcC`, `avcC` or `av1C`) and colour for
 /// `params`. Fails if the config is for another codec or can't be read.
 pub(super) fn video_info(params: &VideoParams) -> Result<VideoInfo> {
     ensure!(
@@ -187,6 +189,10 @@ pub(super) fn video_info(params: &VideoParams) -> Result<VideoInfo> {
                 None => BT709_LIMITED,
             };
             VideoInfo { entry: VideoEntry::Av1 { av1c }, sps_size: None, colour }
+        }
+        CodecConfig::H264(param_sets) => {
+            let (avcc, sps) = avcc_record(param_sets).context("building avcC")?;
+            VideoInfo { entry: VideoEntry::Avc { avcc }, sps_size: Some((sps.width, sps.height)), colour: BT709_LIMITED }
         }
     })
 }
@@ -365,8 +371,10 @@ pub(super) fn ftyp_box(codec: VideoCodec) -> Vec<u8> {
     for brand in [b"isom", b"iso2", b"iso6", b"mp41"] {
         b.bytes(brand);
     }
-    if codec == VideoCodec::Av1 {
-        b.bytes(b"av01"); // the AV1 ISOBMFF binding's brand
+    match codec {
+        VideoCodec::Av1 => b.bytes(b"av01"), // the AV1 ISOBMFF binding's brand
+        VideoCodec::H264 => b.bytes(b"avc1"), // as FFmpeg and most MP4 writers mark H.264
+        VideoCodec::Hevc => {}
     }
     b.end();
     b.finish()
@@ -480,8 +488,8 @@ pub(super) fn presented_video(tracks: &[Track]) -> Option<u64> {
 /// left is a decode-order prefix, which always decodes: nothing kept can
 /// refer to a sample left out. AV1 always qualifies (its temporal units
 /// are in presentation order, hidden ALTREFs and all; see `video_track`),
-/// as does HEVC without B-frames. HEVC with B-frames reorders, so its
-/// samples are all kept and only the edit hides the tail, as before.
+/// as do HEVC and H.264 without B-frames. With B-frames they reorder, so
+/// their samples are all kept and only the edit hides the tail, as before.
 ///
 /// The edit list is unchanged by this: the frame under the cut is kept,
 /// with its own duration, so the media still reaches the cut (by less than
@@ -607,6 +615,7 @@ fn stbl_box(b: &mut Boxes, t: &Track) {
             let (fourcc, label, config_box, config): (&[u8; 4], &[u8], &[u8; 4], &[u8]) = match entry {
                 VideoEntry::Hevc { hvcc } => (b"hvc1", b"Reverie HEVC", b"hvcC", hvcc),
                 VideoEntry::Av1 { av1c } => (b"av01", b"Reverie AV1", b"av1C", av1c),
+                VideoEntry::Avc { avcc } => (b"avc1", b"Reverie H.264", b"avcC", avcc),
             };
             b.begin(fourcc);
             b.zeros(6);

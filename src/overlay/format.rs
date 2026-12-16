@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::max_bitrate::pixel_rate;
+use crate::media::VideoCodec;
 use crate::rate_control::{BUSY_PIXEL_RATE, QualityOption, clip_bytes};
 
 /// "1:47", or "1:02:03" past an hour.
@@ -139,7 +140,8 @@ pub fn bytes(n: u64) -> String {
 /// Auto does, and that the figures are estimates away from where they were
 /// measured. `capture` is the resolution being captured; unknown, the
 /// figures (Auto's maximum too) are 1440p120's, and the text says so.
-/// Custom settings get no size estimate.
+/// Custom settings get no size estimate. The sizes are for the codec set
+/// (`QualityOption::busy_mbps`).
 pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String> {
     let custom = cfg.quality_option().is_none();
     let (pixels, at) = match capture {
@@ -147,6 +149,7 @@ pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String>
         None => (BUSY_PIXEL_RATE, " at 1440p 120 fps"),
     };
     let max_mbps = cfg.max_mbps_at(Some(pixels));
+    let codec = cfg.codec().unwrap_or(VideoCodec::Av1);
     let replay_secs = cfg.replay.seconds;
     let length = short_length(u64::from(replay_secs));
     let options = [
@@ -157,7 +160,7 @@ pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String>
     for (option, what) in options {
         lines.push(what.to_string());
         if !custom {
-            let mbps = option.busy_mbps(pixels, max_mbps);
+            let mbps = option.busy_mbps(pixels, max_mbps, codec);
             let size = |secs| bytes(clip_bytes(mbps, secs));
             let mut line = format!("In a busy game{at}: a 30 s clip is about {}", size(30));
             if replay_secs != 30 {
@@ -347,6 +350,22 @@ mod tests {
                 "At up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
             ]
         );
+    }
+
+    #[test]
+    fn quality_tooltip_sizes_follow_the_codec() {
+        let mut cfg = Config::default();
+        cfg.video.max_mbps = Some(300);
+        cfg.replay.seconds = 30;
+        let av1 = quality_tooltip(&cfg, Some((2560, 1440)));
+        cfg.video.codec = "hevc".into();
+        assert_eq!(quality_tooltip(&cfg, Some((2560, 1440))), av1, "HEVC spends about what AV1 does");
+        cfg.video.codec = "h264".into();
+        let h264 = quality_tooltip(&cfg, Some((2560, 1440)));
+        // High a fifth more than AV1's 185 Mbps; Ultra at the maximum.
+        assert_eq!(h264[1], format!("In a busy game: a 30 s clip is about {}.", bytes(clip_bytes(222.0, 30))));
+        assert_eq!(h264[3], format!("In a busy game: a 30 s clip is about {}.", bytes(clip_bytes(300.0, 30))));
+        assert_ne!(h264[1], av1[1]);
     }
 
     #[test]

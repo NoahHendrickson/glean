@@ -2,11 +2,14 @@
 //!
 //! The bitrate the user sets is a ceiling in every mode, not a target to
 //! overshoot. With `maxBitRate` and a one-second VBV buffer at that rate,
-//! a second of video stays close to the setting: on one RTX 5090 and one
-//! synthetic scene, at most 3% over with AV1 and 15% with HEVC, on a cut
-//! from a still picture to full-screen detail. That fits the replay
-//! buffer's 25% margin; a burst past it would only evict the oldest
-//! history early.
+//! a stretch of T seconds never takes more than T + 1 seconds at the
+//! ceiling. AV1 and HEVC stay well inside that: on one RTX 5090 and one
+//! synthetic scene, a cut from a still picture to full-screen detail, a
+//! single second was at most 3% over with AV1 and 15% with HEVC. H.264
+//! spends most of the buffer the still picture saved: one second up to 64% over,
+//! four at 21% (0.85 s beyond the ceiling in all). Over a replay of five
+//! seconds or more that still fits the replay buffer's 25% margin; a burst
+//! past it would only evict the oldest history early.
 
 use std::fmt;
 
@@ -103,7 +106,7 @@ mod tests {
     /// at 1440p120 with a 300 Mbps ceiling, and prints the Mbps of each
     /// (run with `--nocapture` to see the table).
     #[test]
-    #[ignore = "requires a Windows NVIDIA adapter with AV1 and HEVC, and ffmpeg"]
+    #[ignore = "requires a Windows NVIDIA adapter with AV1, HEVC and H.264, and ffmpeg"]
     fn hardware_rate_control_follows_the_scene() -> Result<()> {
         let (device, context) = crate::platform::video::create_device()?;
         let ceiling_mbps = 300;
@@ -133,27 +136,41 @@ mod tests {
             (VideoCodec::Hevc, quality(15), 4),
             (VideoCodec::Hevc, quality(20), 4),
             (VideoCodec::Hevc, quality(30), 4),
+            (VideoCodec::H264, RateControl::Flat, 4),
+            (VideoCodec::H264, peak, 16),
+            (VideoCodec::H264, quality(12), 4),
+            (VideoCodec::H264, quality(15), 4),
+            (VideoCodec::H264, quality(20), 4),
+            (VideoCodec::H264, quality(30), 4),
         ];
         let mut quality_hard: Vec<(VideoCodec, f64)> = Vec::new();
-        println!("codec | mode | hard s | easy Mbps | hard Mbps | last 4 s Mbps | worst second Mbps");
+        println!("codec | mode | hard s | easy Mbps | hard Mbps | last 4 s Mbps | worst second Mbps | most over the ceiling, s");
         for (codec, rate_control, hard_seconds) in modes {
             let run = encode_scenes(&device, &context, EncoderSettings { codec, rate_control, ..base.clone() }, hard_seconds)?;
             println!(
-                "{} | {rate_control} | {hard_seconds} | {:.1} | {:.1} | {:.1} | {:.1}",
+                "{} | {rate_control} | {hard_seconds} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2}",
                 codec.label(),
                 run.easy_mbps,
                 run.hard_mbps,
                 run.settled_mbps,
-                run.worst_second_mbps
+                run.worst_second_mbps,
+                run.worst_excess_s
             );
             let what = format!("{codec:?} {rate_control}");
             // What ran is what was asked for, not a silent fallback to flat.
             assert_eq!(run.applied, rate_control, "{what}");
             // The easy stretch costs far less than the hard one...
             assert!(run.easy_mbps * 5.0 < run.hard_mbps, "{what}: easy {:.1}, hard {:.1}", run.easy_mbps, run.hard_mbps);
-            // ...and no second goes past the ceiling by more than the replay
-            // buffer's 25% margin.
-            assert!(run.worst_second_mbps <= ceiling * 1.25, "{what}: a second at {:.1} Mbps", run.worst_second_mbps);
+            // ...and no stretch of the run takes more than the one-second
+            // VBV buffer allows: a second's worth beyond the ceiling.
+            assert!(run.worst_excess_s <= 1.02, "{what}: {:.2} s beyond the ceiling", run.worst_excess_s);
+            // AV1 and HEVC stay well inside that: no second goes past the
+            // ceiling by more than the replay buffer's 25% margin. H.264
+            // spends most of the buffer after an easy stretch (one second at up to
+            // 492 Mbps with a 300 Mbps ceiling, 4 s averaging 362).
+            if codec != VideoCodec::H264 {
+                assert!(run.worst_second_mbps <= ceiling * 1.25, "{what}: a second at {:.1} Mbps", run.worst_second_mbps);
+            }
             match rate_control {
                 // The hard stretch is hard enough to need the whole ceiling.
                 RateControl::Flat => assert!(run.hard_mbps >= ceiling * 0.9, "{what}: hard {:.1}", run.hard_mbps),
@@ -167,12 +184,70 @@ mod tests {
                 RateControl::Quality { .. } => quality_hard.push((codec, run.hard_mbps)),
             }
         }
-        // Per codec, finest level first: a coarser level never costs more,
-        // and the finest costs far more than the coarsest.
-        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+        // Per codec, finest level first: a coarser level never costs more
+        // (unless the finer one was already held at the ceiling, where
+        // both spend what the VBV buffer allows), and the finest costs far
+        // more than the coarsest.
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
             let hard: Vec<f64> = quality_hard.iter().filter(|q| q.0 == codec).map(|q| q.1).collect();
-            assert!(hard.windows(2).all(|pair| pair[1] <= pair[0] * 1.05), "{codec:?} {hard:?}");
+            let coarser_costs_less = |pair: &[f64]| pair[1] <= pair[0] * 1.05 || pair[0] >= ceiling * 0.95;
+            assert!(hard.windows(2).all(coarser_costs_less), "{codec:?} {hard:?}");
             assert!(hard[0] >= hard[hard.len() - 1] * 2.0, "{codec:?} {hard:?}");
+        }
+        Ok(())
+    }
+
+    /// Scores each codec's quality levels on a recorded scene, at 1440p120
+    /// with a 300 Mbps ceiling (Auto's there), and prints a table (run with
+    /// `--nocapture`): the measurement H.264's High and Ultra levels come
+    /// from. `REVERIE_QUALITY_SOURCE` names the recording (at least
+    /// 2560x1440 and 120 fps), `REVERIE_QUALITY_STARTS` the seconds where
+    /// each stretch starts (default 0): one second to settle, then two
+    /// scored. `REVERIE_QUALITY_RUNS` picks runs, e.g. "h26415,hevc16";
+    /// with `REVERIE_QUALITY_KEEP` set, the clips are kept.
+    #[test]
+    #[ignore = "requires a Windows NVIDIA adapter with AV1, HEVC and H.264, ffmpeg with libvmaf, and a recording"]
+    fn hardware_quality_levels_across_codecs() -> Result<()> {
+        use super::super::test_support::{Stretch, encode_source, score};
+        let source = std::path::PathBuf::from(std::env::var("REVERIE_QUALITY_SOURCE")?);
+        let starts: Vec<f64> = std::env::var("REVERIE_QUALITY_STARTS")
+            .unwrap_or_else(|_| "0".into())
+            .split(',')
+            .map(|s| s.trim().parse())
+            .collect::<Result<_, _>>()?;
+        let only: Option<Vec<String>> = std::env::var("REVERIE_QUALITY_RUNS").ok().map(|v| v.split(',').map(String::from).collect());
+        let (device, context) = crate::platform::video::create_device()?;
+        let (frames, warmup) = (360, 120);
+        let dir = std::env::temp_dir().join(format!("reverie-quality-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let base = EncoderSettings {
+            codec: VideoCodec::Av1,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 300_000_000,
+            rate_control: RateControl::Flat,
+            gop: 120,
+        };
+        let mut runs = vec![(VideoCodec::Av1, 20), (VideoCodec::Av1, 15), (VideoCodec::Hevc, 16), (VideoCodec::Hevc, 12)];
+        runs.extend((10..=17).map(|level| (VideoCodec::H264, level)));
+        println!("codec | level | start s | Mbps | VMAF | PSNR-Y dB | H.264 level");
+        for (codec, level) in runs {
+            if only.as_ref().is_some_and(|only| !only.contains(&format!("{}{level}", codec.config_name()))) {
+                continue;
+            }
+            for &start in &starts {
+                let out = dir.join(format!("{}-{level}-{start}.mp4", codec.config_name()));
+                let settings = EncoderSettings { codec, rate_control: RateControl::Quality { level }, ..base.clone() };
+                let stretch = Stretch { source: &source, start, frames, warmup };
+                let (mbps, h264_level) = encode_source(&device, &context, settings, &stretch, &out)?;
+                let (vmaf, psnr) = score(&out, &stretch)?;
+                println!("{} | {level} | {start} | {mbps:.1} | {vmaf:.2} | {psnr:.2} | {h264_level}", codec.label());
+            }
+        }
+        match std::env::var_os("REVERIE_QUALITY_KEEP") {
+            Some(_) => println!("clips kept in {}", dir.display()),
+            None => drop(std::fs::remove_dir_all(&dir)),
         }
         Ok(())
     }

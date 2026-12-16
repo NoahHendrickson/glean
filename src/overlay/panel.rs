@@ -178,7 +178,7 @@ pub enum Select {
     MaxBitrate,
     /// The frame rate.
     Fps,
-    /// AV1 or HEVC.
+    /// AV1, HEVC or H.264.
     Codec,
     /// SSD or Memory for the replay buffer.
     Storage,
@@ -194,11 +194,13 @@ pub enum Select {
 }
 
 /// The codec, replay buffer and audio layout choices, in list order. AV1
-/// by default; HEVC for players that can't open AV1. (A GPU without AV1
-/// encodes HEVC either way; the capture label says so.)
-const CODEC_CHOICES: [(VideoCodec, &str, &str); 2] = [
+/// by default; H.264 for players that can't open AV1. Windows plays HEVC
+/// only with a paid extension. (A GPU without AV1 encodes H.264 either
+/// way, or HEVC past H.264's size limit; the capture label says so.)
+const CODEC_CHOICES: [(VideoCodec, &str, &str); 3] = [
     (VideoCodec::Av1, "AV1", "smallest files"),
-    (VideoCodec::Hevc, "HEVC", "plays almost everywhere"),
+    (VideoCodec::Hevc, "HEVC", "Windows needs a paid add-on"),
+    (VideoCodec::H264, "H.264", "plays everywhere, largest files"),
 ];
 /// The quality options. Anything else (another level, or flat or peak set
 /// in reverie.toml) shows as `CUSTOM_QUALITY` and is left alone until one of
@@ -2420,6 +2422,9 @@ mod tests {
         assert_eq!(p.settings().video.codec, "hevc");
         assert_eq!(p.settings().codec().unwrap(), VideoCodec::Hevc);
         assert_eq!(p.select_label(Select::Codec), "HEVC");
+        p.activate(Id::Choice(Select::Codec, 2));
+        assert_eq!(p.settings().video.codec, "h264");
+        assert_eq!(p.select_label(Select::Codec), "H.264");
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings().codec().unwrap(), VideoCodec::Av1);
     }
@@ -2459,6 +2464,14 @@ mod tests {
         assert_eq!(p.settings().video.quality, Some(27));
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings(), &p.model.settings);
+        // High and Ultra stay High and Ultra on H.264, at its own levels.
+        for option in [QualityOption::High, QualityOption::Ultra] {
+            let level = option.level(VideoCodec::Av1);
+            let mut p = panel(Config::from_toml(&format!("[video]\nrate_control = \"quality\"\nquality = {level}\n")).unwrap());
+            p.activate(Id::Choice(Select::Codec, 2));
+            assert_eq!(p.settings().video.quality, Some(option.level(VideoCodec::H264)));
+            assert_eq!(p.settings().quality_option(), Some(option));
+        }
     }
 
     #[test]
