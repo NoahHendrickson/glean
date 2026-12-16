@@ -388,6 +388,13 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.relayout(t);
             click(p, t, Id::Select(Select::Quality));
         }),
+        // Each option's estimate follows the replay length.
+        ("settings-quality-open-long-replay", |p, t| {
+            p.model.settings.replay.seconds = 210;
+            p.tab = Tab::Settings;
+            p.relayout(t);
+            click(p, t, Id::Select(Select::Quality));
+        }),
         ("settings-device-scrolls", |p, t| {
             p.tab = Tab::Settings;
             p.relayout(t);

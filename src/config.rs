@@ -48,7 +48,7 @@ pub struct VideoConfig {
     #[serde(skip_serializing_if = "is_default_mode")]
     pub rate_control: String,
     /// The quality level for `rate_control = "quality"`: 1-63 for AV1,
-    /// 1-51 for HEVC, lower is finer. Settings offers two
+    /// 1-51 for HEVC, lower is finer. Settings offers three
     /// (`QualityOption`); unset means High.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<u32>,

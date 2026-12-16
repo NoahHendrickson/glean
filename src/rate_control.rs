@@ -92,15 +92,18 @@ impl Config {
     }
 }
 
-/// The quality options Settings offers. Each is an AV1 level; other codecs
-/// get the same option through `VideoCodec::rescale_quality`.
+/// The quality options Settings offers, coarsest first. Each is an AV1
+/// level; other codecs get the same option through
+/// `VideoCodec::rescale_quality`.
 ///
 /// Measured in Destiny at 1440p120 with a 300 Mbps maximum on an RTX 5090:
 /// High kept fights clean at 180-192 Mbps (finer than NVIDIA Instant Replay
 /// at the same bitrate); Ultra ran at the maximum for most of a fight, for
-/// the finest picture.
+/// the finest picture. Normal was never recorded live: its level was picked
+/// by re-encoding two of those Ultra clips (`NORMAL_BUSY_MBPS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityOption {
+    Normal,
     High,
     Ultra,
 }
@@ -110,6 +113,19 @@ pub enum QualityOption {
 /// one resolution, so only a guide (`QualityOption::busy_mbps`).
 pub const HIGH_BUSY_MBPS: f64 = 185.0;
 pub const ULTRA_BUSY_MBPS: f64 = 285.0;
+/// Normal's, not from a live recording: two of those Destiny Ultra clips
+/// (90 s each) were re-encoded offline on 16 December 2026 with ffmpeg's
+/// AV1 NVENC set up as Reverie sets it at 1440p120 (P3, no B-frames, VBR
+/// with a quality target, 300 Mbps maximum, spatial AQ), at levels 15 to
+/// 30. Level 20 came to 187-189 Mbps and 15 to 277-278, close to the live
+/// figures above; 25 came to 0.61-0.62 of 20's bitrate, so 185 x 0.62.
+/// Against the Ultra source its worst 5% of frames kept VMAF 98.3-98.8
+/// (PSNR-Y about 3 dB under level 20's); 27 saved another tenth of High's
+/// bits for 1 dB more, and 30 was clearly softer.
+pub const NORMAL_BUSY_MBPS: f64 = 115.0;
+/// Normal's AV1 level: about 40% smaller files than High in those clips,
+/// still clean in the fights (`NORMAL_BUSY_MBPS`).
+const NORMAL_AV1: u32 = 25;
 /// The pixel rate (width x height x fps) they were measured at.
 pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
 
@@ -133,13 +149,15 @@ pub fn clip_bytes(mbps: f64, seconds: u32) -> u64 {
 }
 
 impl QualityOption {
-    pub const ALL: [Self; 2] = [Self::High, Self::Ultra];
+    /// In the order Settings lists them.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::High, Self::Ultra];
     /// What an unset `video.quality` means.
     pub const DEFAULT: Self = Self::High;
 
     /// The `video.quality` level for `codec`.
     pub fn level(self, codec: VideoCodec) -> u32 {
         let av1 = match self {
+            Self::Normal => NORMAL_AV1,
             Self::High => 20,
             Self::Ultra => 15,
         };
@@ -150,9 +168,11 @@ impl QualityOption {
     /// `pixel_rate` (width x height x fps): the rate measured at 2560x1440,
     /// 120 fps, moved along the same curve as Auto's maximum
     /// (`PIXEL_RATE_EXPONENT`), capped at the maximum bitrate. The same for
-    /// HEVC: its matching level spent about the same bits.
+    /// HEVC: its matching level spent about the same bits (High and Ultra;
+    /// Normal's HEVC level hasn't been measured).
     pub fn busy_mbps(self, pixel_rate: u64, max_mbps: u32) -> f64 {
         let measured = match self {
+            Self::Normal => NORMAL_BUSY_MBPS,
             Self::High => HIGH_BUSY_MBPS,
             Self::Ultra => ULTRA_BUSY_MBPS,
         };
@@ -302,8 +322,11 @@ mod tests {
     fn quality_options_map_to_levels_for_each_codec() {
         let level = |option: QualityOption, codec| option.level(codec);
         assert_eq!(QualityOption::DEFAULT, QualityOption::High);
-        assert_eq!((level(QualityOption::High, VideoCodec::Av1), level(QualityOption::Ultra, VideoCodec::Av1)), (20, 15));
-        assert_eq!((level(QualityOption::High, VideoCodec::Hevc), level(QualityOption::Ultra, VideoCodec::Hevc)), (16, 12));
+        let levels = |codec| QualityOption::ALL.map(|option| level(option, codec));
+        // Normal, High, Ultra: the levels settings files have held since
+        // High and Ultra came stay theirs.
+        assert_eq!(levels(VideoCodec::Av1), [25, 20, 15]);
+        assert_eq!(levels(VideoCodec::Hevc), [20, 16, 12]);
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
             for option in QualityOption::ALL {
                 let rate = RateControl::Quality { level: option.level(codec) };
@@ -314,7 +337,7 @@ mod tests {
                 assert_eq!(codec.rescale_quality(option.level(codec), other), option.level(other));
             }
             // Anything else is no option ("Custom" in Settings).
-            for rate in [RateControl::Flat, RateControl::Peak { average_mbps: 150 }, RateControl::Quality { level: 25 }] {
+            for rate in [RateControl::Flat, RateControl::Peak { average_mbps: 150 }, RateControl::Quality { level: 30 }] {
                 assert_eq!(QualityOption::of(rate, codec), None, "{codec:?} {rate}");
             }
         }
@@ -331,24 +354,28 @@ mod tests {
 
     #[test]
     fn busy_rates_follow_the_auto_curve_and_stop_at_the_maximum() {
-        let (high, ultra) = (QualityOption::High, QualityOption::Ultra);
-        assert_eq!((high.busy_mbps(BUSY_PIXEL_RATE, 300), ultra.busy_mbps(BUSY_PIXEL_RATE, 300)), (185.0, 285.0));
+        let (normal, high, ultra) = (QualityOption::Normal, QualityOption::High, QualityOption::Ultra);
+        let busy = |max| QualityOption::ALL.map(|option| option.busy_mbps(BUSY_PIXEL_RATE, max));
+        assert_eq!(busy(300), [NORMAL_BUSY_MBPS, 185.0, 285.0]);
+        let [normal_mbps, high_mbps, _] = busy(300);
+        assert!(normal_mbps < 0.7 * high_mbps, "Normal is clearly smaller than High");
         // 1080p60 has 0.28 of 1440p120's pixel rate, and gets 0.39 of its
         // bits, as Auto's maximum does (116 of 300 Mbps before rounding).
         let p1080_60 = 1920 * 1080 * 60;
         let share = 0.28125_f64.powf(0.75);
         assert!((high.busy_mbps(p1080_60, 300) - 185.0 * share).abs() < 1e-9);
         assert!((ultra.busy_mbps(p1080_60, 300) - 285.0 * share).abs() < 1e-9);
+        assert!((normal.busy_mbps(p1080_60, 300) - NORMAL_BUSY_MBPS * share).abs() < 1e-9);
         assert!((71.0..72.0).contains(&high.busy_mbps(p1080_60, 300)));
         // Ultra stays under Auto's maximum at every pixel rate below 400.
         for fps in [30, 60, 120, 144, 240] {
             let rate = pixel_rate((1920, 1080), fps);
             assert!(ultra.busy_mbps(rate, 1000) < f64::from(auto_max_mbps(rate)) + 5.0, "{fps}");
         }
-        // 4K120 would want more than the maximum: both options stop there.
+        // 4K120 would want more than the maximum: High and Ultra stop there.
         assert_eq!(high.busy_mbps(3840 * 2160 * 120, 300), 300.0);
-        // A low maximum caps both at the same rate.
-        assert_eq!((high.busy_mbps(BUSY_PIXEL_RATE, 120), ultra.busy_mbps(BUSY_PIXEL_RATE, 120)), (120.0, 120.0));
+        // A low maximum caps every option at the same rate.
+        assert_eq!(busy(100), [100.0; 3]);
         assert_eq!(clip_bytes(185.0, 30), 693_750_000);
         assert_eq!(clip_bytes(300.0, 90), 3_375_000_000);
     }
