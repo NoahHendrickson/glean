@@ -37,7 +37,8 @@ NVENC AV1 (or HEVC), WASAPI audio, MP4 out. More in [README.md](README.md) (user
 ## Layout
 
 - `src/` outside `platform/` is the platform-free core, tested on any OS. `src/platform/` is Windows only
-  (`#[cfg(windows)]`): capture, NVENC, audio, tray, overlay, updater.
+  (`#[cfg(windows)]`): capture, NVENC, audio, tray, updater, and the overlay's window and drawing. The overlay
+  panel's model, layout and input are shared, in `src/overlay/`.
 - `src/platform/nvenc_sys.rs` is generated: don't edit it; run `scripts/gen-nvenc-bindings.sh`.
 - `site/` is the download page: merging a change under it to `main` publishes it at once.
 

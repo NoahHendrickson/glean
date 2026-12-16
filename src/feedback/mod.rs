@@ -13,7 +13,7 @@
 //! in. The form shows these exact values before anything is sent.
 //!
 //! The network call lives in `platform::feedback`; the form in
-//! `platform::overlay::feedback_form` and `feedback_input`.
+//! `overlay::feedback_form` and `feedback_input`.
 //!
 //! `report` builds what is sent, `send` follows a send from the button to
 //! its outcome, and `relay` reads the relay's answer and writes the log line.
