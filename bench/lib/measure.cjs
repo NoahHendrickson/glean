@@ -289,7 +289,7 @@ function readCsv(file) {
     });
 }
 
-const column = (rows, name) => rows.map(row => row[name]).filter(value => value !== null && value !== undefined && !Number.isNaN(value));
+const column = (rows, name) => rows.map(row => row[name]).filter(Number.isFinite);
 const average = (rows, name, digits = 2) => {
     const values = column(rows, name);
     return values.length ? round(mean(values), digits) : null;
@@ -314,6 +314,9 @@ function sourceRate(player, from, to) {
     };
 }
 
+// The nvidia-smi columns every GPU reading in the measured window needs.
+const GPU_REQUIRED = ['gpuPct', 'encoderPct', 'sessions', 'memoryMiB', 'powerW'];
+
 // What the PC spent between the run's `cost-begin` and `cost-end` events.
 function cost(runDir, player, recorderName) {
     const begin = player.events['cost-begin'];
@@ -332,24 +335,27 @@ function cost(runDir, player, recorderName) {
         gpuMemoryMiB: average(gpu, 'memoryMiB', 0),
         systemCpuPct: average(system, 'systemCpuPct'),
         availableMiB: average(system, 'availableMiB', 0),
-        samples: gpu.length,
         // How many readings of each kind fall in the window, and how many
         // were due (both are taken every 500 ms): a sampler that died early
         // would otherwise yield averages of a moment as if of the window.
-        systemSamples: system.length,
+        // A GPU reading counts only if it has every number the limits and
+        // the results use (nvidia-smi can answer with "[N/A]"), and a system
+        // reading only if it has the PC's CPU and memory.
+        samples: gpu.filter(row => GPU_REQUIRED.every(name => Number.isFinite(row[name]))).length,
+        systemSamples: system.filter(row => Number.isFinite(row.systemCpuPct) && Number.isFinite(row.availableMiB)).length,
         samplesDue: Math.floor((end.time - begin.time) / 0.5),
     };
     // A watched process's columns count only if it was readable for most of
     // the window (it may have exited, or a counter may have failed); each
     // column is judged on its own, so a missing CPU reading doesn't take
     // its memory or GPU readings with it.
-    const enough = (name, column) => system.filter(row => typeof row[`${name}${column}`] === 'number').length >= 0.8 * system.length;
+    const enough = (name, column) => system.length > 0 && system.filter(row => Number.isFinite(row[`${name}${column}`])).length >= 0.8 * system.length;
     const meanOf = (name, column, digits) => (enough(name, column) ? average(system, `${name}${column}`, digits) : null);
     // CPU cores a process used over the window, from its running total of
     // CPU seconds; null when that column was not readable for long enough.
     const cores = name => {
         if (!enough(name, 'CpuSec')) return null;
-        const rows = system.filter(row => typeof row[`${name}CpuSec`] === 'number');
+        const rows = system.filter(row => Number.isFinite(row[`${name}CpuSec`]));
         if (rows.length < 2) return null;
         const seconds = (rows[rows.length - 1].utcMs - rows[0].utcMs) / 1000;
         return seconds > 0 ? round((rows[rows.length - 1][`${name}CpuSec`] - rows[0][`${name}CpuSec`]) / seconds, 4) : null;

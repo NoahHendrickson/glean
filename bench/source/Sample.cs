@@ -25,6 +25,10 @@ static partial class Program
         public Process Process;
         public List<PerformanceCounter> Engines = new List<PerformanceCounter>();
         public List<string> EngineTypes = new List<string>();
+        public HashSet<string> EngineInstances = new HashSet<string>();
+        // Engine types with an instance that could not be opened on the last
+        // look: their cells are left empty until it can be.
+        public HashSet<string> FailingTypes = new HashSet<string>();
         public PerformanceCounter Cpu;
         public bool Gone;
     }
@@ -60,24 +64,33 @@ static partial class Program
 
     static long FileTime(Native.FILETIME t) { return ((long)t.High << 32) | t.Low; }
 
+    // Adds the process's GPU engine counters not yet watched. An engine is
+    // added only once its counter has been opened and read, so one that
+    // fails is simply tried again on a later look; and a look that finds
+    // only some engines (say 3D before the encoder is first used) doesn't
+    // stop later looks from finding the rest.
     static void FindEngines(Watched w)
     {
-        try
+        string[] instances;
+        try { instances = new PerformanceCounterCategory("GPU Engine").GetInstanceNames(); }
+        catch (Exception) { return; }
+        string prefix = "pid_" + w.Pid + "_";
+        w.FailingTypes.Clear();
+        foreach (string instance in instances)
         {
-            PerformanceCounterCategory category = new PerformanceCounterCategory("GPU Engine");
-            string prefix = "pid_" + w.Pid + "_";
-            foreach (string instance in category.GetInstanceNames())
+            if (!instance.StartsWith(prefix) || w.EngineInstances.Contains(instance)) continue;
+            int at = instance.IndexOf("engtype_");
+            if (at < 0) continue;
+            try
             {
-                if (!instance.StartsWith(prefix)) continue;
-                int at = instance.IndexOf("engtype_");
-                if (at < 0) continue;
                 PerformanceCounter counter = new PerformanceCounter("GPU Engine", "Utilization Percentage", instance, true);
                 counter.NextValue();
                 w.Engines.Add(counter);
                 w.EngineTypes.Add(instance.Substring(at + 8));
+                w.EngineInstances.Add(instance);
             }
+            catch (Exception) { w.FailingTypes.Add(instance.Substring(at + 8)); }
         }
-        catch (Exception) { }
     }
 
     static int Sample(Dictionary<string, List<string>> options)
@@ -95,8 +108,12 @@ static partial class Program
                 Watched w = new Watched();
                 w.Name = parts[0];
                 w.Pid = int.Parse(parts[1], Inv);
-                try { w.Process = Process.GetProcessById(w.Pid); } catch (ArgumentException) { throw new BenchError("No process " + w.Pid); }
-                FindEngines(w);
+                // A process that has already exited (Instant Replay's may, in
+                // the seconds after it was found) leaves its cells empty; the
+                // system's columns and the other processes are still sampled.
+                try { w.Process = Process.GetProcessById(w.Pid); }
+                catch (ArgumentException) { w.Gone = true; Console.Error.WriteLine("sample: process " + w.Pid + " (" + w.Name + ") has exited; its columns are left empty"); }
+                if (!w.Gone) FindEngines(w);
                 watched.Add(w);
             }
         }
@@ -134,11 +151,11 @@ static partial class Program
                     if (w.Gone || Exited(w)) { w.Gone = true; row.Append(",,,,,,"); continue; }
                     w.Process.Refresh();
                     // Engines appear once the process first uses them.
-                    if (w.Engines.Count == 0 && tick % 5 == 1) FindEngines(w);
+                    if (tick % 5 == 1) FindEngines(w);
                     // An engine type whose counter could not be read is left
                     // empty, not written as zero.
                     double threeD = 0, encode = 0, copyEngine = 0;
-                    bool threeDFailed = false, encodeFailed = false, copyFailed = false;
+                    bool threeDFailed = w.FailingTypes.Contains("3D"), encodeFailed = w.FailingTypes.Contains("VideoEncode"), copyFailed = w.FailingTypes.Contains("Copy");
                     for (int i = 0; i < w.Engines.Count; i++)
                     {
                         string type = w.EngineTypes[i];

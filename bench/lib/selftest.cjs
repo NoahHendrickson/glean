@@ -336,8 +336,8 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     // 7b. Resource samples with holes. A process whose CPU time couldn't be
     // read keeps its memory and GPU readings; a sampler that stopped early
     // makes the run unusable rather than reporting a moment as the window.
-    const rewrite = (dir, edit) => {
-        const file = path.join(dir, 'samples.csv');
+    const rewrite = (dir, edit, name = 'samples.csv') => {
+        const file = path.join(dir, name);
         const [header, ...rows] = fs.readFileSync(file, 'utf8').trim().split('\n');
         fs.writeFileSync(file, [header, ...edit(rows)].join('\n') + '\n');
         return dir;
@@ -354,6 +354,14 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     const short = rewrite(fakeRun(path.join(workDir, 'short'), { seconds, events, clips: {} }), rows => rows.slice(2, 3));
     const cut = await analyze.analyzeRun(short, sceneData);
     assert.ok(cut.problems.some(problem => /system readings/.test(problem)), `a sampler that stopped early: ${cut.problems}`);
+    // nvidia-smi rows that came back "[N/A]" are written with empty cells,
+    // and don't count as readings.
+    const blank = rewrite(fakeRun(path.join(workDir, 'gpu-blank'), { seconds, events, clips: {} }), rows => rows.map(row => {
+        const cells = row.split(',');
+        return [cells[0], ...cells.slice(1).map(() => '')].join(',');
+    }), 'nvidia.csv');
+    const unread = await analyze.analyzeRun(blank, sceneData);
+    assert.ok(unread.problems.some(problem => /GPU readings/.test(problem)), `GPU rows without numbers: ${unread.problems}`);
     // Instant Replay's process rows are optional in a comparison; Reverie's are not.
     const withProcess = { 'test.cost.recorderCpuCores': 0.05, 'test.cost.gpuPctOverOff': 5 };
     const withoutProcess = { 'test.cost.gpuPctOverOff': 5 };

@@ -75,8 +75,11 @@ async function analyzeRun(runDir, sceneData) {
     details.cost = spent;
     // Too few readings in the window (a sampler that stopped early) would
     // pass the moment they cover off as the whole window.
+    // A window under a second (a source that stalled between its marks) has
+    // too few readings to judge at all.
+    if (spent.samplesDue !== undefined && spent.samplesDue < 2) problems.push(`the measured window was under a second (${spent.samplesDue} readings were due)`);
     for (const [kind, count] of [['GPU', spent.samples], ['system', spent.systemSamples]]) {
-        if (spent.samplesDue && !(count >= 0.8 * spent.samplesDue)) problems.push(`only ${count} of ${spent.samplesDue} ${kind} readings were taken in the measured window`);
+        if (spent.samplesDue && !(count >= 0.8 * spent.samplesDue)) problems.push(`only ${count} complete ${kind} readings of ${spent.samplesDue} due were taken in the measured window`);
     }
     if (run.mode === 'off') {
         put('off', spent);
