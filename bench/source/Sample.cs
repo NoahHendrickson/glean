@@ -29,6 +29,10 @@ static partial class Program
         // Engine types with an instance that could not be opened on the last
         // look: their cells are left empty until it can be.
         public HashSet<string> FailingTypes = new HashSet<string>();
+        // Engine types with a counter added in this reading: its first value
+        // would cover only the moment since it was opened, not the interval,
+        // so their cells are left empty until the next reading.
+        public HashSet<string> FreshTypes = new HashSet<string>();
         public PerformanceCounter Cpu;
         public bool Gone;
     }
@@ -104,6 +108,7 @@ static partial class Program
                 w.Engines.Add(counter);
                 w.EngineTypes.Add(instance.Substring(at + 8));
                 w.EngineInstances.Add(instance);
+                w.FreshTypes.Add(instance.Substring(at + 8));
             }
             catch (Exception) { w.FailingTypes.Add(instance.Substring(at + 8)); }
         }
@@ -170,11 +175,14 @@ static partial class Program
                     // system's columns and the other processes go on.
                     if (w.Gone || Exited(w)) { w.Gone = true; row.Append(",,,,,,"); continue; }
                     w.Process.Refresh();
+                    w.FreshTypes.Clear();
                     FindEngines(w, listing);
                     // An engine type whose counter could not be read is left
                     // empty, not written as zero.
                     double threeD = 0, encode = 0, copyEngine = 0;
-                    bool threeDFailed = w.FailingTypes.Contains("3D"), encodeFailed = w.FailingTypes.Contains("VideoEncode"), copyFailed = w.FailingTypes.Contains("Copy");
+                    bool threeDFailed = w.FailingTypes.Contains("3D") || w.FreshTypes.Contains("3D");
+                    bool encodeFailed = w.FailingTypes.Contains("VideoEncode") || w.FreshTypes.Contains("VideoEncode");
+                    bool copyFailed = w.FailingTypes.Contains("Copy") || w.FreshTypes.Contains("Copy");
                     for (int i = 0; i < w.Engines.Count; i++)
                     {
                         string type = w.EngineTypes[i];
