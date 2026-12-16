@@ -7,13 +7,16 @@
 //! Synchronous mode: read completed P3 submissions five ticks later. With
 //! B-frames, read and retire the whole group together in decode order.
 //!
-//! AV1 (the default) or HEVC. AV1 output is low-overhead OBUs, regrouped
+//! AV1 (the default), H.264 or HEVC. AV1 output is low-overhead OBUs, regrouped
 //! into temporal units (see `mux::av1::TemporalUnits`): with B-frames NVENC
 //! codes the next P frame as a hidden ALTREF and shows it later with
 //! `show_existing_frame`, and a temporal unit (one shown frame) is what MP4
 //! stores as a sample. Temporal units come out in presentation order, so
 //! each gets the next input timestamp in submission order: pts is
 //! monotonic, decode time equals presentation time, and no `ctts` is needed.
+//! H.264 and HEVC come out one access unit per buffer, in decode order, each
+//! stamped with its own input timestamp; with B-frames the MP4 writer turns
+//! that into composition offsets.
 //!
 //! Every packet leaves here as a finished MP4 sample (`SampleConverter`),
 //! converted straight from the locked output buffer, so the replay buffer
@@ -65,6 +68,8 @@ const CODEC_AV1: GUID = guid(0x0a352289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15
 const AV1_PROFILE_MAIN: GUID = guid(0x5f2a39f5, 0xf14e, 0x4f95, [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97]);
 const CODEC_HEVC: GUID = guid(0x790cdc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]);
 const HEVC_PROFILE_MAIN: GUID = guid(0xb514c39a, 0xb55b, 0x40fa, [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec]);
+const CODEC_H264: GUID = guid(0x6bc82762, 0x4e63, 0x4ca4, [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf]);
+const H264_PROFILE_HIGH: GUID = guid(0xe7cbc309, 0x4f7a, 0x4b89, [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10]);
 const PRESET_P3: GUID = guid(0x36850110, 0x3a07, 0x441f, [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6]);
 const PRESET_P4: GUID = guid(0x90a7b826, 0xdf06, 0x4862, [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]);
 const PRESET_P5: GUID = guid(0x21c6e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]);
@@ -82,8 +87,8 @@ fn same_guid(a: &GUID, b: &GUID) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct EncoderSettings {
-    /// The codec asked for. AV1 falls back to HEVC on GPUs without AV1
-    /// encode; `Encoder::codec` says which one is in use.
+    /// The codec asked for. The encoder may use another one
+    /// (`fallbacks`); `Encoder::codec` says which one is in use.
     pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
@@ -313,18 +318,66 @@ macro_rules! call {
     }};
 }
 
-impl Encoder {
-    /// Retry rejected P3 initialization with P5 before falling back from AV1 to HEVC.
-    pub fn new(device: &ID3D11Device, settings: EncoderSettings) -> Result<Self> {
-        let enc = Self::open(device, settings.clone())?;
-        match enc.start(device) {
-            Err(error) if settings.codec == VideoCodec::Av1 => {
-                log::warn!("AV1 encoder failed to start ({error:#}); using HEVC instead");
-                let rate_control = settings.rate_control.for_hevc_fallback();
-                Self::open(device, EncoderSettings { codec: VideoCodec::Hevc, rate_control, ..settings })?.start(device)
-            }
-            result => result,
+/// The codecs to try, in order, when `asked` is set. A GPU without AV1
+/// encode (NVIDIA before the RTX 40 series) records H.264, which plays in
+/// Windows and Discord with nothing to install, where HEVC needs a paid
+/// extension. H.264 encoders stop at a smaller picture than HEVC's (4096
+/// wide on recent NVIDIA cards, as the encoder reports), so a capture
+/// bigger than that, and anything else H.264 can't start with, gets HEVC.
+/// HEVC asked for is HEVC only, as before.
+fn fallbacks(asked: VideoCodec) -> &'static [VideoCodec] {
+    match asked {
+        VideoCodec::Av1 => &[VideoCodec::Av1, VideoCodec::H264, VideoCodec::Hevc],
+        VideoCodec::H264 => &[VideoCodec::H264, VideoCodec::Hevc],
+        VideoCodec::Hevc => &[VideoCodec::Hevc],
+    }
+}
+
+/// The first encoder `start` gives for the codecs `fallbacks(asked)`
+/// lists, in order, each refusal logged; else the last refusal.
+fn first_to_start<T>(asked: VideoCodec, mut start: impl FnMut(VideoCodec) -> Result<T>) -> Result<T> {
+    let mut refused: Option<(VideoCodec, anyhow::Error)> = None;
+    for &codec in fallbacks(asked) {
+        if let Some((failed, error)) = &refused {
+            log::warn!("{} encoder failed to start ({error:#}); trying {} instead", failed.label(), codec.label());
         }
+        match start(codec) {
+            Ok(started) => return Ok(started),
+            Err(error) => refused = Some((codec, error)),
+        }
+    }
+    Err(refused.expect("fallbacks lists the codec asked for").1)
+}
+
+/// Whether a `width` x `height` picture is within what the encoder says it
+/// takes (`NV_ENC_CAPS_WIDTH_MAX` and `_HEIGHT_MAX`); an error naming both
+/// if not. A limit the driver doesn't give (0 or less) is left to
+/// `nvEncInitializeEncoder` to judge, as before the check.
+fn check_size(codec: VideoCodec, (width, height): (u32, u32), (max_width, max_height): (i32, i32)) -> Result<()> {
+    let fits = |size: u32, max: i32| max <= 0 || size <= max as u32;
+    let limit = match (max_width > 0, max_height > 0) {
+        (true, true) => format!("up to {max_width}x{max_height}"),
+        (true, false) => format!("up to {max_width} wide"),
+        _ => format!("up to {max_height} tall"),
+    };
+    if fits(width, max_width) && fits(height, max_height) {
+        Ok(())
+    } else {
+        bail!("the capture is {width}x{height}; this GPU encodes {} {limit}", codec.label())
+    }
+}
+
+impl Encoder {
+    /// Starts the codec asked for, or the next of its `fallbacks` that
+    /// starts. Within a codec, rejected P3 initialization is retried with
+    /// P5 first (`Tuning::fallback`). A quality level moves to the scale of
+    /// the codec that runs.
+    pub fn new(device: &ID3D11Device, settings: EncoderSettings) -> Result<Self> {
+        let asked = settings.codec;
+        first_to_start(asked, |codec| {
+            let rate_control = settings.rate_control.for_codec(asked, codec);
+            Self::open(device, EncoderSettings { codec, rate_control, ..settings.clone() })?.start(device)
+        })
     }
 
     fn open(device: &ID3D11Device, settings: EncoderSettings) -> Result<Self> {
@@ -332,7 +385,7 @@ impl Encoder {
         let codec_guid = match codec {
             VideoCodec::Av1 => CODEC_AV1,
             VideoCodec::Hevc => CODEC_HEVC,
-            VideoCodec::H264 => bail!("H.264 encoding is not supported"),
+            VideoCodec::H264 => CODEC_H264,
         };
         let api = load_api()?;
         let mut enc = Encoder {
@@ -367,6 +420,8 @@ impl Encoder {
         if !self.supports(&self.codec_guid)? {
             bail!("this GPU or driver can't encode {}", self.codec().label());
         }
+        let max_size = (self.cap(NV_ENC_CAPS_WIDTH_MAX).unwrap_or(0), self.cap(NV_ENC_CAPS_HEIGHT_MAX).unwrap_or(0));
+        check_size(self.codec(), (self.settings.width, self.settings.height), max_size)?;
         let max_b = self.cap(NV_ENC_CAPS_NUM_MAX_BFRAMES).unwrap_or(0).max(0) as u32;
         let b_ref_middle =
             max_b > 0 && self.cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE)? & NV_ENC_BFRAME_REF_MODE_MIDDLE != 0;
@@ -447,17 +502,18 @@ impl Encoder {
         cfg.version = CONFIG_VER;
         cfg.profileGUID = match self.codec() {
             VideoCodec::Av1 => AV1_PROFILE_MAIN,
-            _ => HEVC_PROFILE_MAIN,
+            VideoCodec::Hevc => HEVC_PROFILE_MAIN,
+            VideoCodec::H264 => H264_PROFILE_HIGH,
         };
         cfg.gopLength = settings.gop;
         cfg.frameIntervalP = b_frames as i32 + 1;
 
         rate.apply(&mut cfg.rcParams);
 
-        if self.codec() == VideoCodec::Av1 {
-            unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle) };
-        } else {
-            unsafe { configure_hevc(&mut cfg.encodeCodecConfig.hevcConfig, settings, b_ref_middle) };
+        match self.codec() {
+            VideoCodec::Av1 => unsafe { configure_av1(&mut cfg.encodeCodecConfig.av1Config, settings, b_ref_middle) },
+            VideoCodec::Hevc => unsafe { configure_hevc(&mut cfg.encodeCodecConfig.hevcConfig, settings, b_ref_middle) },
+            VideoCodec::H264 => unsafe { configure_h264(&mut cfg.encodeCodecConfig.h264Config, settings, b_ref_middle) },
         }
 
         let mut init = NV_ENC_INITIALIZE_PARAMS {
@@ -502,13 +558,14 @@ impl Encoder {
         Ok(value)
     }
 
-    /// The codec actually in use (AV1 may have fallen back to HEVC).
+    /// The codec actually in use (one of the asked codec's `fallbacks`).
     pub fn codec(&self) -> VideoCodec {
         self.settings.codec
     }
 
     /// The rate control in use: the one asked for, or flat if NVENC refused
-    /// it (an AV1 quality level is on HEVC's scale after a fallback).
+    /// it (a quality level is on the scale of the codec in use after a
+    /// fallback).
     pub fn rate_control(&self) -> RateControl {
         self.settings.rate_control
     }
@@ -803,6 +860,29 @@ unsafe fn configure_hevc(hevc: &mut NV_ENC_CONFIG_HEVC, settings: &EncoderSettin
         hevc.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_MIDDLE;
     }
     let vui = &mut hevc.hevcVUIParameters;
+    vui.videoSignalTypePresentFlag = 1;
+    vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+    vui.videoFullRangeFlag = 0;
+    vui.colourDescriptionPresentFlag = 1;
+    vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+}
+
+/// H.264: High profile, 8-bit 4:2:0 (what H.264 players commonly decode), an
+/// IDR with SPS/PPS every GOP, BT.709 limited range. The level stays at
+/// the preset's automatic choice, which follows the size, frame rate and
+/// bitrate (5.2 at 1440p120 with a 300 Mbps maximum on an RTX 5090).
+unsafe fn configure_h264(h264: &mut NV_ENC_CONFIG_H264, settings: &EncoderSettings, b_ref_middle: bool) {
+    h264.idrPeriod = settings.gop;
+    h264.set_repeatSPSPPS(1); // every IDR carries SPS/PPS, so any clip is self-contained
+    h264.chromaFormatIDC = 1;
+    h264.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+    h264.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+    if b_ref_middle {
+        h264.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_MIDDLE;
+    }
+    let vui = &mut h264.h264VUIParameters;
     vui.videoSignalTypePresentFlag = 1;
     vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
     vui.videoFullRangeFlag = 0;
