@@ -318,9 +318,16 @@ function newestClip(folder, since) {
 // NVIDIA Instant Replay, switched on for the run through the NVIDIA app's
 // agent. It takes no tray commands, so the runner tells it when to save,
 // and its clip is fetched from the folder the NVIDIA app saves to.
+//
+// Its work is done by whichever NVIDIA process opens the encoder session
+// (a SYSTEM-owned nvcontainer.exe on the NVIDIA app of December 2026), so
+// that process is found once it is encoding and sampled as the recorder.
+// Its overlay and the compositor do part of the work too: compare the
+// system-wide numbers between recorders, not this process's alone.
 function instantReplay(ctx, options) {
     let saving = null;
     let savedAt = null;
+    let pid = null;
     return {
         kind: 'nvidia',
         name: 'nvidia',
@@ -328,11 +335,41 @@ function instantReplay(ctx, options) {
         settleMs: 5000,
         commands: {},
         version: 'Instant Replay',
-        pid: null,
+        process: null,
+        get pid() { return pid; },
 
-        async start() {
+        async start(runDir, say) {
             await nvidia.setInstantReplay(true);
             await waitFor(() => nvidia.encoderSessions(ctx.gpuIndex) === 1, 20, 'Instant Replay to start encoding');
+            // The process counts once it alone has held the encoder across two
+            // looks a second apart, and is one of NVIDIA's: its first moments
+            // may be handed between containers.
+            let found = null;
+            for (let attempt = 0; attempt < 5 && !found; attempt++) {
+                await sleep(1000);
+                const first = await nvidia.encoderProcesses(ctx.gpuIndex);
+                await sleep(1000);
+                const second = await nvidia.encoderProcesses(ctx.gpuIndex);
+                if (first.length === 1 && second.length === 1 && first[0].pid === second[0].pid && /^(nvcontainer|nvidia)/i.test(first[0].name || '')) found = first[0];
+            }
+            if (found) {
+                pid = found.pid;
+                this.process = { pid, name: found.name };
+                say(`recorder: NVIDIA Instant Replay, encoding in ${found.name} (process ${pid})`);
+            } else {
+                say('recorder: NVIDIA Instant Replay; the process that encodes could not be told for certain, so it is not sampled on its own');
+            }
+        },
+
+        // Called when the scene has ended: if another process holds the
+        // encoder now, the process sampled was not the one doing the work
+        // for the whole run, and its rows are dropped from the result.
+        async confirm() {
+            if (pid === null) return;
+            const holders = await nvidia.encoderProcesses(ctx.gpuIndex);
+            if (holders.length !== 1 || holders[0].pid !== pid) {
+                this.process.changed = holders.length ? nvidia.describeProcesses(holders) : 'no process';
+            }
         },
 
         saveDue() {

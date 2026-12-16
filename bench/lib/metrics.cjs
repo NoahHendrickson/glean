@@ -107,6 +107,16 @@ const METRICS = {
     'cost.recorderGpuEncodePct': { unit: '%', better: 'lower', floor: 1.5, label: 'Recorder GPU encode engine' },
     'cost.recorderGpuCopyPct': { unit: '%', better: null, label: 'Recorder GPU copy engine' },
     'cost.systemCpuPct': { unit: '%', better: null, label: 'System CPU' },
+    // Added after the 0.5.2 comparison with NVIDIA; absent from older runs
+    // and baselines. dwm is the desktop compositor, sampled in every run.
+    'cost.gpuMemoryMiB': { unit: 'MiB', better: null, optional: true, label: 'GPU memory in use (whole card)' },
+    'cost.gpuMemoryMiBOverOff': { unit: 'MiB', better: 'lower', floor: 64, optional: true, label: 'GPU memory over recording off' },
+    'cost.availableMiB': { unit: 'MiB', better: null, optional: true, label: 'RAM available to programs' },
+    'cost.availableMiBDropOverOff': { unit: 'MiB', better: 'lower', floor: 64, optional: true, label: 'RAM available to programs: drop from recording off' },
+    'cost.dwmCpuCores': { unit: 'cores', better: null, optional: true, label: 'Compositor (dwm) CPU' },
+    'cost.dwmCpuCoresOverOff': { unit: 'cores', better: 'lower', floor: 0.02, optional: true, label: 'Compositor (dwm) CPU over recording off' },
+    'cost.dwmGpu3dPct': { unit: '%', better: null, optional: true, label: 'Compositor (dwm) GPU 3D engine' },
+    'cost.dwmGpu3dPctOverOff': { unit: 'pp', better: 'lower', floor: 1.0, optional: true, label: 'Compositor (dwm) GPU 3D engine over recording off' },
     'cost.systemCpuPctOverOff': { unit: 'pp', better: 'lower', floor: 1.0, label: 'System CPU over recording off' },
     'cost.sourceFps': { unit: 'fps', better: 'higher', floor: 1.0, label: 'Workload FPS' },
     'cost.sourceLow1Fps': { unit: 'fps', better: 'higher', floor: 2.0, label: 'Workload 1% low' },
@@ -123,6 +133,12 @@ const METRICS = {
     'off.sourceFps': { unit: 'fps', better: null, label: 'Recording off: workload FPS' },
     'off.sourceLow1Fps': { unit: 'fps', better: null, label: 'Recording off: workload 1% low' },
     'off.sourceP99Ms': { unit: 'ms', better: null, label: 'Recording off: frame time, 99th percentile' },
+    'off.sourceLateFrames': { unit: 'frames', better: null, optional: true, label: 'Recording off: frames over 1.5x the usual time' },
+    'off.encoderPct': { unit: '%', better: null, optional: true, label: 'Recording off: NVENC use' },
+    'off.gpuMemoryMiB': { unit: 'MiB', better: null, optional: true, label: 'Recording off: GPU memory in use' },
+    'off.availableMiB': { unit: 'MiB', better: null, optional: true, label: 'Recording off: RAM available to programs' },
+    'off.dwmCpuCores': { unit: 'cores', better: null, optional: true, label: 'Recording off: compositor (dwm) CPU' },
+    'off.dwmGpu3dPct': { unit: '%', better: null, optional: true, label: 'Recording off: compositor (dwm) GPU 3D engine' },
 
     // The recorder's own account, from its log. Reverie logs its counters once
     // a minute, so a pass, which is shorter, has only the last two: a

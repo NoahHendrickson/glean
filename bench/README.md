@@ -106,7 +106,7 @@ Every metric is named `<scenario>.<group>.<name>`, for example
 | `sync` | The clicks in the saved sound against the frames they were played with | Sound-to-picture delay (mean, spread, at the last click, drift). Positive means the sound is late. |
 | `replay` | The saved replay as a file | Decodes without errors, length, how much of the newest footage is missing at the end, sound end against picture end. |
 | `recording` | A recording started and stopped at known frames | Decodes, first frame after the start command, footage missing before the stop command, length error, delay, unique frames. |
-| `cost` | 20 s with only the replay buffer running | GPU use and power over recording off, NVENC use, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, the source's own frame rate, 1% low and late frames against recording off, the seconds in which the source missed its rate, and how many encoder sessions were open. |
+| `cost` | 20 s with only the replay buffer running | GPU use, power and video memory over recording off, NVENC use, system CPU and the RAM left to programs against recording off, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, the desktop compositor's CPU and 3D engine against recording off, the source's own frame rate, 1% low and late frames against recording off, the seconds in which the source missed its rate, and how many encoder sessions were open. |
 | `health` | Reverie's own log | Errors and warnings (a pipeline restart is an error, a lost audio capture a warning). Reverie's own counters (tick skips, late ticks) are written once a minute, so they appear only in a log that covers a minute or more, which a pass does not. |
 | `off` | The run with nothing recording | For reference; never judged. |
 
@@ -343,6 +343,19 @@ recordings are not exercised, and its clip is taken from your Videos
 folder into the result folder (`--nvidia-folder` if yours is elsewhere).
 Compare the two `report.md` files side by side; a baseline is per recorder.
 
+Instant Replay's work is done by NVIDIA's own processes, not one the
+benchmark starts. Once it is encoding, the NVIDIA process that alone holds
+its encoder session across two looks a second apart (an `nvcontainer.exe` that runs as SYSTEM, on the NVIDIA app of
+December 2026) is sampled as the recorder, so the recorder rows have
+numbers for NVIDIA too; `run.json` names the process. If another process
+holds the encoder when the scene ends, those rows are left out of the
+result, and a comparison with an NVIDIA baseline doesn't require them. Windows doesn't let
+an ordinary account open a SYSTEM process, so its CPU time is read from the
+"Process V2" performance counters instead. The overlay and the desktop
+compositor do part of the work for both recorders (the compositor, `dwm`,
+is sampled in every run, and reported against recording off), so compare
+the system-wide rows between recorders, not the recorder rows alone.
+
 The NVIDIA app's overlay has to be on (Settings > Features in the NVIDIA
 app); the run stops before it changes anything if it is not. With the
 overlay on, the NVIDIA app shows a "Press Alt+P" notice over the top right
@@ -370,11 +383,13 @@ trusted. Kept clips have the microphone on their second sound track.
 
 ## Limits worth knowing
 
-- Live runs so far are the standard suite, with glean 0.4.3, 0.4.5 and
-  builds of main after it. Three things are written and checked only
-  offline: `--suite pace120`, `--recorder
-  nvidia`, and `--set` against a build that has rate-control settings.
-  Expect the first run of each to need a look.
+- Live runs so far are the standard suite, with glean 0.4.3, 0.4.5,
+  builds of main after it and Reverie 0.5.2; `--recorder nvidia`, including
+  its process sampling, against the NVIDIA app of December 2026; and
+  `--set` with rate-control and sound settings (`video.rate_control=peak`,
+  `audio.clip_tracks=one`) on 0.5.2. `--suite pace120` has also run live.
+  Something not in this list is checked only offline: expect its first run
+  to need a look.
 - **The baseline was taken before the rename** and names its recorder
   `glean`, which the comparison reads as `reverie`. The scene still says
   "GLEAN BENCH": it is pinned by its hash, and a new picture would not
