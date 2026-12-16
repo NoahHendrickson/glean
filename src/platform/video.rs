@@ -560,7 +560,11 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
                 // No room for it (graphics memory): go on with the capture
                 // there is, which is sized for copies.
                 Err(e) if kept > 0 => sink.stop_lending(&e),
-                Err(e) => return Err(e),
+                // A pool too large for copies still works.
+                Err(e) => {
+                    log::warn!("keeping the larger capture pool ({e:#})");
+                    capture.settle_for(kept);
+                }
             }
             thrift = Thrift::new(fps);
             recovery.reset();

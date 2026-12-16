@@ -24,7 +24,8 @@ impl Still {
     /// a late frame. An old request must finish before another can start.
     pub fn record(&mut self, drain: Drain, busy: bool) -> bool {
         if drain.frames > 0 {
-            let behind = drain.one_buffer || drain.encoded != drain.newest;
+            // Going by the oldest, two with no time from Windows count too.
+            let behind = drain.one_buffer || (drain.frames > 1 && drain.encoded == drain.oldest);
             *self = if behind { Self::Behind } else { Self::Idle };
         } else {
             match self {
@@ -60,11 +61,12 @@ mod tests {
     /// Found two and encoded the first, then the newest.
     const FIRST: Drain = Drain { frames: 2, oldest: Some(1), newest: Some(2), encoded: Some(1), ..Drain::NONE };
     const NEWEST: Drain = Drain { encoded: Some(2), ..FIRST };
+    const UNTIMED: Drain = Drain { frames: 2, ..Drain::NONE };
 
     #[test]
     fn asks_once_after_two_empty_ticks_and_only_if_a_picture_may_be_missing() {
-        for last in [Drain::NONE, BOTH, NEWEST, ONE, FIRST] {
-            let missing = last == ONE || last == FIRST;
+        for last in [Drain::NONE, BOTH, NEWEST, ONE, FIRST, UNTIMED] {
+            let missing = [ONE, FIRST, UNTIMED].contains(&last);
             let mut still = Still::default();
             assert!(!still.record(last, false));
             assert!(!still.record(Drain::NONE, false));

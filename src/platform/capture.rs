@@ -206,6 +206,11 @@ impl Capture {
         self.kept
     }
 
+    /// Goes on with the pool there is, which has room for more than `kept`.
+    pub fn settle_for(&mut self, kept: usize) {
+        self.kept = kept;
+    }
+
     /// What to leave free until the next read (`crate::thrift`). For one
     /// buffer, a frame is held back: the next read's second, if this one's
     /// wasn't.
