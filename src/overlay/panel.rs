@@ -854,6 +854,9 @@ impl Panel {
                     let source = self.quality_source.unwrap_or_else(|| QualitySource::of(&self.model.settings));
                     let quality = match source {
                         QualitySource { option: Some(option), level, .. } => level.map(|_| option.level(codec)),
+                        // Back to its own codec exactly, even a level past the
+                        // scale that flat mode leaves unused.
+                        QualitySource { codec: Some(from), level: Some(level), .. } if from == codec => Some(level),
                         QualitySource { codec: Some(from), level: Some(level), .. } => Some(from.rescale_quality(level, codec)),
                         QualitySource { .. } => self.settings().video.quality,
                     };
@@ -2494,6 +2497,14 @@ mod tests {
         let mut p = panel(Config::from_toml("[video]\nrate_control = \"flat\"\nquality = 33\n").unwrap());
         p.activate(Id::Choice(Select::Codec, 0));
         assert_eq!(p.settings().video.quality, Some(33));
+        // An inactive level past the scale, which flat mode accepts,
+        // comes back as it was too.
+        let mut p = panel(Config::from_toml("[video]\nrate_control = \"flat\"\nquality = 99\n").unwrap());
+        p.activate(Id::Choice(Select::Codec, 2));
+        p.activate(Id::Choice(Select::Codec, 0));
+        assert_eq!(p.settings(), &p.model.settings);
+        let mut p = panel(Config::from_toml("[video]\nrate_control = \"flat\"\nquality = 33\n").unwrap());
+        p.activate(Id::Choice(Select::Codec, 0));
         // An inactive level in flat mode round-trips the same way.
         p.activate(Id::Choice(Select::Codec, 1));
         assert_eq!(p.settings().video.quality, Some(27));
