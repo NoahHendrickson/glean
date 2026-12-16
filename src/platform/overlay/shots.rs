@@ -395,6 +395,13 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.relayout(t);
             click(p, t, Id::Select(Select::Quality));
         }),
+        // Before capture knows its size: 1440p120's figures, said so.
+        ("settings-quality-open-no-capture", |p, t| {
+            p.model.capture_size = None;
+            p.tab = Tab::Settings;
+            p.relayout(t);
+            click(p, t, Id::Select(Select::Quality));
+        }),
         ("settings-device-scrolls", |p, t| {
             p.tab = Tab::Settings;
             p.relayout(t);

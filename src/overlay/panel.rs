@@ -2575,6 +2575,11 @@ mod tests {
         p.edit(|c| c.replay.seconds = 60);
         let high60 = clip_bytes(QualityOption::High.busy_mbps(pixel_rate((2560, 1440), 60), 180), 60);
         assert_eq!(details(&p)[1], format!("est. {} per 1 min clip", format::bytes(high60)));
+        // Capture size not known yet: 1440p120's figures, whatever the frame
+        // rate, and the row says so, as the tooltip does.
+        p.model.capture_size = None;
+        assert_eq!(details(&p)[1], "est. 1.4 GB per 1 min clip at 1440p 120 fps");
+        assert!(p.tooltip(Id::QualityInfo).unwrap()[3].starts_with("In a busy game at 1440p 120 fps: "));
         // Custom settings get no estimate: what each option is for instead.
         let p = panel(Config::from_toml("[video]\nquality = 30\n").unwrap());
         assert_eq!(

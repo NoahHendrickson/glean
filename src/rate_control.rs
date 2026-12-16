@@ -119,12 +119,14 @@ pub const ULTRA_BUSY_MBPS: f64 = 285.0;
 /// with a quality target, 300 Mbps maximum, spatial AQ), at levels 15 to
 /// 30. Level 20 came to 187-189 Mbps and 15 to 277-278, close to the live
 /// figures above; 25 came to 0.61-0.62 of 20's bitrate, so 185 x 0.62.
-/// Against the Ultra source its worst 5% of frames kept VMAF 98.3-98.8
-/// (PSNR-Y about 3 dB under level 20's); 27 saved another tenth of High's
-/// bits for 1 dB more, and 30 was clearly softer.
+/// Scored against the Ultra source on every second frame, its
+/// fifth-percentile VMAF was 98.3 and 98.8 (PSNR-Y about 3 dB under level
+/// 20's); 27 saved another tenth of High's bits for about 1 dB more, and 30
+/// scored clearly lower (first-percentile VMAF about 95).
 pub const NORMAL_BUSY_MBPS: f64 = 115.0;
 /// Normal's AV1 level: about 40% smaller files than High in those clips,
-/// still clean in the fights (`NORMAL_BUSY_MBPS`).
+/// stopping short of the coarser levels for the picture's sake
+/// (`NORMAL_BUSY_MBPS`).
 const NORMAL_AV1: u32 = 25;
 /// The pixel rate (width x height x fps) they were measured at.
 pub const BUSY_PIXEL_RATE: u64 = 2560 * 1440 * 120;
@@ -167,9 +169,10 @@ impl QualityOption {
     /// About what a busy game costs with this option, in Mbps, at
     /// `pixel_rate` (width x height x fps): the rate measured at 2560x1440,
     /// 120 fps, moved along the same curve as Auto's maximum
-    /// (`PIXEL_RATE_EXPONENT`), capped at the maximum bitrate. The same for
-    /// HEVC: its matching level spent about the same bits (High and Ultra;
-    /// Normal's HEVC level hasn't been measured).
+    /// (`PIXEL_RATE_EXPONENT`), capped at the maximum bitrate. Used for
+    /// HEVC too, an assumption: Destiny was measured in AV1 only, and on the
+    /// synthetic benchmark scene only Normal's pair was compared (AV1 25 at
+    /// 141 Mbps, HEVC 20 at 149).
     pub fn busy_mbps(self, pixel_rate: u64, max_mbps: u32) -> f64 {
         let measured = match self {
             Self::Normal => NORMAL_BUSY_MBPS,

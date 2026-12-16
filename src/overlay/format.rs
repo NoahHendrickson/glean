@@ -159,15 +159,21 @@ impl EstimateBasis {
 
 /// The Quality dropdown's row for `option`: about how big a busy game's
 /// clip of the replay length gets with it, as the tooltip says (one
-/// estimate for both), or what it is for when the settings are custom,
-/// which get no estimate.
+/// estimate for both; with the capture size unknown, 1440p120's, said so),
+/// or what it is for when the settings are custom, which get no estimate.
 pub fn quality_choice_detail(cfg: &Config, capture: Option<(u32, u32)>, option: QualityOption) -> String {
     if cfg.quality_option().is_none() {
         return quality_words(option).to_string();
     }
     let seconds = cfg.replay.seconds;
-    format!("est. {} per {} clip", EstimateBasis::new(cfg, capture).clip(option, seconds), short_length(u64::from(seconds)))
+    let basis = EstimateBasis::new(cfg, capture);
+    let at = if basis.measured { MEASURED_AT } else { "" };
+    format!("est. {} per {} clip{at}", basis.clip(option, seconds), short_length(u64::from(seconds)))
 }
+
+/// Where the busy figures were measured, said when the capture size isn't
+/// known and the estimates are for there.
+const MEASURED_AT: &str = " at 1440p 120 fps";
 
 /// What each quality option is for, in a few words.
 fn quality_words(option: QualityOption) -> &'static str {
@@ -188,7 +194,7 @@ fn quality_words(option: QualityOption) -> &'static str {
 pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String> {
     let custom = cfg.quality_option().is_none();
     let basis = EstimateBasis::new(cfg, capture);
-    let at = if basis.measured { " at 1440p 120 fps" } else { "" };
+    let at = if basis.measured { MEASURED_AT } else { "" };
     let max_mbps = basis.max_mbps;
     let replay_secs = cfg.replay.seconds;
     let length = short_length(u64::from(replay_secs));
