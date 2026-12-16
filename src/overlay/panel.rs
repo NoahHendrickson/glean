@@ -206,6 +206,23 @@ const CODEC_CHOICES: [(VideoCodec, &str, &str); 3] = [
 /// The quality options. Anything else (another level, or flat or peak set
 /// in reverie.toml) shows as `CUSTOM_QUALITY` and is left alone until one of
 /// these is picked.
+/// A quality level and the codec whose scale it is on, and whether it is
+/// High or Ultra there (`Panel::quality_source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualitySource {
+    /// None if the settings name no codec Reverie knows.
+    pub codec: Option<VideoCodec>,
+    /// `video.quality`; None is unset.
+    pub level: Option<u32>,
+    pub option: Option<QualityOption>,
+}
+
+impl QualitySource {
+    fn of(cfg: &Config) -> Self {
+        Self { codec: cfg.codec().ok(), level: cfg.video.quality, option: cfg.quality_option() }
+    }
+}
+
 const QUALITY_CHOICES: [(QualityOption, &str, &str); 2] = [
     (QualityOption::High, "High", "clean in fast action, smaller files"),
     (QualityOption::Ultra, "Ultra", "finest detail for editing, larger files"),
@@ -418,9 +435,10 @@ pub struct Panel {
     pub confirm_delete: Option<(PathBuf, Instant)>,
     /// Edited settings; None while they match the model.
     pub draft: Option<Config>,
-    /// High or Ultra was picked in the draft (not just reached by moving a
-    /// saved Custom level to another codec). Cleared with the draft.
-    pub quality_picked: bool,
+    /// Where the draft's quality level came from: the settings it was
+    /// made from, or the High or Ultra picked since. A codec change moves
+    /// the level from here (`QualitySource`). Cleared with the draft.
+    pub quality_source: Option<QualitySource>,
     /// The hotkey field listening for a combination.
     pub capture: Option<HotkeyField>,
     /// Whether the app was last told to suspend its global hotkeys, so
@@ -484,7 +502,7 @@ impl Panel {
             scroll_max: [0.0; 2],
             confirm_delete: None,
             draft: None,
-            quality_picked: false,
+            quality_source: None,
             capture: None,
             hotkeys_suspended: false,
             hotkey_error: None,
@@ -810,7 +828,8 @@ impl Panel {
                         c.video.rate_control = RateControl::QUALITY.into();
                         c.video.quality = Some(option.level(codec));
                     });
-                    self.quality_picked = true;
+                    let level = Some(option.level(codec));
+                    self.quality_source = Some(QualitySource { codec: Some(codec), level, option: Some(option) });
                 }
             }
             Select::MaxBitrate => {
@@ -827,26 +846,18 @@ impl Panel {
                 if let Some(&(codec, ..)) = CODEC_CHOICES.get(index) {
                     // A quality level set for one codec's scale moves to the
                     // other's, so it stays valid (and about as fine). Always
-                    // from the saved codec and level, so going back to the
-                    // saved codec restores the saved level exactly and the
-                    // draft is clean again.
-                    // A High or Ultra in the draft stays High or Ultra
-                    // (unset, the default, stays unset).
-                    // A saved Custom level only carried over to another
-                    // codec isn't a High or Ultra, even where it lands on
-                    // one (HEVC 15 is H.264's High), unless one was picked.
+                    // from where the draft's level came from, so going back
+                    // to that codec restores the level exactly. A High or
+                    // Ultra stays High or Ultra (unset, the default, stays
+                    // unset); a Custom level stays Custom, even where it
+                    // lands on another codec's High (HEVC 15 is H.264's).
+                    let source = self.quality_source.unwrap_or_else(|| QualitySource::of(&self.model.settings));
+                    let quality = match source {
+                        QualitySource { option: Some(option), level, .. } => level.map(|_| option.level(codec)),
+                        QualitySource { codec: Some(from), level: Some(level), .. } => Some(from.rescale_quality(level, codec)),
+                        QualitySource { .. } => self.settings().video.quality,
+                    };
                     let saved = &self.model.settings;
-                    let draft = self.settings();
-                    let option = if self.quality_picked || saved.quality_option().is_some() {
-                        draft.quality_option()
-                    } else {
-                        None
-                    };
-                    let quality = match (option, saved.codec(), saved.video.quality) {
-                        (Some(option), ..) => draft.video.quality.map(|_| option.level(codec)),
-                        (None, Ok(from), Some(level)) => Some(from.rescale_quality(level, codec)),
-                        (None, _, quality) => quality,
-                    };
                     // The saved codec keeps its spelling ("avc" stays "avc").
                     let name = match saved.codec() {
                         Ok(from) if from == codec => saved.video.codec.clone(),
@@ -983,7 +994,7 @@ impl Panel {
         }
         if self.draft.as_ref() == Some(&self.model.settings) {
             self.draft = None;
-            self.quality_picked = false;
+            self.quality_source = None;
         }
         if let Some((path, _)) = &self.confirm_delete
             && !self.model.clips.iter().any(|c| &c.path == path)
@@ -1013,7 +1024,7 @@ impl Panel {
         if let Some(sent) = self.sent.take_if(|s| s.at.elapsed() >= SAVE_TIMEOUT) {
             if self.draft.as_ref() == Some(&sent.settings) {
                 self.draft = None;
-                self.quality_picked = false;
+                self.quality_source = None;
             }
             self.set_status(Status::Error("Couldn't save the settings; see the notice above.".into()));
         }
@@ -1595,6 +1606,9 @@ impl Panel {
     /// Edit the draft, creating it from the current settings on first use,
     /// and save it shortly (see `tick`).
     fn edit(&mut self, f: impl FnOnce(&mut Config)) {
+        if self.draft.is_none() {
+            self.quality_source = Some(QualitySource::of(&self.model.settings));
+        }
         let draft = self.draft.get_or_insert_with(|| self.model.settings.clone());
         f(draft);
         self.status = None;
@@ -2506,6 +2520,15 @@ mod tests {
             p.save_at = Some(Instant::now() - Duration::from_millis(1));
             assert!(!sends_settings(&p.tick()), "{video}");
         }
+        // Settings put back underneath an edited draft (a save that failed
+        // to apply) don't change where the draft's level came from: its
+        // Ultra stays Ultra.
+        let ultra = QualityOption::Ultra.level(VideoCodec::Av1);
+        let mut p = panel(Config::from_toml(&format!("[video]\nrate_control = \"quality\"\nquality = {ultra}\n")).unwrap());
+        p.activate(Id::Choice(Select::Storage, 1));
+        p.model.settings = Config::from_toml("[video]\nrate_control = \"quality\"\nquality = 40\n").unwrap();
+        p.activate(Id::Choice(Select::Codec, 2));
+        assert_eq!(p.settings().video.quality, Some(QualityOption::Ultra.level(VideoCodec::H264)));
         // High picked over that Custom level stays High through the same trip.
         let mut p = panel(Config::from_toml("[video]\ncodec = \"hevc\"\nrate_control = \"quality\"\nquality = 15\n").unwrap());
         p.activate(Id::Choice(Select::Quality, 0));
