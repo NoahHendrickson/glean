@@ -2547,6 +2547,24 @@ mod tests {
     }
 
     #[test]
+    fn quality_tooltip_never_covers_its_button_on_a_short_panel() {
+        // 1280x720 at 175% leaves a panel 347 DIPs high; Auto's tooltip is
+        // the longest (seven lines), and must fit above or below.
+        let text = Text::new().unwrap();
+        for height in [347.0, 400.0, 944.0] {
+            let mut p = Panel::new(super::super::test_model(Config::default()), (920.0, height), super::super::TEST_SYSTEM);
+            p.tab = Tab::Settings;
+            p.model.capture_size = Some((2560, 1440));
+            p.relayout(&text);
+            p.hover = Some(Id::QualityInfo);
+            p.relayout(&text);
+            let button = p.items.iter().find(|i| i.id == Some(Id::QualityInfo)).unwrap().rect;
+            let tip = p.items.iter().find(|i| matches!(i.kind, Kind::Tooltip { .. })).unwrap().rect;
+            assert!(!tip.intersects(&button), "{height}: {tip:?} covers {button:?}");
+        }
+    }
+
+    #[test]
     fn quality_list_shows_each_options_estimated_clip_size() {
         let details = |p: &Panel| p.choices(Select::Quality).into_iter().map(|c| c.detail.unwrap()).collect::<Vec<_>>();
         let mut p = panel(Config::from_toml("[video]\nmax_mbps = 300\n[replay]\nseconds = 90\n").unwrap());
@@ -2562,9 +2580,9 @@ mod tests {
         );
         // The same figures as the tooltip's, for the replay length.
         let tooltip = p.tooltip(Id::QualityInfo).unwrap();
-        for (detail, line) in details(&p).iter().zip([&tooltip[1], &tooltip[3], &tooltip[5]]) {
+        for (detail, line) in details(&p).iter().zip(&tooltip[..3]) {
             let size = detail.strip_prefix("est. ").unwrap().strip_suffix(" per 1 min 30 s clip").unwrap();
-            assert!(line.ends_with(&format!(", a 1 min 30 s clip about {size}.")), "{line} / {detail}");
+            assert!(line.ends_with(&format!(", {size} a 1 min 30 s clip.")), "{line} / {detail}");
         }
         // They follow the draft: the replay length, the frame rate and the
         // maximum, which caps every option alike.
@@ -2579,7 +2597,7 @@ mod tests {
         // rate, and the row says so, as the tooltip does.
         p.model.capture_size = None;
         assert_eq!(details(&p)[1], "est. 1.4 GB per 1 min clip (1440p120)");
-        assert!(p.tooltip(Id::QualityInfo).unwrap()[3].starts_with("In a busy game at 1440p 120 fps: "));
+        assert!(p.tooltip(Id::QualityInfo).unwrap()[3].starts_with("Sizes are for a busy game at 1440p 120 fps;"));
         // Custom settings get no estimate: what each option is for instead.
         let p = panel(Config::from_toml("[video]\nquality = 30\n").unwrap());
         assert_eq!(
