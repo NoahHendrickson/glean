@@ -1,7 +1,8 @@
 //! Reverie: an always-on, low-overhead replay buffer for Windows.
 //!
 //! The platform-independent core (settings, the replay buffer in RAM or on
-//! the SSD, the MP4 writer and the update checks) lives here and is tested on any OS.
+//! the SSD, the MP4 writer, the update checks and the overlay panel's
+//! layout and input) lives here and is tested on any OS.
 //! Capture, encoding, audio and the tray app live under `platform`, which is
 //! compiled only for Windows.
 //!
@@ -24,6 +25,7 @@ pub mod icons;
 pub mod max_bitrate;
 pub mod media;
 pub mod mux;
+pub mod overlay;
 pub mod rate_control;
 pub mod rename;
 pub mod replay;

@@ -43,6 +43,7 @@ use windows::core::{BOOL, HSTRING, IUnknown, Interface, w};
 
 use super::shadow::{self, PixelGrid, Shadow};
 use super::theme::{Align, Color, Font, HALO, HALO_BLUR, PANEL, Rect, Weight};
+use crate::overlay::textwrap::TextMetrics;
 use crate::icons::{Icon, Seg};
 
 /// A point, typed as Direct2D wants it (see `ellipse`).
@@ -149,9 +150,11 @@ impl Text {
         }
         Some(layout)
     }
+}
 
+impl TextMetrics for Text {
     /// Width of a single line of text in DIPs.
-    pub fn measure(&self, s: &str, font: Font) -> f32 {
+    fn measure(&self, s: &str, font: Font) -> f32 {
         let Some(layout) = self.layout(s, font, Align::Leading, 10_000.0, 100.0) else { return 0.0 };
         let mut m = DWRITE_TEXT_METRICS::default();
         if unsafe { layout.GetMetrics(&mut m) }.is_err() {
@@ -162,7 +165,7 @@ impl Text {
 
     /// Width of one line of `s` without its trailing spaces, unrounded: for
     /// wrapping the feedback form's text.
-    pub fn line_width(&self, s: &str, font: Font) -> f32 {
+    fn line_width(&self, s: &str, font: Font) -> f32 {
         let Some(layout) = self.layout(s, font, Align::Leading, 100_000.0, 100.0) else { return 0.0 };
         let mut m = DWRITE_TEXT_METRICS::default();
         if unsafe { layout.GetMetrics(&mut m) }.is_err() {
@@ -174,7 +177,7 @@ impl Text {
     /// The caret's x before each character of `s` on one line and after the
     /// last: one more value than there are characters. Where DirectWrite
     /// doesn't say, `guess` DIPs a character.
-    pub fn caret_stops(&self, s: &str, font: Font, guess: f32) -> Vec<f32> {
+    fn caret_stops(&self, s: &str, font: Font, guess: f32) -> Vec<f32> {
         let count = s.chars().count();
         let guessed = || (0..=count).map(|i| i as f32 * guess).collect();
         let Some(layout) = self.layout(s, font, Align::Leading, 100_000.0, 100.0) else { return guessed() };

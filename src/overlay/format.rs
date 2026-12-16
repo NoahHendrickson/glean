@@ -215,27 +215,27 @@ pub fn is_modifier(vk: u16) -> bool {
 }
 
 // Virtual-key codes the panel and the feedback form handle.
-pub(super) const VK_BACK: u16 = 0x08;
-pub(super) const VK_TAB: u16 = 0x09;
-pub(super) const VK_RETURN: u16 = 0x0D;
-pub(super) const VK_ESCAPE: u16 = 0x1B;
-pub(super) const VK_SPACE: u16 = 0x20;
-pub(super) const VK_PRIOR: u16 = 0x21;
-pub(super) const VK_NEXT: u16 = 0x22;
-pub(super) const VK_END: u16 = 0x23;
-pub(super) const VK_HOME: u16 = 0x24;
-pub(super) const VK_LEFT: u16 = 0x25;
-pub(super) const VK_UP: u16 = 0x26;
-pub(super) const VK_RIGHT: u16 = 0x27;
-pub(super) const VK_DOWN: u16 = 0x28;
-pub(super) const VK_SNAPSHOT: u16 = 0x2C;
-pub(super) const VK_INSERT: u16 = 0x2D;
-pub(super) const VK_DELETE: u16 = 0x2E;
-pub(super) const VK_A: u16 = 0x41;
-pub(super) const VK_C: u16 = 0x43;
-pub(super) const VK_V: u16 = 0x56;
-pub(super) const VK_X: u16 = 0x58;
-pub(super) const VK_F4: u16 = 0x73;
+pub const VK_BACK: u16 = 0x08;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_SPACE: u16 = 0x20;
+pub const VK_PRIOR: u16 = 0x21;
+pub const VK_NEXT: u16 = 0x22;
+pub const VK_END: u16 = 0x23;
+pub const VK_HOME: u16 = 0x24;
+pub const VK_LEFT: u16 = 0x25;
+pub const VK_UP: u16 = 0x26;
+pub const VK_RIGHT: u16 = 0x27;
+pub const VK_DOWN: u16 = 0x28;
+pub const VK_SNAPSHOT: u16 = 0x2C;
+pub const VK_INSERT: u16 = 0x2D;
+pub const VK_DELETE: u16 = 0x2E;
+pub const VK_A: u16 = 0x41;
+pub const VK_C: u16 = 0x43;
+pub const VK_V: u16 = 0x56;
+pub const VK_X: u16 = 0x58;
+pub const VK_F4: u16 = 0x73;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {

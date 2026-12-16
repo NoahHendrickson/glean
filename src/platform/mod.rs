@@ -17,7 +17,7 @@ mod logger;
 mod nvenc;
 #[allow(clippy::all)]
 mod nvenc_sys;
-mod overlay;
+pub(crate) mod overlay;
 mod paths;
 mod rename;
 mod recording;
