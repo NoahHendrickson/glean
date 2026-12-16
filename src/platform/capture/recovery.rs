@@ -136,6 +136,7 @@ mod tests {
     /// Shows a small window that changes colour at every refresh `frames`
     /// times, red and blue in turn, then turns green and stays so. Returns
     /// after `hold` with the time it asked to present green.
+    /// Nothing that stays on top may cover the screen's top left corner.
     fn flash_then_green(frames: u32, hold: Duration) -> Result<Instant> {
         use windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -146,7 +147,7 @@ mod tests {
         let (device, context) = crate::platform::video::create_device()?;
         unsafe {
             let window = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("STATIC"),
                 w!("capture test"),
                 WS_POPUP | WS_VISIBLE,
