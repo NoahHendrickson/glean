@@ -28,6 +28,10 @@ function parseStats(file, pattern) {
     return values;
 }
 
+// Static text under this is covered, not badly encoded: clean clips score
+// 45 dB or more.
+const COVERED_DB = 35;
+
 // Leave the same corner out of every frame of every clip, up to the
 // fine detail region. Subtract squared errors in proportion to pixel count.
 const [left, bottom] = scene.ROI.detail;
@@ -132,8 +136,8 @@ async function score(clip, frames, sceneData, workDir, { from, to, fps = 120, ta
     // PSNR from the mean squared error over all frames, not the mean of
     // per-frame decibels, which a few perfect frames would inflate.
     const psnr = error => (error > 0 ? 10 * Math.log10((255 * 255) / error) : 100);
-    // Below 35 dB and at least 6 dB worse than the rest of the picture.
-    const covered = regions.hud.mse.map((error, i) => psnr(error) < 35 && error > 4 * outside[i]);
+    // And at least 6 dB worse than the rest of the picture.
+    const covered = regions.hud.mse.map((error, i) => psnr(error) < COVERED_DB && error > 4 * outside[i]);
     const coveredRanges = [];
     for (let i = 0; i < covered.length; i++) {
         if (!covered[i]) continue;
@@ -185,4 +189,4 @@ function window(frames, fps = 120) {
     return { from, to, fps };
 }
 
-module.exports = { score, window };
+module.exports = { score, window, COVERED_DB };

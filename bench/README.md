@@ -130,7 +130,8 @@ Baselines carry these warnings forward.
 
 If static text drops below 35 dB and stays at least 6 dB worse than the
 rest of the picture for 50 ms, the report lists the covered frames by
-clip time. That pass can't enter a baseline. Compare `psnrYNoCorner`
+clip time. The pass's cost and motion still count, but it can't enter a
+baseline. Compare `psnrYNoCorner`
 (or `psnrYMatchedNoCorner` for BT.601) across runs. These scores leave
 out the same top right corner on every frame, keeping both stretches
 intact. Older results still compare on the scores they have.

@@ -13,6 +13,7 @@
 // within reach of picture, ...) hold whatever the baseline says.
 
 const { describe } = require('./metrics.cjs');
+const { COVERED_DB } = require('./quality.cjs');
 const { mean, sd, median, round } = require('./tools.cjs');
 
 const SIGMAS = 3;
@@ -144,7 +145,7 @@ const headline = (valid, verdict) => (!valid ? 'NOT USABLE' : verdict.verdict ==
 // Returns the verdict, the notes to show with it, the baseline as it was
 // used (null when the two can't be compared) and whether they could be.
 function assess(result, baseline, baselineName) {
-    const notes = [...result.notes, ...matrixNotes(result)];
+    const notes = [...result.notes, ...(result.covered || []), ...matrixNotes(result)];
     let reasons = [];
     if (baseline) {
         reasons = incomparable(result, baseline);
@@ -153,6 +154,10 @@ function assess(result, baseline, baselineName) {
             baseline = null;
         } else {
             for (const warning of baseline.matrixWarnings || []) notes.push(`baseline: ${warning}`);
+            // Baselines taken before covers were looked for can hold one.
+            if (Object.entries(baseline.metrics).some(([key, stats]) => key.endsWith('.quality.hudPsnrY') && stats.median < COVERED_DB)) {
+                notes.push('baseline: something covered the static text, so its picture scores are too low');
+            }
             if (result.env.driver !== baseline.env.driver) notes.push(`the baseline was taken on driver ${baseline.env.driver}, this run on ${result.env.driver}`);
             // A pass is judged on the scenarios it ran.
             const ran = new Set(Object.keys(result.metrics).map(key => key.split('.')[0]));
@@ -164,10 +169,12 @@ function assess(result, baseline, baselineName) {
 }
 
 // A baseline from passes of one build, and the report of how far they
-// disagreed. Passes that can't be trusted are left out and returned in `left`.
+// disagreed. Passes that can't be trusted, or whose
+// picture was covered, are left out and returned in `left`.
 function baselineOf(results) {
-    const usable = results.filter(result => result.valid);
-    const left = results.filter(result => !result.valid);
+    const clean = result => result.valid && !result.covered?.length;
+    const usable = results.filter(clean);
+    const left = results.filter(result => !clean(result));
     if (!usable.length) throw new Error('A baseline needs at least one usable pass');
     const first = usable[0];
     for (const result of usable.slice(1)) {
@@ -262,7 +269,7 @@ function table(results) {
             ['quality.bitrateMbps', 'quality.peakSecondMbps', 'easy.bitrateMbps', 'easy.vmaf', 'easy.psnrY', 'hard.bitrateMbps', 'hard.vmaf', 'hard.vmafP05',
                 'hard.psnrY', 'hard.darkPsnrY', 'smooth.uniqueFps', 'cost.encoderPct'].map(cell).join(' | ') + ' |');
         for (const note of matrixNotes(result)) picture.push(`- ${name}: ${note}`);
-        if (recorded?.replay?.quality?.coveredFrames) picture.push(`- ${name}: ${result.notes.join(' ')}`);
+        for (const cover of result.covered || []) picture.push(`- ${name}: ${cover}`);
         const bitrate = bitrateOf(result, scenario);
         if (bitrate) seconds.push(`- ${name}: ${bySecond(bitrate)}`);
     }

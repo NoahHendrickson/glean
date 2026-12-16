@@ -274,8 +274,8 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.deepEqual(q.coveredRanges, [[0.2, 0.5]]);
     assert.ok(q.stretches.hard.psnrYNoCorner > q.stretches.hard.psnrY + 10);
     near(q.psnrYNoCorner, c['hard.psnrYNoCorner'], 2, 'PSNR without the covered corner');
-    assert.match(covered.notes.join(' '), /36 frames.*0.2.*0.5.*hard stretch/);
-    assert.equal(covered.valid, false);
+    assert.match(covered.covered.join(' '), /36 frames.*0.2.*0.5.*hard stretch/);
+    assert.equal(covered.valid, true);
     assert.throws(() => compare.baselineOf([covered]), /usable pass/);
     log(`box detected on ${q.coveredFrames} frames, PSNR ${q.psnrY} dB, without corner ${q.psnrYNoCorner} dB`);
 
