@@ -1,6 +1,12 @@
 // BenchSource sample: logs CPU, RAM and each watched process's CPU time,
 // memory and share of the GPU's engines. The columns are read back by
 // bench/lib/measure.cjs (see PROCESS_COLUMNS there).
+//
+// Some watched processes belong to another account: NVIDIA's capture
+// container runs as SYSTEM, the desktop compositor as its own user. This
+// account may not open them, so their CPU time comes from the "Process V2"
+// performance counters, which anyone may read, and a column it can't read
+// is left empty rather than ending the sampling.
 
 using System;
 using System.Collections.Generic;
@@ -19,6 +25,36 @@ static partial class Program
         public Process Process;
         public List<PerformanceCounter> Engines = new List<PerformanceCounter>();
         public List<string> EngineTypes = new List<string>();
+        public PerformanceCounter Cpu;
+    }
+
+    // Seconds of CPU the process has used, or "" if it can't be read.
+    static string CpuSeconds(Watched w)
+    {
+        try { return w.Process.TotalProcessorTime.TotalSeconds.ToString("F4", Inv); }
+        catch (Exception) { }
+        try
+        {
+            // "% Processor Time" counts in 100 ns ticks; its raw value is the total.
+            if (w.Cpu == null) w.Cpu = new PerformanceCounter("Process V2", "% Processor Time", w.Process.ProcessName + ":" + w.Pid, true);
+            return (w.Cpu.RawValue / 1e7).ToString("F4", Inv);
+        }
+        catch (Exception) { return ""; }
+    }
+
+    static bool Exited(Watched w)
+    {
+        try { return w.Process.HasExited; }
+        catch (Exception)
+        {
+            // Not allowed to ask the process itself: see whether it is still listed.
+            try { Process.GetProcessById(w.Pid); return false; } catch (ArgumentException) { return true; }
+        }
+    }
+
+    static string Mebibytes(Func<long> read)
+    {
+        try { return (read() / 1048576.0).ToString("F1", Inv); } catch (Exception) { return ""; }
     }
 
     static long FileTime(Native.FILETIME t) { return ((long)t.High << 32) | t.Low; }
@@ -94,7 +130,7 @@ static partial class Program
                 foreach (Watched w in watched)
                 {
                     w.Process.Refresh();
-                    if (w.Process.HasExited) { gone = true; break; }
+                    if (Exited(w)) { gone = true; break; }
                     // Engines appear once the process first uses them.
                     if (w.Engines.Count == 0 && tick % 5 == 1) FindEngines(w);
                     double threeD = 0, encode = 0, copyEngine = 0;
@@ -106,9 +142,10 @@ static partial class Program
                         else if (w.EngineTypes[i] == "VideoEncode") encode += value;
                         else if (w.EngineTypes[i] == "Copy") copyEngine += value;
                     }
-                    row.Append(',').Append(w.Process.TotalProcessorTime.TotalSeconds.ToString("F4", Inv))
-                        .Append(',').Append((w.Process.WorkingSet64 / 1048576.0).ToString("F1", Inv))
-                        .Append(',').Append((w.Process.PrivateMemorySize64 / 1048576.0).ToString("F1", Inv))
+                    Process p = w.Process;
+                    row.Append(',').Append(CpuSeconds(w))
+                        .Append(',').Append(Mebibytes(() => p.WorkingSet64))
+                        .Append(',').Append(Mebibytes(() => p.PrivateMemorySize64))
                         .Append(',').Append(w.Engines.Count == 0 ? "" : threeD.ToString("F2", Inv))
                         .Append(',').Append(w.Engines.Count == 0 ? "" : encode.ToString("F2", Inv))
                         .Append(',').Append(w.Engines.Count == 0 ? "" : copyEngine.ToString("F2", Inv));

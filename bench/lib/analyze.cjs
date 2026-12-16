@@ -155,6 +155,13 @@ function combine(name, off, recorded) {
         over('gpuPctOverOff', 'gpuPct');
         over('gpuPowerWOverOff', 'gpuPowerW', 1);
         over('systemCpuPctOverOff', 'systemCpuPct');
+        over('gpuMemoryMiBOverOff', 'gpuMemoryMiB', 0);
+        over('dwmCpuCoresOverOff', 'dwmCpuCores', 4);
+        over('dwmGpu3dPctOverOff', 'dwmGpu3dPct');
+        // Memory available to programs, which recording takes away from.
+        if (typeof a['off.availableMiB'] === 'number' && typeof b['cost.availableMiB'] === 'number') {
+            metrics[`${name}.cost.availableMiBDropOverOff`] = round(a['off.availableMiB'] - b['cost.availableMiB'], 0);
+        }
         const loss = (to, from) => {
             if (a[`off.${from}`] > 0 && typeof b[`cost.${from}`] === 'number') {
                 metrics[`${name}.cost.${to}`] = round((100 * (a[`off.${from}`] - b[`cost.${from}`])) / a[`off.${from}`], 2);

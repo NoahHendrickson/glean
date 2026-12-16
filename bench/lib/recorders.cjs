@@ -318,9 +318,16 @@ function newestClip(folder, since) {
 // NVIDIA Instant Replay, switched on for the run through the NVIDIA app's
 // agent. It takes no tray commands, so the runner tells it when to save,
 // and its clip is fetched from the folder the NVIDIA app saves to.
+//
+// Its work is done by whichever NVIDIA process opens the encoder session
+// (a SYSTEM-owned nvcontainer.exe on the NVIDIA app of December 2026), so
+// that process is found once it is encoding and sampled as the recorder.
+// Its overlay and the compositor do part of the work too: compare the
+// system-wide numbers between recorders, not this process's alone.
 function instantReplay(ctx, options) {
     let saving = null;
     let savedAt = null;
+    let pid = null;
     return {
         kind: 'nvidia',
         name: 'nvidia',
@@ -328,11 +335,20 @@ function instantReplay(ctx, options) {
         settleMs: 5000,
         commands: {},
         version: 'Instant Replay',
-        pid: null,
+        process: null,
+        get pid() { return pid; },
 
-        async start() {
+        async start(runDir, say) {
             await nvidia.setInstantReplay(true);
             await waitFor(() => nvidia.encoderSessions(ctx.gpuIndex) === 1, 20, 'Instant Replay to start encoding');
+            const holders = await nvidia.encoderProcesses(ctx.gpuIndex);
+            if (holders.length === 1) {
+                pid = holders[0].pid;
+                this.process = { pid, name: holders[0].name };
+                say(`recorder: NVIDIA Instant Replay, encoding in ${holders[0].name || 'a program'} (process ${pid})`);
+            } else {
+                say('recorder: NVIDIA Instant Replay; the process that encodes could not be found, so it is not sampled on its own');
+            }
         },
 
         saveDue() {

@@ -91,6 +91,23 @@ function timeline(scenario, recorder, profile) {
 
 // ---- preparation -------------------------------------------------------------
 
+// The desktop compositor of this session (dwm.exe), or null.
+function compositorPid() {
+    try {
+        const rows = execFileSync('tasklist', ['/FI', 'IMAGENAME eq dwm.exe', '/FI', `SESSION eq ${sessionId()}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
+        const match = /^"dwm\.exe","(\d+)"/im.exec(rows);
+        return match ? Number(match[1]) : null;
+    } catch {
+        return null;
+    }
+}
+
+function sessionId() {
+    const rows = execFileSync('tasklist', ['/FI', `PID eq ${process.pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
+    const cells = rows.trim().split('","');
+    return Number(cells[3]);
+}
+
 function requireTools() {
     for (const tool of ['ffmpeg', 'ffprobe']) {
         if (!toolVersion(tool)) throw new Refusal(`${tool} is not on PATH`);
@@ -309,6 +326,11 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
         for (const mark of marks) args.push('--at', `${mark.at}:${mark.name}${mark.command ? `:${mark.command}` : ''}`);
         const sampleArgs = ['sample', '--out', path.join(runDir, 'samples.csv'), '--interval-ms', '500', '--seconds', String(seconds + 120)];
         if (recorder.pid) sampleArgs.push('--pid', `${recorder.name}=${recorder.pid}`);
+        // The desktop compositor, in every run, recording or not: both
+        // recorders take the picture from it, so part of their cost can
+        // land in its process rather than their own.
+        const dwm = compositorPid();
+        if (dwm) sampleArgs.push('--pid', `dwm=${dwm}`);
 
         // The card's counters arrive twice a second. Two things end the run
         // at once: a reading at the power limit, and another program
@@ -384,7 +406,7 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
         running = null;
     }
     fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
-        mode: recorder.kind, scenario, profile: ctx.profile, clips, inFront, recorder: recorder.name ? { name: recorder.name, version: recorder.version || null, records: Boolean(recorder.commands['record-start']) } : null,
+        mode: recorder.kind, scenario, profile: ctx.profile, clips, inFront, recorder: recorder.name ? { name: recorder.name, version: recorder.version || null, records: Boolean(recorder.commands['record-start']), process: recorder.process || null } : null,
     }, null, 2));
     return runDir;
 }

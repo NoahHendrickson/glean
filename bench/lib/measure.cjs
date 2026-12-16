@@ -331,13 +331,27 @@ function cost(runDir, player, recorderName) {
         gpuClockMHz: average(gpu, 'clockMHz', 0),
         gpuMemoryMiB: average(gpu, 'memoryMiB', 0),
         systemCpuPct: average(system, 'systemCpuPct'),
+        availableMiB: average(system, 'availableMiB', 0),
         samples: gpu.length,
     };
+    // CPU cores a watched process used over the window, from its running
+    // total of CPU seconds; null when that column was never readable.
+    const cores = name => {
+        const rows = system.filter(row => typeof row[`${name}CpuSec`] === 'number');
+        if (rows.length < 2) return null;
+        const seconds = (rows[rows.length - 1].utcMs - rows[0].utcMs) / 1000;
+        return seconds > 0 ? round((rows[rows.length - 1][`${name}CpuSec`] - rows[0][`${name}CpuSec`]) / seconds, 4) : null;
+    };
+    // The desktop compositor, sampled in every run.
+    const dwm = cores('dwm');
+    if (dwm !== null) {
+        result.dwmCpuCores = dwm;
+        result.dwmGpu3dPct = average(system, 'dwmGpu3dPct');
+    }
     const cpu = column(system, `${recorderName}CpuSec`);
     // The recorder's columns: see PROCESS_COLUMNS.
     if (recorderName && cpu.length > 1) {
-        const seconds = (system[system.length - 1].utcMs - system[0].utcMs) / 1000;
-        result.recorderCpuCores = round((cpu[cpu.length - 1] - cpu[0]) / seconds, 4);
+        result.recorderCpuCores = cores(recorderName);
         result.recorderWorkingMiB = average(system, `${recorderName}WorkingMiB`, 1);
         result.recorderPrivateMiB = average(system, `${recorderName}PrivateMiB`, 1);
         result.recorderGpu3dPct = average(system, `${recorderName}Gpu3dPct`);
