@@ -1,6 +1,6 @@
-//! User settings, stored as `reverie.toml` next to the executable (or in
-//! `%APPDATA%\reverie\` on Windows). Every field has a default, so a missing
-//! or partial file still loads.
+//! User settings, stored as `%APPDATA%\reverie\reverie.toml` (see
+//! `platform::paths`). Every field has a default, so a missing or partial
+//! file still loads.
 
 use anyhow::{Context, Result, bail};
 use serde::de::IgnoredAny;

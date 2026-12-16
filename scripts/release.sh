@@ -6,7 +6,8 @@
 #   scripts/release.sh notes.md                # release notes from a file
 #   scripts/release.sh "Fixes audio drift."     # or as text
 #
-# Before running it: bump `version` in Cargo.toml, commit, and push.
+# Before running it: bump `version` in Cargo.toml (and Cargo.lock) in a pull
+# request, merge it once its checks pass, and run this on the merged main.
 #
 # It uploads three files to the release v<version>:
 #   reverie.exe           the release build
