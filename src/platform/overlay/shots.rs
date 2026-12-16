@@ -579,7 +579,7 @@ fn overlay_screenshots() {
             let scale = dpi as f32 / 96.0;
             let renderer = Renderer::new(dpi).unwrap();
             let text = &renderer.text;
-            let mut panel = Panel::new(model(), (PANEL_WIDTH, PANEL_HEIGHT));
+            let mut panel = Panel::new(model(), (PANEL_WIDTH, PANEL_HEIGHT), super::SYSTEM);
             panel.relayout(text);
             setup(&mut panel, text);
             panel.relayout(text);

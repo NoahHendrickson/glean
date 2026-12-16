@@ -1,10 +1,13 @@
-//! The Alt+O overlay: a centered panel over the game or desktop.
+//! The Alt+O overlay's panel, without Windows: what it shows (`Model`),
+//! what it asks the app to do (`Action`), and its layout, input and
+//! feedback form. It builds and is tested on any OS.
 //!
-//! Per ANTICHEAT.md this is an ordinary focused popup window, created when
-//! the user opens it and destroyed when it closes:
-//! - not topmost, not click-through, no layered tricks;
-//! - it uses the real Windows cursor and never touches the game's input;
-//! - on close it returns focus to the window that had it.
+//! `platform::overlay` puts it on screen: the window, drawing (Direct2D and
+//! DirectWrite), the clipboard and the folder dialog. That window follows
+//! ANTICHEAT.md: an ordinary focused popup, created when the user opens it
+//! and destroyed when it closes, never topmost, click-through or layered;
+//! it uses the real Windows cursor and never touches the game's input, and
+//! on close it returns focus to the window that had it.
 //!
 //! Interface: the app supplies a fresh `Model` on demand and receives
 //! `Action`s. The overlay owns no state beyond its UI.
@@ -13,33 +16,53 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::feedback::{Draft, Feedback, Report};
+use crate::feedback::{Draft, Feedback, Report, SystemInfo};
 use crate::max_bitrate::Running;
 use crate::update::UpdateState;
 
-mod clipboard;
-mod dialogs;
-mod feedback_form;
-mod feedback_input;
-mod format;
-mod notice;
-mod panel;
-mod render;
-mod shadow;
+pub mod feedback_form;
+pub mod feedback_input;
+pub mod format;
+pub mod panel;
+pub mod shadow;
 #[cfg(test)]
 mod feedback_testing;
 #[cfg(test)]
-mod shots;
-mod textbox;
-mod textwrap;
-mod theme;
-mod thumbnails;
-mod ui;
-mod view;
+mod test_text;
+pub mod textbox;
+pub mod textwrap;
+pub mod theme;
+pub mod view;
 
-pub use super::audio::AudioDevices;
-pub use notice::{NoticeKind, clip_detail, saving_detail, show_notice};
-pub use ui::{Overlay, ensure_com};
+/// What the panel asks Windows, besides drawing. `platform::overlay` gives
+/// the real calls; tests give fixed answers.
+#[derive(Clone, Copy)]
+pub struct System {
+    /// A folder path with its `%VARIABLES%` expanded.
+    pub expand: fn(&str) -> String,
+    /// What Windows says about this PC, for a feedback report.
+    pub read_system: fn(&Config) -> SystemInfo,
+}
+
+/// An audio endpoint, as the overlay's device pickers list it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    /// Endpoint ID, as stored in `audio.mic_device` / `audio.system_device`.
+    pub id: String,
+    /// Friendly name, e.g. "Wave Link MicrophoneFX (Elgato Wave:XLR)".
+    pub name: String,
+    /// The Windows default for its direction.
+    pub is_default: bool,
+}
+
+/// The active endpoints, by direction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioDevices {
+    /// Playback devices (recorded by loopback as system audio).
+    pub outputs: Vec<AudioDevice>,
+    /// Recording devices (mics).
+    pub inputs: Vec<AudioDevice>,
+}
 
 /// A saved clip or recording, newest first in `Model::clips`.
 #[derive(Clone, Debug)]
@@ -136,7 +159,7 @@ pub struct Model {
 /// A quiet model for tests: replay on with nothing buffered, no clips or
 /// devices, and no update known.
 #[cfg(test)]
-fn test_model(settings: Config) -> Model {
+pub(crate) fn test_model(settings: Config) -> Model {
     Model {
         replay_on: true,
         buffered: Duration::ZERO,
@@ -161,11 +184,16 @@ fn test_model(settings: Config) -> Model {
     }
 }
 
+/// Fixed answers for the panel's tests: folders as they are written, and
+/// the PC `feedback_testing::fixed_system` describes.
+#[cfg(test)]
+pub(crate) const TEST_SYSTEM: System = System { expand: |s| s.to_string(), read_system: feedback_testing::fixed_system };
+
 /// The app's side of a send, as the tray does it: send `id` of `text`,
 /// pressed at `started`, began (unless it is already the latest), and ended
 /// with `outcome` if there is one. False if the outcome was dropped.
 #[cfg(test)]
-fn app_send(model: &mut Model, id: u64, started: std::time::Instant, text: &str, outcome: Option<crate::feedback::Outcome>) -> bool {
+pub(crate) fn app_send(model: &mut Model, id: u64, started: std::time::Instant, text: &str, outcome: Option<crate::feedback::Outcome>) -> bool {
     if model.feedback.send.as_ref().is_none_or(|s| s.id != id) {
         model.feedback.begin(id, started, text);
     }
@@ -174,7 +202,7 @@ fn app_send(model: &mut Model, id: u64, started: std::time::Instant, text: &str,
 
 /// A release for tests: only the version is set.
 #[cfg(test)]
-fn test_release(version: &str) -> crate::update::Release {
+pub(crate) fn test_release(version: &str) -> crate::update::Release {
     crate::update::Release {
         version: version.into(),
         notes: String::new(),

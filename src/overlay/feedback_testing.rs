@@ -8,12 +8,12 @@ use crate::feedback::{Outcome, Report, SystemInfo};
 
 use super::Action;
 use super::panel::{Effect, Id, Panel};
-use super::render::Text;
+use super::test_text::Text;
 use super::theme::{PANEL_HEIGHT, PANEL_WIDTH};
 
 pub(super) fn panel() -> (Panel, Text) {
     let text = Text::new().unwrap();
-    let mut p = Panel::new(super::test_model(Config::default()), (PANEL_WIDTH, PANEL_HEIGHT));
+    let mut p = Panel::new(super::test_model(Config::default()), (PANEL_WIDTH, PANEL_HEIGHT), super::TEST_SYSTEM);
     p.feedback.read_system = fixed_system;
     p.relayout(&text);
     (p, text)

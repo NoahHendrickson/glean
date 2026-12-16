@@ -1,11 +1,25 @@
 //! Measuring and wrapping text for the feedback form's text box. Kept apart
 //! from the editing logic in `textbox` so each file stays readable.
 
-use super::render::Text;
 use super::theme::*;
 
 /// Where measured caret stops are missing (far off screen), a guess.
 pub(super) const GUESS_CHAR_W: f32 = 7.0;
+
+/// Measures text in the panel's fonts. `platform::overlay`'s `Text`
+/// (DirectWrite) is the one the overlay uses.
+pub trait TextMetrics {
+    /// Width of a single line of text in DIPs, rounded up, trailing spaces
+    /// included.
+    fn measure(&self, s: &str, font: Font) -> f32;
+    /// Width of one line of `s` without its trailing spaces, unrounded: for
+    /// wrapping the feedback form's text.
+    fn line_width(&self, s: &str, font: Font) -> f32;
+    /// The caret's x before each character of `s` on one line and after the
+    /// last: one more value than there are characters. Where the measurer
+    /// can't say, `guess` DIPs a character.
+    fn caret_stops(&self, s: &str, font: Font, guess: f32) -> Vec<f32>;
+}
 
 pub trait Measure {
     /// Width of `s` on one line, not counting trailing spaces.
@@ -15,10 +29,10 @@ pub trait Measure {
     fn stops(&self, s: &str) -> Vec<f32>;
 }
 
-/// DirectWrite, in the given font.
-pub struct Measured<'a>(pub &'a Text, pub Font);
+/// `TextMetrics` (DirectWrite, in the overlay), in the given font.
+pub struct Measured<'a, T>(pub &'a T, pub Font);
 
-impl Measure for Measured<'_> {
+impl<T: TextMetrics> Measure for Measured<'_, T> {
     fn width(&self, s: &str) -> f32 {
         self.0.line_width(s, self.1)
     }
@@ -29,7 +43,7 @@ impl Measure for Measured<'_> {
 }
 
 /// `s` wrapped to `w` in `font`, one string a line.
-pub fn lines(text: &Text, s: &str, font: Font, w: f32) -> Vec<String> {
+pub fn lines(text: &impl TextMetrics, s: &str, font: Font, w: f32) -> Vec<String> {
     wrap(&Measured(text, font), s, w).into_iter().map(|(a, b)| s[a..b].trim_end().to_string()).collect()
 }
 
@@ -111,7 +125,7 @@ pub(super) mod tests {
     use super::*;
 
     /// Every character 10 wide; trailing spaces don't count.
-    pub(in crate::platform::overlay) struct Mono;
+    pub(in crate::overlay) struct Mono;
 
     impl Measure for Mono {
         fn width(&self, s: &str) -> f32 {

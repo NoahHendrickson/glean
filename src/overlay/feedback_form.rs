@@ -19,9 +19,8 @@ use crate::feedback::{AppInfo, COUNTER_FROM, Change, Draft, Feedback, MAX_TEXT, 
 
 use super::Action;
 use super::panel::{Effect, Id, Panel};
-use super::render::Text;
 use super::textbox::{self, TextBox};
-use super::textwrap::{self, Measured};
+use super::textwrap::{self, Measured, TextMetrics};
 use super::theme::*;
 use super::view::{Builder, ButtonStyle, CONTROL_H, FORM_TOP, Icon, Kind, button, scrollbar, segmented, segmented_width};
 
@@ -128,8 +127,9 @@ pub struct FeedbackForm {
 }
 
 impl FeedbackForm {
-    /// The form, closed, on the app's draft and latest send.
-    pub fn new(app: &Feedback) -> Self {
+    /// The form, closed, on the app's draft and latest send, reading what
+    /// Windows says about the PC with `read_system`.
+    pub fn new(app: &Feedback, read_system: fn(&Config) -> SystemInfo) -> Self {
         let mut text = TextBox::new(MAX_TEXT);
         text.insert(&app.draft.text);
         Self {
@@ -139,7 +139,7 @@ impl FeedbackForm {
             sends: Tracker::new(app, Instant::now()),
             details: false,
             app: app.draft.app.clone(),
-            read_system: crate::platform::feedback::system_info,
+            read_system,
             body: (0.0, 0.0),
             body_scroll: 0.0,
             opening_key: None,
@@ -273,7 +273,7 @@ impl Panel {
     /// 270 DIPs tall (the 52 DIP form top, 210 DIPs of title row, three-line
     /// box and buttons, and the 8 DIP margin) the body gets nothing and the
     /// buttons run past the panel's bottom, as at 1280x720 with 250% scaling.
-    pub(super) fn prepare_feedback(&mut self, text: &Text) {
+    pub(super) fn prepare_feedback(&mut self, text: &impl TextMetrics) {
         if !self.feedback.open {
             return;
         }
@@ -324,7 +324,7 @@ impl Panel {
 
     /// The form's height without the text box's lines and the body, and the
     /// body's, as `build_feedback` lays them out.
-    pub(super) fn form_chrome(&self, text: &Text) -> (f32, f32) {
+    pub(super) fn form_chrome(&self, text: &impl TextMetrics) -> (f32, f32) {
         let f = &self.feedback;
         let inner_w = self.form_rect_w() - 2.0 * INSET;
         let lines = |s: &str, w: f32| textwrap::lines(text, s, Font::Caption, w).len() as f32 * LINE;
@@ -348,7 +348,7 @@ impl Panel {
 
     /// The form, dropping down from the bug button (`Builder::feedback_anchor`),
     /// while it is open. The text box is `prepare_feedback`'s.
-    pub(super) fn build_feedback(&self, b: &mut Builder, text: &Text) {
+    pub(super) fn build_feedback(&self, b: &mut Builder, text: &impl TextMetrics) {
         let f = &self.feedback;
         let Some(anchor) = b.feedback_anchor.filter(|_| f.open) else { return };
         let w = self.form_rect_w();
@@ -478,6 +478,7 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::feedback::{MSG_NETWORK, Outcome};
+    use super::super::test_text::Text;
     use super::super::feedback_testing::{app_replies, click, fixed_system, open, panel, report_of, type_text};
     use super::super::format::{Mods, VK_RETURN, VK_TAB};
 
@@ -520,7 +521,7 @@ mod tests {
     /// The panel on a 1280x720 screen at 200%: 576 by 296 DIPs.
     fn short_panel() -> (Panel, Text) {
         let text = Text::new().unwrap();
-        let mut p = Panel::new(super::super::test_model(Config::default()), (576.0, 296.0));
+        let mut p = Panel::new(super::super::test_model(Config::default()), (576.0, 296.0), super::super::TEST_SYSTEM);
         p.feedback.read_system = fixed_system;
         p.relayout(&text);
         (p, text)
