@@ -39,6 +39,17 @@ pub struct Item {
     pub kind: Kind,
 }
 
+/// What an icon button is drawn on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IconFace {
+    /// Nothing until hovered: the header's icons.
+    Bare,
+    /// A raised face, like `ButtonStyle::Secondary`.
+    Raised,
+    /// Accent fill, like `ButtonStyle::Primary`.
+    Accent,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonStyle {
     /// Accent fill: the one main action of a view.
@@ -106,7 +117,7 @@ pub enum Kind {
     },
     IconButton {
         icon: Icon,
-        framed: bool,
+        face: IconFace,
     },
     /// One choice in a segmented control (the tabs, fps, replay length).
     Segment {
@@ -488,8 +499,9 @@ impl Panel {
             Id::BufferInfo => self.storage_info().filter(|l| !l.is_empty()),
             Id::Select(Select::Menu) => Some(vec!["Settings".into()]),
             Id::Feedback => Some(vec!["Send feedback or report a bug".into()]),
-            Id::UpdateLink => {
-                let mut lines = vec!["Downloads the update and restarts Reverie.".to_string()];
+            Id::UpdateButton => {
+                let release = self.model.update.available.as_ref()?;
+                let mut lines = vec![format!("Update to {}", release.version), "Downloads it and restarts Reverie.".to_string()];
                 if let Some(first) = self.model.update.install_error_line() {
                     lines.push(format!("Not updated last time: {first}"));
                 }
@@ -632,7 +644,7 @@ impl Panel {
 
         // The close button's icon lines up with content at PAD.
         let close = Rect::new(w - PAD + GRID - CONTROL_H, HEADER_BUTTON_Y, CONTROL_H, CONTROL_H);
-        b.push(close, Some(Id::Close), true, Kind::IconButton { icon: Icon::Close, framed: false });
+        b.push(close, Some(Id::Close), true, Kind::IconButton { icon: Icon::Close, face: IconFace::Bare });
 
         // The settings menu: start with Windows, the clips folder, updates.
         let gear = Rect { x: close.x - 4.0 - CONTROL_H, ..close };
@@ -640,34 +652,26 @@ impl Panel {
         if menu_open {
             b.dropdown_anchor = Some(gear);
         }
-        b.push(gear, Some(Id::Select(Select::Menu)), true, Kind::IconButton { icon: Icon::Settings, framed: false });
+        b.push(gear, Some(Id::Select(Select::Menu)), true, Kind::IconButton { icon: Icon::Settings, face: IconFace::Bare });
         // Feedback and bug reports (`feedback_form.rs`).
         let bug = Rect { x: gear.x - 4.0 - CONTROL_H, ..gear };
         b.feedback_anchor = Some(bug);
-        b.push(bug, Some(Id::Feedback), true, Kind::IconButton { icon: Icon::Bug, framed: false });
+        b.push(bug, Some(Id::Feedback), true, Kind::IconButton { icon: Icon::Bug, face: IconFace::Bare });
 
-        // Once a new version is known: "Update to X.Y.Z", which installs
-        // it. During a recording it is faded, with the reason after it;
-        // while the update downloads, the status instead.
+        // Once a new version is known, a blue button beside the bug installs
+        // it. While it can't (a recording, a check, the download itself),
+        // it is faded, with the reason before it: a faded button has no
+        // tooltip.
         let mut right = bug.x - 2.0 * GRID;
-        if let Some(release) = &self.model.update.available {
+        if self.model.update.available.is_some() {
             let blocked = self.install_blocked();
-            let mut x = bug.x - GRID;
-            if self.model.update.downloading {
-                let s = blocked.unwrap_or_default();
-                let sw = text.measure(&s, Font::ControlMedium) + 1.0;
-                x -= LINK_INSET + sw;
-                b.label(Rect::new(x, close.y, sw, CONTROL_H), s, Font::ControlMedium, Align::Leading, TEXT_SECONDARY);
-            } else {
-                let enabled = blocked.is_none();
-                if let Some(why) = blocked {
-                    let ww = text.measure(&why, Font::Caption) + 1.0;
-                    x -= LINK_INSET + ww;
-                    b.label(Rect::new(x, close.y, ww, CONTROL_H), why, Font::Caption, Align::Leading, TEXT_TERTIARY);
-                }
-                let (bw, kind) = button(text, &format!("Update to {}", release.version), None, ButtonStyle::Link, None, None);
-                x -= bw;
-                b.push(Rect::new(x, close.y, bw, CONTROL_H), Some(Id::UpdateLink), enabled, kind);
+            let update = Rect { x: bug.x - GRID - CONTROL_H, ..bug };
+            b.push(update, Some(Id::UpdateButton), blocked.is_none(), Kind::IconButton { icon: Icon::Download, face: IconFace::Accent });
+            let mut x = update.x;
+            if let Some(why) = blocked {
+                let ww = text.measure(&why, Font::Caption) + 1.0;
+                x -= GRID + ww;
+                b.label(Rect::new(x, close.y, ww, CONTROL_H), why, Font::Caption, Align::Leading, TEXT_SECONDARY);
             }
             right = x - 2.0 * GRID;
         }
@@ -713,7 +717,7 @@ impl Panel {
         chips.truncate(n);
         let mut x = ((w - group_w(&chips)) / 2.0).round().min(right - group_w(&chips)).max(left);
         let icon = if self.model.replay_on { Icon::Pause } else { Icon::Play };
-        b.push(Rect::new(x, close.y, CONTROL_H, CONTROL_H), Some(Id::PauseReplay), true, Kind::IconButton { icon, framed: true });
+        b.push(Rect::new(x, close.y, CONTROL_H, CONTROL_H), Some(Id::PauseReplay), true, Kind::IconButton { icon, face: IconFace::Raised });
         x += CONTROL_H + GRID;
         for (cw, kind) in chips {
             b.push(Rect::new(x, close.y, cw, CONTROL_H), None, true, kind);
@@ -938,7 +942,7 @@ impl Panel {
         let detail = number.map(|n| (n, text.measure(&format!("{label} "), Font::Control)));
         self.push_select(b, max, Select::MaxBitrate, false, label, detail);
         let info = Rect { x: max.right() + GRID, w: CONTROL_H, ..max };
-        b.push(info, Some(Id::QualityInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
+        b.push(info, Some(Id::QualityInfo), true, Kind::IconButton { icon: Icon::Info, face: IconFace::Raised });
         y += pitch;
 
         // Codec, with the resolution being captured beside it (read-only:
@@ -963,7 +967,7 @@ impl Panel {
         let (min_len, max_len) = super::panel::LENGTH_RANGE;
         let secs = cfg.replay.seconds;
         let down = control(y, CONTROL_H);
-        b.push(down, Some(Id::LengthDown), secs > min_len, Kind::IconButton { icon: Icon::Minus, framed: true });
+        b.push(down, Some(Id::LengthDown), secs > min_len, Kind::IconButton { icon: Icon::Minus, face: IconFace::Raised });
         let editing = self.length_edit.is_some();
         let current = format::short_length(secs as u64);
         let (field_text, placeholder) = match &self.length_edit {
@@ -977,7 +981,7 @@ impl Panel {
         let field = Rect { x: down.right() + GRID, w: field_w, ..down };
         b.push(field, Some(Id::LengthField), true, Kind::Field { text: field_text, text_w, placeholder, active: editing });
         let up = Rect { x: field.right() + GRID, ..down };
-        b.push(up, Some(Id::LengthUp), secs < max_len, Kind::IconButton { icon: Icon::Plus, framed: true });
+        b.push(up, Some(Id::LengthUp), secs < max_len, Kind::IconButton { icon: Icon::Plus, face: IconFace::Raised });
 
         let list = Rect { x: up.right() + 2.0 * GRID, w: SHORT_SELECT_W, ..down };
         let warning = self.storage_warning();
@@ -985,7 +989,7 @@ impl Panel {
         let mut end = list.right();
         if self.storage_info().is_some() {
             let info = Rect { x: list.right() + GRID, w: CONTROL_H, ..list };
-            b.push(info, Some(Id::BufferInfo), true, Kind::IconButton { icon: Icon::Info, framed: true });
+            b.push(info, Some(Id::BufferInfo), true, Kind::IconButton { icon: Icon::Info, face: IconFace::Raised });
             end = info.right();
         }
 
@@ -1085,7 +1089,7 @@ impl Panel {
         let heard = sound && volume > 0;
         let mute = control(y, CONTROL_H);
         let icon = if heard { Icon::Speaker } else { Icon::SpeakerMuted };
-        b.push(mute, Some(Id::Mute), true, Kind::IconButton { icon, framed: true });
+        b.push(mute, Some(Id::Mute), true, Kind::IconButton { icon, face: IconFace::Raised });
         let reading_w = text.measure("100%", Font::Control) + 1.0;
         let (bw, kind) = button(text, "Test", None, ButtonStyle::Secondary, None, None);
         // On a panel too narrow for the row the slider gives way first, down
@@ -1323,19 +1327,25 @@ impl Panel {
             Kind::Button { label, label_w, hint, style, dot, icon } => {
                 paint_button(t, text, r, s, *style, label, *label_w, hint.as_ref(), *dot, *icon);
             }
-            Kind::IconButton { icon, framed } => {
+            Kind::IconButton { icon, face: icon_face } => {
                 let k = if s.enabled { 1.0 } else { DISABLED };
-                let fg = if *framed {
-                    raised(t, r, RADIUS, face(s).fade(k), HAIRLINE.fade(k), k);
-                    TEXT
-                } else {
-                    // A bare icon button gets a veil on hover only.
-                    if s.pressed {
-                        t.fill_round(r, RADIUS, Color::white(0.12));
-                    } else if s.hover {
-                        t.fill_round(r, RADIUS, Color::white(0.08));
+                let fg = match icon_face {
+                    IconFace::Raised => {
+                        raised(t, r, RADIUS, face(s).fade(k), HAIRLINE.fade(k), k);
+                        TEXT
                     }
-                    if s.hover { TEXT } else { TEXT_SECONDARY }
+                    IconFace::Accent => {
+                        raised(t, r, RADIUS, accent_face(s).fade(k), ACCENT_BORDER.fade(k), k);
+                        TEXT
+                    }
+                    IconFace::Bare => {
+                        if s.pressed {
+                            t.fill_round(r, RADIUS, Color::white(0.12));
+                        } else if s.hover {
+                            t.fill_round(r, RADIUS, Color::white(0.08));
+                        }
+                        if s.hover { TEXT } else { TEXT_SECONDARY }
+                    }
                 };
                 paint_icon(t, *icon, r, fg.fade(k));
             }
@@ -1553,6 +1563,17 @@ fn face(s: State) -> Color {
     }
 }
 
+/// `face` in the accent: the primary buttons and the header's update button.
+fn accent_face(s: State) -> Color {
+    if s.pressed {
+        ACCENT_PRESSED
+    } else if s.hover {
+        ACCENT_HOVER
+    } else {
+        ACCENT
+    }
+}
+
 /// A raised shape: halo outside, fill, 1px border inside. `k` dims the halo
 /// with the rest for disabled controls (fill and border come pre-faded).
 fn raised(t: &Target, r: Rect, radius: f32, fill: Color, border: Color, k: f32) {
@@ -1648,14 +1669,7 @@ fn paint_button(
     let k = if s.enabled { 1.0 } else { DISABLED };
     let (fg, kbd_bg, kbd_border) = match style {
         ButtonStyle::Primary => {
-            let bg = if s.pressed {
-                ACCENT_PRESSED
-            } else if s.hover {
-                ACCENT_HOVER
-            } else {
-                ACCENT
-            };
-            raised(t, r, RADIUS, bg.fade(k), ACCENT_BORDER.fade(k), k);
+            raised(t, r, RADIUS, accent_face(s).fade(k), ACCENT_BORDER.fade(k), k);
             (TEXT, Color::black(0.16), Color::white(0.22))
         }
         ButtonStyle::Secondary => {
