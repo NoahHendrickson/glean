@@ -10,12 +10,12 @@ NVENC AV1 (or HEVC), WASAPI audio, MP4 out. It was called glean until 0.5.0 and 
    no hooks or injection, no input simulation, no topmost or see-through windows, no elevation). If a feature needs one
    of those, it isn't built: a see-through overlay is refused, whether by `WS_EX_LAYERED`, DWM blur or a transparent
    swap chain. `tests/anticheat_guard.rs` fails on forbidden names in code under `src/` or `build.rs`, strings and
-   tests included; in `src/`, only text after `//` is skipped. It can't catch everything, so check new code and crates against
-   the list by hand.
+   tests included; in `src/`, only text after `//` is skipped. It can't catch everything, so check new code and
+   crates against the list by hand.
 2. **Updates from 0.5.0 on keep working with no manual steps.** People update in the app, so a release must install
-   over any version from 0.5.0. Don't change what an installed copy relies on: the feed URL and `latest.json` fields,
-   the release asset name `reverie.exe`, the signed name and public key (all in `src/update.rs`), or the exe swap and
-   `--after-update` in `src/platform/updater.rs`. The download page links to `releases/latest/download/reverie.exe`.
+   over any version from 0.5.0. Don't change what an installed copy relies on: the feed URL, `latest.json` fields,
+   download prefix, signed name and public key (in `src/update.rs`), the exe swap and `--after-update` (in
+   `src/platform/updater.rs`), or the asset name `reverie.exe` (`scripts/release.sh`), which the download page links to.
 3. **Old settings files keep loading.** `Config` uses `deny_unknown_fields`, and a file that doesn't load is set aside
    as `reverie.toml.bad` and every setting resets. Never rename or remove a settings field; keep reading old ones and
    carry them over (see the 0.2.x audio switches and `bitrate_mbps` in `src/config.rs`), with a test that an old file
@@ -59,7 +59,7 @@ From the repo root. Times are from an Apple Silicon Mac.
 | Compile and lint `src/platform/` | `cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets --locked` | macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin): about 35 s the first time, seconds after. 0.5.2 has 7 warnings (collapsible `if`, `sort_by_key`, `chunks_exact`) in `app.rs`, `audio.rs`, `nvenc.rs` and `nvenc/tests.rs`; add none |
 | Compile the Windows tests | `cargo xwin test --no-run --target x86_64-pc-windows-msvc --locked` | macOS or Linux, about 30 s the first time. They run only on Windows: in CI, or on the PC |
 | Build `reverie.exe` | `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` | macOS or Linux, about 30 s. On Windows: `cargo build --release` |
-| Bench self-test | `node bench/bench.cjs selftest --pipeline` | Any OS with Node 20+ and ffmpeg built with libvmaf and libsvtav1, about 90 s. No GPU |
+| Bench self-test | `node bench/bench.cjs selftest --pipeline` | Any OS with Node 20+, cargo, and `ffmpeg` and `ffprobe` built with libvmaf and libsvtav1, about 90 s. No GPU |
 | Feedback relay tests | `cd feedback-relay && npm test` | Node 24, under a second. No install, no network |
 | Logo files | `cargo test --test logo_assets -- --ignored` | Any OS. Rewrites `assets/logo.svg` and `assets/reverie.ico`; commit them with a logo change |
 | NVENC bindings | `scripts/gen-nvenc-bindings.sh` | macOS with bindgen and a cargo-xwin cache. Output matches `main` |
@@ -67,14 +67,14 @@ From the repo root. Times are from an Apple Silicon Mac.
 On macOS and Linux, `cargo test` never compiles `src/platform/` (about 140 of its tests). After changing it, run the
 `cargo xwin` checks and rely on CI for its tests. Not run for this file, and not in CI:
 
-- The overlay screenshots, `REVERIE_UI_SHOTS=<folder> cargo test --lib overlay_screenshots -- --ignored`. They need
-  Windows (software Direct2D) but no GPU or display; the PNGs are the way to see a layout change.
+- The overlay screenshots: in PowerShell, `$env:REVERIE_UI_SHOTS = '<folder>'; cargo test --lib overlay_screenshots
+  -- --ignored`. They need Windows (software Direct2D) but no GPU or display; the PNGs show a layout change.
 - The hardware tests, `cargo test --lib -- --ignored hardware_`, and live benchmark runs, `node bench/bench.cjs run`.
   They need the owner's Windows PC with its NVIDIA GPU: ask the owner, who runs them or says when the PC is free.
   Benchmarks keep GPU load low on purpose (see bench/README.md).
 
-Don't run plain `cargo test -- --ignored`: it also rewrites the logo files and fails the bench and screenshot tests,
-which need their environment variables.
+Don't run plain `cargo test -- --ignored`: on Windows it starts the hardware tests, the bench and screenshot tests
+fail without their environment variables, and it can rewrite the logo files.
 
 **Formatting:** there is no rustfmt config, and the code is not rustfmt-formatted. Don't run `cargo fmt` (it rewrites
 almost every file). Match the style around you; most lines stay under 120 characters.
