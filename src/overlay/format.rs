@@ -167,18 +167,15 @@ pub fn quality_choice_detail(cfg: &Config, capture: Option<(u32, u32)>, option: 
     }
     let seconds = cfg.replay.seconds;
     let basis = EstimateBasis::new(cfg, capture);
-    let at = if basis.measured { MEASURED_AT } else { "" };
+    // Short, so the longest replay still fits the list's widest.
+    let at = if basis.measured { " (1440p120)" } else { "" };
     format!("est. {} per {} clip{at}", basis.clip(option, seconds), short_length(u64::from(seconds)))
 }
-
-/// Where the busy figures were measured, said when the capture size isn't
-/// known and the estimates are for there.
-const MEASURED_AT: &str = " at 1440p 120 fps";
 
 /// What each quality option is for, in a few words.
 fn quality_words(option: QualityOption) -> &'static str {
     match option {
-        QualityOption::Normal => "good in fast action, smallest files",
+        QualityOption::Normal => "everyday clips, smallest files",
         QualityOption::High => "clean in fast action, smaller files",
         QualityOption::Ultra => "finest detail for editing, larger files",
     }
@@ -194,12 +191,12 @@ fn quality_words(option: QualityOption) -> &'static str {
 pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String> {
     let custom = cfg.quality_option().is_none();
     let basis = EstimateBasis::new(cfg, capture);
-    let at = if basis.measured { MEASURED_AT } else { "" };
+    let at = if basis.measured { " at 1440p 120 fps" } else { "" };
     let max_mbps = basis.max_mbps;
     let replay_secs = cfg.replay.seconds;
     let length = short_length(u64::from(replay_secs));
     let options = [
-        (QualityOption::Normal, "Normal: good in fast action, smallest files."),
+        (QualityOption::Normal, "Normal: everyday clips, smallest files."),
         (QualityOption::High, "High: clean in fast action, smaller files."),
         (QualityOption::Ultra, "Ultra: finest detail, for editing or zooming in, larger files."),
     ];
@@ -354,7 +351,7 @@ mod tests {
         assert_eq!(
             quality_tooltip(&cfg, capture),
             [
-                "Normal: good in fast action, smallest files.",
+                "Normal: everyday clips, smallest files.",
                 "In a busy game: a 30 s clip is about 431 MB, a 1 min 30 s clip about 1.3 GB.",
                 "High: clean in fast action, smaller files.",
                 "In a busy game: a 30 s clip is about 694 MB, a 1 min 30 s clip about 2.1 GB.",
@@ -392,7 +389,7 @@ mod tests {
         assert_eq!(
             quality_tooltip(&cfg, capture),
             [
-                "Normal: good in fast action, smallest files.",
+                "Normal: everyday clips, smallest files.",
                 "High: clean in fast action, smaller files.",
                 "Ultra: finest detail, for editing or zooming in, larger files.",
                 "Now a custom setting from reverie.toml; picking one replaces it.",

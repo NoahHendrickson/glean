@@ -2578,13 +2578,13 @@ mod tests {
         // Capture size not known yet: 1440p120's figures, whatever the frame
         // rate, and the row says so, as the tooltip does.
         p.model.capture_size = None;
-        assert_eq!(details(&p)[1], "est. 1.4 GB per 1 min clip at 1440p 120 fps");
+        assert_eq!(details(&p)[1], "est. 1.4 GB per 1 min clip (1440p120)");
         assert!(p.tooltip(Id::QualityInfo).unwrap()[3].starts_with("In a busy game at 1440p 120 fps: "));
         // Custom settings get no estimate: what each option is for instead.
         let p = panel(Config::from_toml("[video]\nquality = 30\n").unwrap());
         assert_eq!(
             details(&p),
-            ["good in fast action, smallest files", "clean in fast action, smaller files", "finest detail for editing, larger files"]
+            ["everyday clips, smallest files", "clean in fast action, smaller files", "finest detail for editing, larger files"]
         );
     }
 

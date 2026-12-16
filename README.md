@@ -29,7 +29,7 @@ For AV1 at 120 fps or more with at least one bit per three pixels per frame (for
 
 The maximum bitrate (`video.max_mbps`, "Max" in Settings) is the ceiling every mode stays under. By default Reverie holds a constant quality and spends only what the scene needs, up to that maximum. Settings offers three quality options:
 
-- **Normal**: good in fast action, the smallest files. AV1 level 25 (HEVC 20).
+- **Normal**: everyday clips, the smallest files. AV1 level 25 (HEVC 20). Picked from offline re-encodes, not yet watched in play (see below).
 - **High** (the default): clean in fast action, smaller files. AV1 level 20 (HEVC 16).
 - **Ultra**: finest detail for editing, larger files. AV1 level 15 (HEVC 12).
 

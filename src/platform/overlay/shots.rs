@@ -395,9 +395,11 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.relayout(t);
             click(p, t, Id::Select(Select::Quality));
         }),
-        // Before capture knows its size: 1440p120's figures, said so.
+        // Before capture knows its size: 1440p120's figures, said so. With
+        // the longest replay, the widest these rows get.
         ("settings-quality-open-no-capture", |p, t| {
             p.model.capture_size = None;
+            p.model.settings.replay.seconds = 29 * 60 + 59;
             p.tab = Tab::Settings;
             p.relayout(t);
             click(p, t, Id::Select(Select::Quality));
