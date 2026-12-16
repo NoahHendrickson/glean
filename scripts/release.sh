@@ -67,7 +67,7 @@ commit=$(git rev-parse HEAD)
 on_main() {
     git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" ||
         die "couldn't fetch main from GitHub; check the connection and try again"
-    git merge-base --is-ancestor "$commit" origin/main ||
+    git merge-base --is-ancestor "$commit" refs/remotes/origin/main ||
         die "commit $commit isn't on main on GitHub; release only the merged main: git switch main && git pull"
 }
 
@@ -103,7 +103,7 @@ checks_passed() {
 }
 
 on_main
-[ "$commit" = "$(git rev-parse origin/main)" ] ||
+[ "$commit" = "$(git rev-parse refs/remotes/origin/main)" ] ||
     die "commit $commit is behind main on GitHub; release main's latest commit: git switch main && git pull"
 checks_passed
 
