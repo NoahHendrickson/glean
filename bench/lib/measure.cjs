@@ -280,6 +280,9 @@ const sampleHeader = (...names) => ['utcMs', 'systemCpuPct', 'availableMiB', ...
 function readCsv(file) {
     if (!fs.existsSync(file)) return [];
     const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+    // A sampler that died before writing its header leaves an empty file:
+    // no readings, which the coverage checks then report.
+    if (!lines.length) return [];
     const header = lines.shift().split(',');
     return lines.map(line => {
         const cells = line.split(',');
@@ -289,7 +292,7 @@ function readCsv(file) {
     });
 }
 
-const column = (rows, name) => rows.map(row => row[name]).filter(value => value !== null && value !== undefined && !Number.isNaN(value));
+const column = (rows, name) => rows.map(row => row[name]).filter(Number.isFinite);
 const average = (rows, name, digits = 2) => {
     const values = column(rows, name);
     return values.length ? round(mean(values), digits) : null;
@@ -314,6 +317,9 @@ function sourceRate(player, from, to) {
     };
 }
 
+// The nvidia-smi columns every GPU reading in the measured window needs.
+const GPU_REQUIRED = ['gpuPct', 'encoderPct', 'sessions', 'memoryMiB', 'powerW'];
+
 // What the PC spent between the run's `cost-begin` and `cost-end` events.
 function cost(runDir, player, recorderName) {
     const begin = player.events['cost-begin'];
@@ -331,18 +337,46 @@ function cost(runDir, player, recorderName) {
         gpuClockMHz: average(gpu, 'clockMHz', 0),
         gpuMemoryMiB: average(gpu, 'memoryMiB', 0),
         systemCpuPct: average(system, 'systemCpuPct'),
-        samples: gpu.length,
+        availableMiB: average(system, 'availableMiB', 0),
+        // How many readings of each kind fall in the window, and how many
+        // were due (both are taken every 500 ms): a sampler that died early
+        // would otherwise yield averages of a moment as if of the window.
+        // A GPU reading counts only if it has every number the limits and
+        // the results use (nvidia-smi can answer with "[N/A]"), and a system
+        // reading only if it has the PC's CPU and memory.
+        samples: gpu.filter(row => GPU_REQUIRED.every(name => Number.isFinite(row[name]))).length,
+        systemSamples: system.filter(row => Number.isFinite(row.systemCpuPct) && Number.isFinite(row.availableMiB)).length,
+        samplesDue: Math.floor((end.time - begin.time) / 0.5),
     };
-    const cpu = column(system, `${recorderName}CpuSec`);
+    // A watched process's columns count only if it was readable for most of
+    // the window (it may have exited, or a counter may have failed); each
+    // column is judged on its own, so a missing CPU reading doesn't take
+    // its memory or GPU readings with it.
+    const enough = (name, column) => system.length > 0 && system.filter(row => Number.isFinite(row[`${name}${column}`])).length >= 0.8 * system.length;
+    const meanOf = (name, column, digits) => (enough(name, column) ? average(system, `${name}${column}`, digits) : null);
+    // CPU cores a process used over the window, from its running total of
+    // CPU seconds; null when that column was not readable for long enough.
+    const cores = name => {
+        if (!enough(name, 'CpuSec')) return null;
+        const rows = system.filter(row => Number.isFinite(row[`${name}CpuSec`]));
+        if (rows.length < 2) return null;
+        const seconds = (rows[rows.length - 1].utcMs - rows[0].utcMs) / 1000;
+        return seconds > 0 ? round((rows[rows.length - 1][`${name}CpuSec`] - rows[0][`${name}CpuSec`]) / seconds, 4) : null;
+    };
+    const put = (key, value) => {
+        if (value !== null && value !== undefined) result[key] = value;
+    };
+    // The desktop compositor, sampled in every run.
+    put('dwmCpuCores', cores('dwm'));
+    put('dwmGpu3dPct', meanOf('dwm', 'Gpu3dPct'));
     // The recorder's columns: see PROCESS_COLUMNS.
-    if (recorderName && cpu.length > 1) {
-        const seconds = (system[system.length - 1].utcMs - system[0].utcMs) / 1000;
-        result.recorderCpuCores = round((cpu[cpu.length - 1] - cpu[0]) / seconds, 4);
-        result.recorderWorkingMiB = average(system, `${recorderName}WorkingMiB`, 1);
-        result.recorderPrivateMiB = average(system, `${recorderName}PrivateMiB`, 1);
-        result.recorderGpu3dPct = average(system, `${recorderName}Gpu3dPct`);
-        result.recorderGpuEncodePct = average(system, `${recorderName}GpuEncodePct`);
-        result.recorderGpuCopyPct = average(system, `${recorderName}GpuCopyPct`);
+    if (recorderName) {
+        put('recorderCpuCores', cores(recorderName));
+        put('recorderWorkingMiB', meanOf(recorderName, 'WorkingMiB', 1));
+        put('recorderPrivateMiB', meanOf(recorderName, 'PrivateMiB', 1));
+        put('recorderGpu3dPct', meanOf(recorderName, 'Gpu3dPct'));
+        put('recorderGpuEncodePct', meanOf(recorderName, 'GpuEncodePct'));
+        put('recorderGpuCopyPct', meanOf(recorderName, 'GpuCopyPct'));
     }
     return result;
 }

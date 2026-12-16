@@ -94,10 +94,14 @@ function fakeRun(dir, { seconds, events, clips, mode = 'reverie', expect = clips
         seconds: Array.from({ length: seconds - 1 }, (_, i) => ({ t: i + 1, presents: (i + 1) * SOURCE_HZ, fps: SOURCE_HZ, foreground: true, uncovered: true })),
     }));
     const gpu = [nvidia.HEADER];
-    const system = [measure.sampleHeader('reverie')];
+    const system = [measure.sampleHeader('reverie', 'dwm')];
+    // Recording takes 300 MiB of video memory, 200 MiB of RAM, 0.03 cores
+    // of the compositor's CPU and 1.5 points of its 3D engine over
+    // recording off.
+    const off = mode === 'off';
     for (let ms = 0; ms <= seconds * 1000; ms += 250) {
-        gpu.push([startUtcMs + ms, 40, mode === 'off' ? 0 : 20, mode === 'off' ? 0 : 1, 120, 3000, 150, 50, 2700].join(','));
-        system.push([startUtcMs + ms, 5, 20000, (ms / 1000) * 0.1, 200, 150, 4, 20, 0].join(','));
+        gpu.push([startUtcMs + ms, 40, off ? 0 : 20, off ? 0 : 1, 120, off ? 3000 : 3300, 150, 50, 2700].join(','));
+        system.push([startUtcMs + ms, 5, off ? 20000 : 19800, (ms / 1000) * 0.1, 200, 150, 4, 20, 0, (ms / 1000) * (off ? 0.05 : 0.08), 120, 400, off ? 2 : 3.5, 0, 0].join(','));
     }
     fs.writeFileSync(path.join(dir, 'nvidia.csv'), gpu.join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'samples.csv'), system.join('\n') + '\n');
@@ -300,6 +304,10 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     const cleanMetrics = judged(analyze.combine('selftest', off, runs.clean));
     const blurryMetrics = judged(analyze.combine('selftest', off, runs.blurry));
     near(cleanMetrics['selftest.cost.fpsLossPct'], 0, 0.01, 'fps loss');
+    near(cleanMetrics['selftest.cost.gpuMemoryMiBOverOff'], 300, 0.5, 'video memory over off');
+    near(cleanMetrics['selftest.cost.availableMiBDropOverOff'], 200, 0.5, 'RAM taken from programs');
+    near(cleanMetrics['selftest.cost.dwmCpuCoresOverOff'], 0.03, 0.001, 'compositor CPU over off');
+    near(cleanMetrics['selftest.cost.dwmGpu3dPctOverOff'], 1.5, 0.01, 'compositor 3D engine over off');
     const jitter = offset => Object.fromEntries(Object.entries(cleanMetrics).map(([key, value]) => [key, key.endsWith('quality.vmaf') ? value + offset : value]));
     const baseline = { metrics: compare.statistics([jitter(-0.1), jitter(0), jitter(0.1)]) };
     const same = compare.judge(cleanMetrics, baseline);
@@ -326,6 +334,47 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.equal(failed.verdict, 'fail');
     assert.ok(failed.rows.some(row => row.key === 'selftest.replay.playable' && row.verdict === 'gate'), 'a missing replay breaks a hard limit');
     log('a clip that was never saved fails the pass');
+
+    // 7b. Resource samples with holes. A process whose CPU time couldn't be
+    // read keeps its memory and GPU readings; a sampler that stopped early
+    // makes the run unusable rather than reporting a moment as the window.
+    const rewrite = (dir, edit, name = 'samples.csv') => {
+        const file = path.join(dir, name);
+        const [header, ...rows] = fs.readFileSync(file, 'utf8').trim().split('\n');
+        fs.writeFileSync(file, [header, ...edit(rows)].join('\n') + '\n');
+        return dir;
+    };
+    const noCpu = rewrite(fakeRun(path.join(workDir, 'no-cpu'), { seconds, events, clips: {} }), rows => rows.map(row => {
+        const cells = row.split(',');
+        cells[3] = '';
+        return cells.join(',');
+    }));
+    const holed = (await analyze.analyzeRun(noCpu, sceneData)).details.cost;
+    assert.equal(holed.recorderCpuCores, undefined, 'no recorder CPU without CPU readings');
+    near(holed.recorderPrivateMiB, 150, 0.01, 'recorder RAM without CPU readings');
+    near(holed.recorderGpuEncodePct, 20, 0.01, 'recorder encode engine without CPU readings');
+    const short = rewrite(fakeRun(path.join(workDir, 'short'), { seconds, events, clips: {} }), rows => rows.slice(2, 3));
+    const cut = await analyze.analyzeRun(short, sceneData);
+    assert.ok(cut.problems.some(problem => /system readings/.test(problem)), `a sampler that stopped early: ${cut.problems}`);
+    // nvidia-smi rows that came back "[N/A]" are written with empty cells,
+    // and don't count as readings.
+    const blank = rewrite(fakeRun(path.join(workDir, 'gpu-blank'), { seconds, events, clips: {} }), rows => rows.map(row => {
+        const cells = row.split(',');
+        return [cells[0], ...cells.slice(1).map(() => '')].join(',');
+    }), 'nvidia.csv');
+    const unread = await analyze.analyzeRun(blank, sceneData);
+    assert.ok(unread.problems.some(problem => /GPU readings/.test(problem)), `GPU rows without numbers: ${unread.problems}`);
+    // A sampler that died before its header leaves an empty file.
+    const emptyDir = fakeRun(path.join(workDir, 'empty-samples'), { seconds, events, clips: {} });
+    fs.writeFileSync(path.join(emptyDir, 'samples.csv'), '');
+    const empty = await analyze.analyzeRun(emptyDir, sceneData);
+    assert.ok(empty.problems.some(problem => /0 complete system readings/.test(problem)), `an empty sample file: ${empty.problems}`);
+    // Instant Replay's process rows are optional in a comparison; Reverie's are not.
+    const withProcess = { 'test.cost.recorderCpuCores': 0.05, 'test.cost.gpuPctOverOff': 5 };
+    const withoutProcess = { 'test.cost.gpuPctOverOff': 5 };
+    assert.equal(compare.judge(withoutProcess, { metrics: compare.statistics([withProcess]) }, 'nvidia').verdict, 'pass');
+    assert.equal(compare.judge(withoutProcess, { metrics: compare.statistics([withProcess]) }, 'reverie').verdict, 'fail');
+    log('process readings with holes are kept apart, a short sampler is caught');
 
     // 8. Reverie's replay ring and MP4 writers, fed the clean stream.
     if (withPipeline) {

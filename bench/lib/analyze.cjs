@@ -66,7 +66,21 @@ async function analyzeRun(runDir, sceneData) {
     };
 
     const spent = measure.cost(runDir, player, run.recorder ? run.recorder.name : null);
+    // Instant Replay's process is found when it starts; if another one held
+    // its encoder by the end, the process rows describe the wrong program.
+    if (run.recorder && run.recorder.process && run.recorder.process.changed) {
+        for (const key of Object.keys(spent)) if (key.startsWith('recorder')) delete spent[key];
+        details.processChanged = run.recorder.process.changed;
+    }
     details.cost = spent;
+    // Too few readings in the window (a sampler that stopped early) would
+    // pass the moment they cover off as the whole window.
+    // A window under a second (a source that stalled between its marks) has
+    // too few readings to judge at all.
+    if (spent.samplesDue !== undefined && spent.samplesDue < 2) problems.push(`the measured window was under a second (${spent.samplesDue} readings were due)`);
+    for (const [kind, count] of [['GPU', spent.samples], ['system', spent.systemSamples]]) {
+        if (spent.samplesDue && !(count >= 0.8 * spent.samplesDue)) problems.push(`only ${count} complete ${kind} readings of ${spent.samplesDue} due were taken in the measured window`);
+    }
     if (run.mode === 'off') {
         put('off', spent);
         // With nothing recording, a slow source or a busy encoder is the PC's doing.
@@ -155,6 +169,13 @@ function combine(name, off, recorded) {
         over('gpuPctOverOff', 'gpuPct');
         over('gpuPowerWOverOff', 'gpuPowerW', 1);
         over('systemCpuPctOverOff', 'systemCpuPct');
+        over('gpuMemoryMiBOverOff', 'gpuMemoryMiB', 0);
+        over('dwmCpuCoresOverOff', 'dwmCpuCores', 4);
+        over('dwmGpu3dPctOverOff', 'dwmGpu3dPct');
+        // Memory available to programs, which recording takes away from.
+        if (typeof a['off.availableMiB'] === 'number' && typeof b['cost.availableMiB'] === 'number') {
+            metrics[`${name}.cost.availableMiBDropOverOff`] = round(a['off.availableMiB'] - b['cost.availableMiB'], 0);
+        }
         const loss = (to, from) => {
             if (a[`off.${from}`] > 0 && typeof b[`cost.${from}`] === 'number') {
                 metrics[`${name}.cost.${to}`] = round((100 * (a[`off.${from}`] - b[`cost.${from}`])) / a[`off.${from}`], 2);

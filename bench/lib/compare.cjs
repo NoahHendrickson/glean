@@ -47,7 +47,10 @@ function tolerance(key, base) {
 //   'ok'           within the tolerance
 //   'new'          no baseline value to compare with
 //   'info'         reported, not judged
-function judge(metrics, baseline) {
+// `recorder` is the kind the result measured. For Instant Replay the
+// recorder's own process rows are optional: results from before they were
+// sampled have none, and a run whose process changed drops them.
+function judge(metrics, baseline, recorder = null) {
     const rows = [];
     for (const key of Object.keys(metrics).sort()) {
         const value = metrics[key];
@@ -72,7 +75,8 @@ function judge(metrics, baseline) {
     }
     // Metrics the baseline has and this run lacks would otherwise vanish silently.
     const missing = baseline && baseline.metrics
-        ? Object.keys(baseline.metrics).filter(key => describe(key).better && !describe(key).optional && typeof metrics[key] !== 'number')
+        ? Object.keys(baseline.metrics).filter(key => describe(key).better && !describe(key).optional && typeof metrics[key] !== 'number'
+            && !(recorder === 'nvidia' && /\.cost\.recorder/.test(key)))
         : [];
     const count = verdict => rows.filter(row => row.verdict === verdict).length;
     const failed = count('gate') + count('regression') + count('changed') + missing.length > 0;
@@ -164,7 +168,7 @@ function assess(result, baseline, baselineName) {
             baseline = { ...baseline, metrics: Object.fromEntries(Object.entries(baseline.metrics).filter(([key]) => ran.has(key.split('.')[0]))) };
         }
     }
-    const verdict = judge(result.metrics, baseline);
+    const verdict = judge(result.metrics, baseline, result.target ? result.target.kind : null);
     return { verdict, notes, baseline, comparable: reasons.length === 0, headline: headline(result.valid, verdict) };
 }
 
