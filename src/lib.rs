@@ -14,6 +14,8 @@ pub mod config;
 pub mod disk_ring;
 pub mod feedback;
 pub mod frame_wait;
+pub mod still;
+pub mod thrift;
 pub mod health;
 pub mod holds;
 pub mod hotkey;

@@ -41,6 +41,12 @@ impl OutputQueue {
         self.released
     }
 
+    /// Frames in the encoder between ticks on the fixed schedule, or 0 when
+    /// groups are read back together.
+    pub(super) fn keeps(&self) -> usize {
+        if self.keep == 0 { 0 } else { self.keep + 1 }
+    }
+
     fn first(&self) -> usize {
         (self.next + POOL - self.pending) % POOL
     }

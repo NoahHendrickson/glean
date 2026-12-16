@@ -37,6 +37,13 @@
 //! tick took only that one frame (its own was never captured), the cause is
 //! unclear, and the hold is counted as such.
 //!
+//! While a game runs fast and steady the pool may have one buffer free between
+//! ticks (`crate::thrift`). A tick then takes one frame at most, the first
+//! composed after the last read, so none is thrown away, its age is nearer a
+//! frame interval, and the capture gap of a hold that follows reads longer by
+//! as much. There a tick that reads half a frame late frees the buffer late,
+//! and the hold after it is the video loop's.
+//!
 //! Compositor times are `Direct3D11CaptureFrame::SystemRelativeTime`, QPC in
 //! 100 ns units, the same clock as the tick (`platform::clock::now_hns`).
 //!
@@ -71,20 +78,27 @@ const MAX_HOLD_TICKS: u32 = 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Drain {
     /// Frames taken. 0: nothing new on screen since the last tick. More than
-    /// one: all but the newest were thrown away.
+    /// one: all but one were thrown away.
     pub frames: u32,
     /// Compositor time of the oldest frame taken, if Windows gave it.
     pub oldest: Option<i64>,
-    /// Compositor time of the newest frame taken (the one encoded).
+    /// Compositor time of the newest frame taken.
     pub newest: Option<i64>,
+    /// Compositor time of the frame encoded: the newest, but for a tick that
+    /// finds two while `crate::thrift` wants the first.
+    pub encoded: Option<i64>,
     /// The tick found nothing at first and waited for a frame
     /// (`crate::frame_wait`); `frames` is what it had in the end. Set by the
     /// video loop, never by `Capture::latest`.
     pub waited: bool,
+    /// The pool had one buffer free since the last tick, so Windows kept
+    /// only the first frame after that tick's read: `frames` is 1 at most,
+    /// and none was thrown away.
+    pub one_buffer: bool,
 }
 
 impl Drain {
-    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None, waited: false };
+    pub const NONE: Drain = Drain { frames: 0, oldest: None, newest: None, encoded: None, waited: false, one_buffer: false };
 }
 
 /// One hold during busy picture.
@@ -145,6 +159,8 @@ struct Before {
     /// (`crate::frame_wait`): it read late on purpose, so `half_late` and
     /// `took_next` say nothing about the video loop.
     waited: bool,
+    /// `Drain::one_buffer`.
+    one_buffer: bool,
 }
 
 /// Counts held frames and why they happened. See the module docs.
@@ -244,7 +260,7 @@ impl HoldTracker {
             thrown: drain.frames.saturating_sub(1),
             waited: drain.waited,
             waited_got: drain.waited && new,
-            age_bucket: if new && busy { drain.newest.map(|t| age_bucket(read_at - t)) } else { None },
+            age_bucket: if new && busy { drain.encoded.map(|t| age_bucket(read_at - t)) } else { None },
         };
         self.totals.ticks.add(&facts);
         self.slot(tick).ticks.add(&facts);
@@ -276,8 +292,10 @@ impl HoldTracker {
                 cause: if before.late
                     || self.run_late
                     || (!before.waited && before.frames > 1 && before.took_next == Some(true))
+                    || (!before.waited && before.one_buffer && before.half_late)
                 {
-                    // The tick before read late and took this tick's frame too.
+                    // The tick before read late and took this tick's frame
+                    // too, or freed the buffer too late for it.
                     Cause::LoopLate
                 } else if !before.waited
                     && (before.took_next == Some(true)
@@ -299,6 +317,7 @@ impl HoldTracker {
             half_late: read_at - tick >= self.frame / 2,
             took_next: drain.newest.map(|n| n - tick >= self.frame / 2),
             waited: drain.waited,
+            one_buffer: drain.one_buffer,
         });
         self.empty_run = 0;
     }

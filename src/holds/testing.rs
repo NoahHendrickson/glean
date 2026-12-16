@@ -50,6 +50,7 @@ pub(super) fn samples(first: i64, ticks: i64, frames: &[F], read: impl Fn(i64) -
             let f = frames[next];
             drain.oldest = drain.oldest.or(Some(f.stamp));
             drain.newest = Some(f.stamp);
+            drain.encoded = drain.newest;
             drain.frames += 1;
             next += 1;
         }

@@ -4,6 +4,10 @@
 //! Protected content (DRM video, capture-excluded windows) comes through as
 //! black, and capture keeps running.
 
+mod recovery;
+
+pub(super) use recovery::Recovery;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,10 +29,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{BOOL, Interface, PCWSTR, factory};
+use windows::core::{BOOL, IUnknown, Interface, PCWSTR, factory};
 
 use crate::holds::Drain;
 use crate::media::HNS_PER_SECOND;
+use crate::thrift::Buffers;
 
 /// The minimum time between captured frames asked of Windows, in 100 ns
 /// units: 1 ms, which is every frame on monitors up to 1000 Hz. Not 0: early
@@ -36,21 +41,31 @@ use crate::media::HNS_PER_SECOND;
 /// and stay at 60 frames a second.
 const EVERY_FRAME_HNS: i64 = HNS_PER_SECOND / 1000;
 
-/// How many frames the capture pool holds. Windows delivers nothing while
-/// the pool is full, so on a monitor faster than the recording the pool can
-/// fill before the encoder's next tick, and the tick then takes a frame up
-/// to one tick old. That is deliberate. A third frame was tried at 240 Hz
-/// and 120 fps: a tick whose timing let it take three frames left the next
-/// tick one or none, and two benchmark passes had 3 repeated frames between
-/// them, against none in seven passes with two.
+/// How many frames the capture pool holds while each is copied and handed
+/// back at once. While the encoder keeps frames, this many more than it
+/// keeps. Windows delivers nothing while the pool is full, so on a monitor
+/// faster than the recording the pool can fill before the encoder's next
+/// tick, and the tick then takes a frame up to one tick old. That is
+/// deliberate. A third frame was tried at 240 Hz and 120 fps: a tick whose
+/// timing let it take three frames left the next tick one or none, and two
+/// benchmark passes had 3 repeated frames between them, against none in
+/// seven passes with two.
 const POOL_FRAMES: i32 = 2;
 
 pub struct Capture {
+    monitor: HMONITOR,
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     winrt_device: IDirect3DDevice,
     size: SizeInt32,
+    /// Frames the pool has room for beyond `POOL_FRAMES`, for the encoder to
+    /// keep.
+    kept: usize,
+    /// What to leave free until the next read, and which frame that takes.
+    buffers: Buffers,
+    /// A frame held back so that one buffer is free, not two.
+    spare: Option<Direct3D11CaptureFrame>,
     /// Set by the item's `Closed` event.
     closed: Arc<AtomicBool>,
     /// The captured monitor's device name, e.g. `\\.\DISPLAY1`.
@@ -61,13 +76,16 @@ pub struct Frame {
     pub texture: ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
-    /// What this call took from the pool, for `crate::holds`: how many
-    /// frames (all but this one thrown away) and the compositor times of the
-    /// oldest and of this one. Its `waited` is false here: the video loop
-    /// sets it.
+    /// What this call took from the pool: how many frames (all but this one
+    /// thrown away) and the compositor times of the oldest and the newest,
+    /// one of which this is (`Buffers`). Its `waited` is false here: the video
+    /// loop sets it.
     pub drain: Drain,
-    // Keeps the pool buffer alive until the copy is issued.
-    _frame: Direct3D11CaptureFrame,
+    /// The pool has room for the encoder to keep it.
+    pub lendable: bool,
+    // Keeps the pool buffer from being written again: until the copy is
+    // issued, or while the encoder reads it (`Frame::buffer`).
+    frame: Direct3D11CaptureFrame,
 }
 
 /// The monitor at `index` in enumeration order, with 0 meaning the primary.
@@ -89,8 +107,43 @@ pub fn monitor(index: u32) -> HMONITOR {
         .unwrap_or_else(|| unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })
 }
 
+impl Frame {
+    /// The hold on the pool buffer behind `texture`: Windows doesn't write
+    /// to it again until this is dropped.
+    pub fn buffer(&self) -> Result<IUnknown> {
+        Ok(self.frame.cast()?)
+    }
+}
+
 impl Capture {
-    pub fn new(device: &ID3D11Device, monitor: HMONITOR) -> Result<Self> {
+    /// Starts capturing `monitor`, with room in the pool for an encoder to
+    /// keep `kept` frames. The first frame, the screen as it is, comes at
+    /// once, however still the screen.
+    pub fn new(device: &ID3D11Device, monitor: HMONITOR, kept: usize) -> Result<Self> {
+        // Windows 11 allows unpackaged desktop apps to hide the yellow
+        // capture border without a prompt. If Windows refuses, capture
+        // still works with the border.
+        let request_access = || {
+            if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+                let _ = op.join();
+            }
+        };
+        let log_interval = |refresh, interval| match interval {
+            Ok(()) => log::info!("capture: {refresh} Hz monitor, taking every frame"),
+            Err(e) => log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})"),
+        };
+        Self::start(device, monitor, kept, request_access, log_interval)
+    }
+
+    /// Ask for access just before setting the border and report the interval
+    /// while it is known, even if starting capture then fails.
+    fn start(
+        device: &ID3D11Device,
+        monitor: HMONITOR,
+        kept: usize,
+        request_access: impl FnOnce(),
+        report_interval: impl FnOnce(u32, windows::core::Result<()>),
+    ) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForMonitor(monitor) }.context("creating capture item for monitor")?;
@@ -102,17 +155,12 @@ impl Capture {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            POOL_FRAMES,
+            Self::pool_size(kept),
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
 
-        // Windows 11: no yellow capture border. Unpackaged desktop apps are
-        // allowed this without a prompt; if Windows refuses (older builds),
-        // capture still works, just with the border.
-        if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
-            let _ = op.join();
-        }
+        request_access();
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(true);
         // Ask for every frame the screen produces. Left alone, Windows hands
@@ -125,10 +173,8 @@ impl Capture {
         // arriving roughly once per encoder tick, some were missed in bursts
         // when the two lined up.
         let refresh = refresh_hz(monitor);
-        match session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: EVERY_FRAME_HNS }) {
-            Ok(()) => log::info!("capture: {refresh} Hz monitor, taking every frame"),
-            Err(e) => log::info!("capture: {refresh} Hz monitor; frame interval not supported here ({e})"),
-        }
+        let interval = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: EVERY_FRAME_HNS });
+        report_interval(refresh, interval);
         // The item closes if the monitor goes away (unplugged, powered off,
         // a display mode change). No more frames come after that, so the
         // video thread checks `is_closed` and restarts capture.
@@ -140,7 +186,43 @@ impl Capture {
         }))
         .context("watching the capture item")?;
         session.StartCapture()?;
-        Ok(Self { _item: item, pool, session, winrt_device, size, closed, device: device_name(monitor) })
+        Ok(Self {
+            monitor,
+            _item: item,
+            pool,
+            session,
+            winrt_device,
+            size,
+            kept,
+            buffers: Buffers::Both,
+            spare: None,
+            closed,
+            device: device_name(monitor),
+        })
+    }
+
+    /// How many frames the encoder may keep (`Capture::new`).
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+
+    /// Goes on with the pool there is, which has room for more than `kept`.
+    pub fn settle_for(&mut self, kept: usize) {
+        self.kept = kept;
+    }
+
+    /// What to leave free until the next read (`crate::thrift`). For one
+    /// buffer, a frame is held back: the next read's second, if this one's
+    /// wasn't.
+    pub fn leave_free(&mut self, buffers: Buffers) {
+        self.buffers = buffers;
+        if buffers != Buffers::One {
+            self.spare = None;
+        }
+    }
+
+    fn pool_size(kept: usize) -> i32 {
+        kept as i32 + POOL_FRAMES
     }
 
     /// Whether the monitor went away. Capture must be started again.
@@ -153,29 +235,36 @@ impl Capture {
         self.device.as_deref()
     }
 
-    /// The newest frame captured since the last call, if any. Older queued
-    /// frames are dropped (we only ever need the latest image).
-    pub fn latest(&mut self) -> Result<Option<Frame>> {
-        let mut newest: Option<Direct3D11CaptureFrame> = None;
-        let mut drain = Drain::NONE;
+    /// The newest frame captured since the last call, if any, or the first
+    /// (`leave_free`). When only one buffer should be free, the pool's
+    /// second frame is held as a spare. The rest are dropped.
+    pub fn take(&mut self) -> Result<Option<Frame>> {
+        let mut taken: Option<Direct3D11CaptureFrame> = None;
+        let mut drain = Drain { one_buffer: self.spare.is_some(), ..Drain::NONE };
         while let Ok(frame) = self.pool.TryGetNextFrame() {
+            drain.newest = compositor_time(&frame);
             if drain.frames == 0 {
-                drain.oldest = compositor_time(&frame);
+                drain.oldest = drain.newest;
             }
             drain.frames += 1;
-            newest = Some(frame);
+            if taken.is_none() || self.buffers == Buffers::Both {
+                drain.encoded = drain.newest;
+                taken = Some(frame);
+            } else if self.spare.is_none() {
+                self.spare = Some(frame);
+            }
         }
-        let Some(frame) = newest else { return Ok(None) };
-        drain.newest = if drain.frames == 1 { drain.oldest } else { compositor_time(&frame) };
+        let Some(frame) = taken else { return Ok(None) };
         let content = frame.ContentSize()?;
         if content.Width != self.size.Width || content.Height != self.size.Height {
             // Resolution changed: resize the pool; the caller restarts the
             // encoder when it sees a different frame size.
             self.size = content;
+            self.spare = None;
             self.pool.Recreate(
                 &self.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                POOL_FRAMES,
+                Self::pool_size(self.kept),
                 content,
             )?;
         }
@@ -183,7 +272,7 @@ impl Capture {
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
-        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, drain, _frame: frame }))
+        Ok(Some(Frame { texture, width: desc.Width, height: desc.Height, drain, lendable: self.kept > 0, frame }))
     }
 }
 
@@ -202,7 +291,7 @@ pub fn device_name(monitor: HMONITOR) -> Option<String> {
 }
 
 /// The monitor's current refresh rate in Hz, or 0 if Windows doesn't say.
-/// Only for the log.
+/// For the log.
 fn refresh_hz(monitor: HMONITOR) -> u32 {
     display_mode(monitor).map_or(0, |(_, _, hz)| hz)
 }
@@ -241,5 +330,31 @@ impl Drop for Capture {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "captures the screen of the Windows PC it runs on"]
+    fn hardware_a_new_capture_hands_over_a_still_screen_at_once() -> Result<()> {
+        let (device, _context) = crate::platform::video::create_device()?;
+        for kept in [0, 5, 5, 0] {
+            let started = Instant::now();
+            let mut capture = Capture::new(&device, monitor(0), kept)?;
+            let frame = loop {
+                if let Some(frame) = capture.take()? {
+                    break frame;
+                }
+                anyhow::ensure!(started.elapsed() < Duration::from_secs(1), "no frame with {kept} kept");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(frame.lendable, kept > 0);
+            println!("{kept} kept: first frame after {:?}", started.elapsed());
+        }
+        Ok(())
     }
 }

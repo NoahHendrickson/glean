@@ -291,7 +291,9 @@ mod tests {
         let mut t = HoldTracker::new(fps as u32);
         let seconds = SLOTS as i64 + 100;
         for i in 0..seconds * fps {
-            t.tick(i * frame, i * frame + WAKE, Drain { frames: 1, oldest: Some(i * frame), newest: Some(i * frame), waited: false });
+            let composed = Some(i * frame);
+            let drain = Drain { frames: 1, oldest: composed, newest: composed, encoded: composed, ..Drain::NONE };
+            t.tick(i * frame, i * frame + WAKE, drain);
         }
         let end = seconds * HNS_PER_SECOND;
         assert!(!t.stats_between(0, end).complete);
