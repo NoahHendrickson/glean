@@ -187,8 +187,10 @@ fn quality_words(option: QualityOption) -> &'static str {
 /// maximum bitrate, what Auto does, and that the figures are estimates away
 /// from where they were measured. `capture` is the resolution being
 /// captured; unknown, the figures (Auto's maximum too) are 1440p120's, and
-/// the text says so. Custom settings get no size estimate. At most seven
-/// lines, so it fits above or below its button on a 1280x720 screen at 175%.
+/// the text says so. Custom settings get no size estimate, and no line per
+/// option either: the Quality list already says what each is for. Never
+/// more lines than before Normal was added (seven with Auto), so it fits
+/// above or below its button where it did then.
 pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String> {
     let custom = cfg.quality_option().is_none();
     let basis = EstimateBasis::new(cfg, capture);
@@ -196,22 +198,13 @@ pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String>
     let max_mbps = basis.max_mbps;
     let replay_secs = cfg.replay.seconds;
     let length = short_length(u64::from(replay_secs));
-    // (option, what it is for, the same said shorter beside its sizes)
     let options = [
-        (QualityOption::Normal, "Normal: everyday clips, smallest files.", "Normal, everyday clips"),
-        (QualityOption::High, "High: clean in fast action, smaller files.", "High, clean in fast action"),
-        (
-            QualityOption::Ultra,
-            "Ultra: finest detail, for editing or zooming in, larger files.",
-            "Ultra, finest detail for editing or zooming in",
-        ),
+        (QualityOption::Normal, "Normal, everyday clips"),
+        (QualityOption::High, "High, clean in fast action"),
+        (QualityOption::Ultra, "Ultra, finest detail for editing or zooming in"),
     ];
     let mut lines = Vec::new();
-    for (option, what, short) in options {
-        if custom {
-            lines.push(what.to_string());
-            continue;
-        }
+    for (option, short) in options.into_iter().filter(|_| !custom) {
         let mut line = format!("{short}: about {} a 30 s clip", basis.clip(option, 30));
         if replay_secs != 30 {
             line += &format!(", {} a {length} clip", basis.clip(option, replay_secs));
@@ -389,14 +382,12 @@ mod tests {
         let unknown = quality_tooltip(&cfg, None);
         assert_eq!(unknown[1], "High, clean in fast action: about 694 MB a 30 s clip, 2.1 GB a 1 min 30 s clip.");
         assert_eq!(unknown[3], "Sizes are for a busy game at 1440p 120 fps; quieter scenes are much smaller.");
-        // Custom: no estimate as if an option applied; the bound still holds.
+        // Custom: no estimate as if an option applied (the list says what
+        // each option is for); the bound still holds.
         cfg.video.quality = Some(30);
         assert_eq!(
             quality_tooltip(&cfg, capture),
             [
-                "Normal: everyday clips, smallest files.",
-                "High: clean in fast action, smaller files.",
-                "Ultra: finest detail, for editing or zooming in, larger files.",
                 "Now a custom setting from reverie.toml; picking one replaces it.",
                 "At up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
             ]
@@ -429,9 +420,26 @@ mod tests {
         // Flat or peak by hand: no sizes, but Auto is still explained.
         cfg.video.rate_control = "peak".into();
         let custom = quality_tooltip(&cfg, Some((1920, 1080)));
-        assert_eq!(custom[4], "At up to 120 Mbps a 1 min 30 s clip is never more than about 1.4 GB.");
-        assert_eq!(custom[5], "Max: Auto picks the maximum from the resolution and frame rate, 120 Mbps here.");
-        assert_eq!(custom.len(), 7);
+        assert_eq!(custom[1], "At up to 120 Mbps a 1 min 30 s clip is never more than about 1.4 GB.");
+        assert_eq!(custom[2], "Max: Auto picks the maximum from the resolution and frame rate, 120 Mbps here.");
+        assert_eq!(custom.len(), 4);
+    }
+
+    #[test]
+    fn quality_tooltip_is_no_taller_than_before_normal() {
+        // Lines before Normal came, for a fixed maximum and Auto: an option
+        // chosen 6 and 7, custom 4 and 6. Where that fitted beside the info
+        // button, this does too.
+        for (video, max_lines) in [("max_mbps = 300\n", 6), ("", 7), ("max_mbps = 300\nquality = 30\n", 4), ("quality = 30\n", 6)] {
+            for seconds in [30, 90] {
+                for capture in [None, Some((2560, 1440)), Some((1920, 1080))] {
+                    let mut cfg = Config::from_toml(&format!("[video]\n{video}")).unwrap();
+                    cfg.replay.seconds = seconds;
+                    let lines = quality_tooltip(&cfg, capture);
+                    assert!(lines.len() <= max_lines, "{video:?} {seconds} s {capture:?}: {lines:?}");
+                }
+            }
+        }
     }
 
     #[test]
