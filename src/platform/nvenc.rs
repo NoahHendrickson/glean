@@ -319,15 +319,14 @@ macro_rules! call {
 }
 
 /// The codecs to try, in order, when `asked` is set. A GPU without AV1
-/// encode (NVIDIA before the RTX 40 series) records H.264, which plays in
-/// Windows and Discord with nothing to install, where HEVC needs a paid
-/// extension. H.264 encoders stop at a smaller picture than HEVC's (4096
-/// wide on recent NVIDIA cards, as the encoder reports), so a capture
-/// bigger than that, and anything else H.264 can't start with, gets HEVC.
-/// HEVC asked for is HEVC only, as before.
+/// encode (NVIDIA before the RTX 40 series) records HEVC, as up to 0.5.2,
+/// and H.264 only if HEVC can't start either. H.264 asked for falls back
+/// to HEVC: H.264 encoders stop at a smaller picture than HEVC's (4096
+/// wide on recent NVIDIA cards, as the encoder reports). HEVC asked for
+/// is HEVC only.
 fn fallbacks(asked: VideoCodec) -> &'static [VideoCodec] {
     match asked {
-        VideoCodec::Av1 => &[VideoCodec::Av1, VideoCodec::H264, VideoCodec::Hevc],
+        VideoCodec::Av1 => &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
         VideoCodec::H264 => &[VideoCodec::H264, VideoCodec::Hevc],
         VideoCodec::Hevc => &[VideoCodec::Hevc],
     }

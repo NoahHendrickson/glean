@@ -196,8 +196,8 @@ pub enum Select {
 /// The codec, replay buffer and audio layout choices, in list order. AV1
 /// by default; H.264 for players that can't open AV1. Windows plays HEVC
 /// only with HEVC Video Extensions (paid, unless the PC maker included
-/// them). (A GPU without AV1 encodes H.264 either
-/// way, or HEVC past H.264's size limit; the capture label says so.)
+/// them). (A GPU without AV1 encodes HEVC either way, and H.264 past its
+/// size limit records HEVC; the capture label says so.)
 const CODEC_CHOICES: [(VideoCodec, &str, &str); 3] = [
     (VideoCodec::Av1, "AV1", "small files"),
     (VideoCodec::Hevc, "HEVC", "Windows may need a paid add-on"),

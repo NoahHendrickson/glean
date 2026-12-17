@@ -112,7 +112,7 @@ pub struct Model {
     /// Elapsed time of the full recording in progress, if any.
     pub recording: Option<Duration>,
     /// The resolution being captured, e.g. "2560x1440", with the codec
-    /// when it isn't the one chosen (a GPU without AV1 encodes H.264); or
+    /// when it isn't the one chosen (a GPU without AV1 encodes HEVC); or
     /// what capture is doing instead ("Starting capture").
     pub capture_label: String,
     /// The resolution being captured, when capture is running.
