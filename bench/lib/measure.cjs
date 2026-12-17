@@ -323,14 +323,17 @@ function sourceRate(player, from, to) {
 // processes.csv (`BenchSource sample --processes`): cores by process name,
 // the processes of one name added together, largest first. Interrupt and
 // DPC time are "(interrupts)" and "(DPCs)". The file's readings are 2 s
-// apart. A process's time is added up from one reading to the next, so one
-// that exits in the window keeps what it used up to its last reading, and
-// one first seen after the window's first reading started since then. A
-// process is its pid and start, so a later process given the same pid is
-// another one. A process that starts and exits between two readings is not
-// seen. Null when the file is missing, or its readings in the window cover
-// under 70% of it or leave a gap of over 5 s (a reading that failed writes
-// nothing).
+// apart. A process's time is added up from one reading to the next, from
+// its last reading before the window's first, so one that exits in the
+// window keeps what it used up to its last reading, and one missing from a
+// reading isn't counted from zero when it is back. One never seen before
+// started since the reading before: it counts from zero. A process is its
+// pid and start, so a later process given the same pid is another one. A
+// process that starts and exits between two readings is not seen. Cores
+// are kept to 4 places, and every process that used any. Null when the
+// file is missing, or its readings in the window cover under 70% of it or
+// leave a gap of over 5 s, counting from the window's start and to its end
+// (a reading that failed writes nothing).
 function processCores(file, from, to) {
     if (!fs.existsSync(file)) return null;
     const readings = new Map();
@@ -339,19 +342,25 @@ function processCores(file, from, to) {
         if (cells.length < 5) continue;
         const utcMs = Number(cells[0]);
         const seconds = Number(cells[3]);
-        if (!(utcMs >= from && utcMs <= to) || !Number.isFinite(seconds)) continue;
+        if (!(utcMs <= to) || !Number.isFinite(seconds)) continue;
         if (!readings.has(utcMs)) readings.set(utcMs, new Map());
         // The name is last, and may hold a comma. Interrupts and DPCs share
         // a pid and start, so the name is part of the key.
         const name = cells.slice(4).join(',');
         readings.get(utcMs).set(`${cells[1]}:${cells[2]}:${name}`, { name, seconds });
     }
-    const times = [...readings.keys()].sort((a, b) => a - b);
+    const all = [...readings.keys()].sort((a, b) => a - b);
+    const times = all.filter(time => time >= from);
     if (times.length < 2) return null;
     const span = times[times.length - 1] - times[0];
-    if (span < 0.7 * (to - from) || times.some((time, i) => i > 0 && time - times[i - 1] > 5000)) return null;
-    // Each process's time at the last reading that listed it.
-    const seen = new Map([...readings.get(times[0])].map(([key, { seconds }]) => [key, seconds]));
+    const edges = [from, ...times, to];
+    if (span < 0.7 * (to - from) || edges.some((time, i) => i > 0 && time - edges[i - 1] > 5000)) return null;
+    // Each process's time at the last reading that listed it, up to the
+    // window's first reading.
+    const seen = new Map();
+    for (const time of all.filter(time => time <= times[0])) {
+        for (const [key, { seconds }] of readings.get(time)) seen.set(key, seconds);
+    }
     const cores = new Map();
     for (const time of times.slice(1)) {
         for (const [key, { name, seconds }] of readings.get(time)) {
@@ -360,7 +369,7 @@ function processCores(file, from, to) {
             cores.set(name, (cores.get(name) || 0) + Math.max(0, used) / (span / 1000));
         }
     }
-    const used = [...cores].map(([name, value]) => [name, round(value, 4)]).filter(([, value]) => value >= 0.0005);
+    const used = [...cores].map(([name, value]) => [name, round(value, 4)]).filter(([, value]) => value > 0);
     return Object.fromEntries(used.sort((a, b) => b[1] - a[1]));
 }
 

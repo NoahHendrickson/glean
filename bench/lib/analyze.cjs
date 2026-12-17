@@ -218,7 +218,9 @@ function combine(name, off, recorded) {
 }
 
 // What each process used over recording off, in cores, by name: the
-// processes that moved by 0.005 cores or more, largest first. Names where
+// processes that moved by 0.005 cores or more, largest first. Both lists
+// are to 4 places, so the change is too (which also takes away the
+// floating-point error of the subtraction) before it is held to the cut. Names where
 // the added system CPU went, and the outlier when it jumps. Null when either
 // run has no processes.csv (passes before it was added).
 function processesOverOff(off, recorded) {
@@ -229,7 +231,7 @@ function processesOverOff(off, recorded) {
     const of = (list, name) => (Object.hasOwn(list, name) ? list[name] : 0);
     const added = [];
     for (const name of new Set([...Object.keys(a), ...Object.keys(b)])) {
-        const change = of(b, name) - of(a, name);
+        const change = round(of(b, name) - of(a, name), 4);
         if (Math.abs(change) >= 0.005) added.push([name, round(change, 3)]);
     }
     return Object.fromEntries(added.sort((x, y) => y[1] - x[1]));

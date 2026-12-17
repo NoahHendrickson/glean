@@ -262,9 +262,10 @@ async function takeOver(ctx, options, log, undo) {
 // That fits 3 of 3 but was not tested directly, and the process was not
 // named then. So a pass that finds the overlay on where the last pass found
 // it off, or off where it was on, waits OVERLAY_SETTLE_S first. When it was
-// switched isn't known, so the wait counts from now. The state is kept in
-// the results folder; with none kept yet, or an NVIDIA app that can't be
-// asked, there is no wait. Resolves true when it waited.
+// switched isn't known, so the wait counts from now, and starts again if
+// the overlay was switched during it. The state is kept in the results
+// folder; with none kept yet, or an NVIDIA app that can't be asked, there
+// is no wait. Resolves true when it waited.
 const OVERLAY_FILE = path.join(BENCH, 'results', '.nvidia-overlay.json');
 const OVERLAY_SETTLE_S = 180;
 
@@ -279,21 +280,28 @@ async function overlayOn() {
     }
 }
 
-async function settleOverlay(log, file = OVERLAY_FILE, settleS = OVERLAY_SETTLE_S, state = overlayOn) {
-    const on = await state();
+async function settleOverlay(log, file = OVERLAY_FILE, settleS = OVERLAY_SETTLE_S, ask = overlayOn) {
+    let on = await ask();
     if (on === null) return false;
     let last = null;
     try {
         last = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch { /* none kept yet, or unreadable: no wait */ }
-    const waits = Boolean(last && typeof last.on === 'boolean' && last.on !== on);
-    if (waits) {
-        log(`NVIDIA's overlay was switched ${on ? 'on' : 'off'} since the last pass; waiting ${settleS} s for the PC to settle`);
+    let was = last && typeof last.on === 'boolean' ? last.on : on;
+    let waited = false;
+    while (on !== was) {
+        const when = waited ? 'during the wait' : 'since the last pass';
+        log(`NVIDIA's overlay was switched ${on ? 'on' : 'off'} ${when}; waiting ${settleS} s for the PC to settle`);
         await sleep(settleS * 1000);
+        waited = true;
+        was = on;
+        // If it can't be asked any more, what was seen last stands.
+        const now = await ask();
+        if (now !== null) on = now;
     }
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ on, at: new Date().toISOString() }) + '\n');
-    return waits;
+    return waited;
 }
 
 async function restore(undo, log) {

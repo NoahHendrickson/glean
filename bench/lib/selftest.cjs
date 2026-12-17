@@ -127,6 +127,9 @@ function fakeRun(dir, { seconds, events, clips, mode = 'reverie', expect = clips
         else rows.push([22, 6, (t - 1) * 0.01, 'svchost']);
         if (!off) rows.push([30, 7, t * 0.02, 'odd,name'], [31, 8, t * 0.01, 'constructor']);
         if (!off && t <= 1) rows.push([40, 9, 5 + t * 0.04, 'worker']);
+        // Idle, with 360 s used before the run, and missing from the
+        // window's first reading in the recording run: it didn't move.
+        if (off || ms !== 250) rows.push([50, 10, 360, 'idle']);
         processes.push(...rows.map(([pid, started, cpu, name]) => `${startUtcMs + ms},${pid},${started},${cpu.toFixed(4)},${name}`));
     }
     fs.writeFileSync(path.join(dir, 'processes.csv'), processes.join('\n') + '\n');
@@ -364,6 +367,15 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     const processFile = path.join(workDir, 'clean', 'processes.csv');
     assert.ok(measure.processCores(processFile, start + 200, start + 1800), 'the whole window');
     assert.equal(measure.processCores(processFile, start + 200, start + 600), null, 'two readings 0.25 s apart for a 0.4 s window');
+    // Readings every 2 s that stop 6 s before the end of a 20 s window: they
+    // cover 70% of it, but leave a gap.
+    const stopped = path.join(workDir, 'stopped-processes.csv');
+    fs.writeFileSync(stopped, ['utcMs,pid,started,cpuSec,name', ...[0, 2, 4, 6, 8, 10, 12, 14].map(t => `${start + t * 1000},10,1,${t * 0.1},dwm`)].join('\n'));
+    assert.ok(measure.processCores(stopped, start, start + 18000), 'a window the readings cover');
+    assert.equal(measure.processCores(stopped, start, start + 20000), null, 'a gap at the end of the window');
+    // The cut at 0.005 cores holds to the moves themselves.
+    const cores = list => ({ details: { cost: { processCores: list } } });
+    assert.deepEqual(analyze.processesOverOff(cores({ a: 0.0004, b: 0.01 }), cores({ a: 0.0052, b: 0.015 })), { b: 0.005 }, 'the 0.005 cut');
     assert.equal(analyze.processesOverOff(off, { details: { cost: {} } }), null, 'a run from before processes.csv');
     const page = compare.markdown({
         label: 'x', target: { kind: 'reverie' }, profile: { codec: 'av1', fps: FPS, bitrateMbps: 150, replaySeconds: 20 },
@@ -446,8 +458,14 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.equal(await settle(true), false);
     assert.equal(await settle(true), false);
     assert.equal(said.length, 0, 'no wait with no state kept, or the same state');
-    assert.equal(await settle(false), true, 'a wait, so the caller checks again that the PC is free');
+    assert.equal(await settle(false), true, 'a wait');
     assert.match(said.join(' '), /switched off since the last pass; waiting 0 s/);
+    // Switched back during the wait: another wait, and the new state kept.
+    const answers = [true, false, false];
+    said.length = 0;
+    await runner.settleOverlay(message => said.push(message), overlayFile, 0, async () => answers.shift());
+    assert.match(said.join(' '), /switched on since the last pass.*switched off during the wait/);
+    assert.equal(JSON.parse(fs.readFileSync(overlayFile, 'utf8')).on, false, 'the state after the waits');
     await settle(null);
     assert.equal(JSON.parse(fs.readFileSync(overlayFile, 'utf8')).on, false, 'a state that could not be read is not kept');
     log("a pass after NVIDIA's overlay was switched waits");
