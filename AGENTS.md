@@ -48,9 +48,11 @@ NVENC AV1 (or HEVC), WASAPI audio, MP4 out. More in [README.md](README.md) (user
   `main`). Without the variable, missing ffmpeg tools make the MP4 round trips pass without checking anything;
   README, "Building", lists what ffmpeg needs.
 - On macOS and Linux, `cargo test` never compiles `src/platform/`. After changing it, run
-  `cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets --locked` (7 warnings at 0.5.2; add none) and
-  rely on CI for its tests.
-- CI also runs `node bench/bench.cjs selftest --pipeline` (no GPU) and, in `feedback-relay/`, `npm test`.
+  `cargo +1.100.1 xwin clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings` and rely on CI
+  for its tests.
+- CI also runs `node bench/bench.cjs selftest --pipeline` (no GPU), in `feedback-relay/`, `npm test`, and clippy on
+  Windows with warnings as errors, in the "Windows build and tests" check. Clippy there is pinned to Rust 1.100.1 in
+  `checks.yml`; moving it is its own pull request that fixes what the new clippy finds, with this line updated.
 - Hardware tests (`hardware_`) and live benchmark runs need the owner's Windows PC and its GPU: ask the owner.
   Benchmarks keep GPU load low on purpose. Overlay screenshots need Windows but no GPU
   (`src/platform/overlay/shots.rs`). Never run plain `cargo test -- --ignored`: on Windows it starts the hardware

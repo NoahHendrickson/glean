@@ -33,7 +33,7 @@ fn hardware_readback_roundtrip() -> Result<()> {
                 if tick == 41 {
                     unsafe { context.CopyResource(input, enc.last_input()) };
                 } else {
-                    for row in pixels.chunks_exact_mut(SETTINGS.width as usize).take(40) {
+                    for row in pixels.as_chunks_mut::<{ SETTINGS.width as usize }>().0.iter_mut().take(40) {
                         for bit in 0..8 {
                             let value = if tick & (1 << bit) == 0 { 0xff000000 } else { 0xffffffff };
                             row[bit * 32..(bit + 1) * 32].fill(value);
@@ -67,7 +67,7 @@ fn hardware_readback_roundtrip() -> Result<()> {
             assert_eq!(pts, (0..length as i64).map(|tick| tick * duration).collect::<Vec<_>>());
             let decoded = test_support::decode(&mut enc, outputs, "crop=256:40:0:0,scale=8:1:flags=area,format=gray")?;
             assert_eq!(decoded.len(), length * 8);
-            for (tick, marker) in decoded.chunks_exact(8).enumerate() {
+            for (tick, marker) in decoded.as_chunks::<8>().0.iter().enumerate() {
                 let expected = if tick == 41 { 40 } else { tick };
                 for (bit, pixel) in marker.iter().enumerate() {
                     let white = expected & (1 << bit) != 0;

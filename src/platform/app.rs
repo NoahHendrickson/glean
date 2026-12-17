@@ -1067,10 +1067,8 @@ impl App {
     /// of every clip in the folder, cached for 2 s (the overlay asks 4x a
     /// second).
     fn clips(&mut self) -> (Vec<ClipEntry>, u64) {
-        if let Some((at, list, total)) = &self.clip_cache {
-            if at.elapsed() < Duration::from_secs(2) {
-                return (list.clone(), *total);
-            }
+        if let Some((at, list, total)) = &self.clip_cache && at.elapsed() < Duration::from_secs(2) {
+            return (list.clone(), *total);
         }
         let mut files: Vec<(SystemTime, PathBuf, u64)> = std::fs::read_dir(&self.output)
             .map(|dir| {
@@ -1085,7 +1083,7 @@ impl App {
             })
             .unwrap_or_default();
         let total = files.iter().map(|f| f.2).sum();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         files.truncate(20);
         self.durations.retain(|p, _| files.iter().any(|f| f.1 == *p));
         let list: Vec<ClipEntry> = files
