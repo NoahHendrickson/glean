@@ -289,13 +289,11 @@ impl Input {
                 }
             }
         }
-        if let Some(s) = &self.source {
-            if let Err(e) = s.drain(&mut self.timeline) {
-                log::warn!("audio: {} capture lost: {e:#}", self.label);
-                self.lost += 1;
-                self.source = None;
-                self.retry_at = Instant::now() + Duration::from_millis(500);
-            }
+        if let Some(s) = &self.source && let Err(e) = s.drain(&mut self.timeline) {
+            log::warn!("audio: {} capture lost: {e:#}", self.label);
+            self.lost += 1;
+            self.source = None;
+            self.retry_at = Instant::now() + Duration::from_millis(500);
         }
     }
 
@@ -314,10 +312,8 @@ impl Input {
     /// Frame `k` from this input, or silence if it has none.
     fn frame(&mut self, k: i64) -> Vec<i16> {
         self.timeline.discard_before(k);
-        if self.timeline.next_index() == Some(k) {
-            if let Some(f) = self.timeline.pop() {
-                return f.samples;
-            }
+        if self.timeline.next_index() == Some(k) && let Some(f) = self.timeline.pop() {
+            return f.samples;
         }
         vec![0; FRAME as usize * CHANNELS as usize]
     }

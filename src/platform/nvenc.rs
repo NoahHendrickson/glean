@@ -935,10 +935,8 @@ impl Drop for Encoder {
                     f(self.session, *registered);
                 }
             }
-            if !self.session.is_null() {
-                if let Some(f) = self.api.nvEncDestroyEncoder {
-                    f(self.session);
-                }
+            if !self.session.is_null() && let Some(f) = self.api.nvEncDestroyEncoder {
+                f(self.session);
             }
         }
     }

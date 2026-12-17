@@ -50,6 +50,17 @@ jobs:
       - name: Run the benchmark's self-test
         run: node bench/bench.cjs selftest --pipeline
 
+      # Clippy on the Windows target lints src/platform/ as well as the shared
+      # code, with every warning an error. The toolchain is pinned so a new
+      # Rust release can't add lints that fail unrelated pull requests; to
+      # move it, change both lines, then fix what the new clippy finds. It
+      # runs even after a failed step, so one run reports every problem.
+      - name: Run clippy, warnings as errors
+        if: ${{ !cancelled() }}
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          cargo +1.100.1 clippy --all-targets --locked -- -D warnings
+
   # The feedback relay is plain Node with no packages: its tests need no
   # network and no token.
   relay:
