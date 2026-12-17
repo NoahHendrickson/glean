@@ -255,8 +255,17 @@ fn write_record(places: &Places, exe: &Path) -> Result<()> {
     Key::create(&places.state_key)?.set_string("Exe", &exe.to_string_lossy())
 }
 
-/// The entry in Settings > Apps > Installed apps.
-fn write_uninstall_entry(places: &Places, exe: &Path) -> Result<()> {
+/// The entry in Settings > Apps > Installed apps. An entry of the same name
+/// that isn't Reverie's is left alone (`Ok(false)`).
+fn write_uninstall_entry(places: &Places, exe: &Path, prev: Option<&Path>) -> Result<bool> {
+    if let Some(key) = Key::open(&places.uninstall_key)? {
+        let named = key.string("UninstallString").as_deref().and_then(run_command_exe);
+        let ours = named.is_some_and(|n| same_path(&n, exe) || prev.is_some_and(|p| same_path(&n, p)) || is_reverie_exe(&n));
+        if !ours {
+            log::warn!("setup: HKCU\\{} is another app's: left alone", places.uninstall_key);
+            return Ok(false);
+        }
+    }
     let key = Key::create(&places.uninstall_key)?;
     let dir = exe.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     key.set_string("DisplayName", "Reverie")?;
@@ -269,7 +278,7 @@ fn write_uninstall_entry(places: &Places, exe: &Path) -> Result<()> {
     key.set_dword("NoRepair", 1)?;
     let kb = fs::metadata(exe).map(|m| m.len().div_ceil(1024)).unwrap_or(0);
     key.set_dword("EstimatedSize", u32::try_from(kb).unwrap_or(u32::MAX))?;
-    Ok(())
+    Ok(true)
 }
 
 /// The exe the Installed apps entry removes, if the entry exists.
@@ -428,9 +437,15 @@ fn decide(places: Places, me: PathBuf, has_settings: bool, glean_settings: bool,
     let home = record.as_ref().map(|r| full_path(r)).filter(|p| p.is_file());
     let run = run_entry(&places).map(|p| full_path(&p)).filter(|p| p.is_file());
     let install_exe = full_path(&places.install_exe);
+    // Only asked when another copy is opened, since it writes a file there.
+    let home_writable = match &home {
+        Some(h) if start == Start::Opened && !same_path(h, &me) => h.parent().is_some_and(writable),
+        _ => true,
+    };
     let plan = crate::setup::plan(&Facts {
         me: &me,
         home: home.as_deref(),
+        home_writable,
         run_entry: run.as_deref(),
         install_exe: &install_exe,
         installed: install_exe.is_file(),
@@ -439,12 +454,29 @@ fn decide(places: Places, me: PathBuf, has_settings: bool, glean_settings: bool,
         start,
     });
     log::info!(
-        "setup: {plan:?} (this exe {}, recorded {}, start with Windows {})",
+        "setup: {plan:?} (this exe {}, recorded {}{}, start with Windows {})",
         me.display(),
         record.as_ref().map_or("nothing".into(), |r| r.display().to_string()),
+        if home_writable { "" } else { " in a folder this account can't change" },
         run.as_ref().map_or("off".into(), |p| p.display().to_string()),
     );
     Setup { places, me, record, plan, start }
+}
+
+/// Whether this account can create files in `dir`, as the updater checks.
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join("reverie.setup-probe.tmp");
+    match fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(e) => {
+            log::warn!("setup: {} is not writable: {e}", dir.display());
+            false
+        }
+    }
 }
 
 /// Whether `%APPDATA%` or `%LOCALAPPDATA%` points somewhere other than the
@@ -573,7 +605,7 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
             }
         }
     }
-    if let Err(e) = write_uninstall_entry(places, me) {
+    if let Err(e) = write_uninstall_entry(places, me, prev.as_deref()) {
         log::error!("setup: the Installed apps entry failed: {e:#}");
         problems.push(format!("the Installed apps entry failed ({e})"));
     }
@@ -857,15 +889,15 @@ pub fn remove(places: &Places, me: &Path, aside: &Path) -> Vec<String> {
     } else if record.is_some() {
         log::info!("uninstall: kept the record: it names another copy");
     }
-    problems.extend(remove_files(me, aside));
+    problems.extend(remove_files(me, aside, &places.install_exe));
     problems
 }
 
-/// Moves the running exe out of its folder, deletes what the updater may
-/// have left beside it, then the folder if that's empty. A running exe
-/// can't be deleted, but can be moved: `aside` is in the temp folder,
-/// which Windows clears.
-fn remove_files(me: &Path, aside: &Path) -> Vec<String> {
+/// Moves the running exe out of its folder and deletes what the updater
+/// may have left beside it, then the folder if it is the install folder
+/// (setup made it) and empty. A running exe can't be deleted, but can be
+/// moved: `aside` is in the temp folder, which Windows clears.
+fn remove_files(me: &Path, aside: &Path, install_exe: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(dir) = me.parent() else { return problems };
     let name = me.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -882,8 +914,10 @@ fn remove_files(me: &Path, aside: &Path) -> Vec<String> {
             }
         }
     }
-    // Only an empty folder goes: one shared with other files keeps them.
-    if fs::remove_dir(dir).is_ok() {
+    // Only the install folder, and only empty: a folder the user made, or
+    // one shared with other files, stays.
+    let ours = install_exe.parent().is_some_and(|d| same_path(&full_path(d), &full_path(dir)));
+    if ours && fs::remove_dir(dir).is_ok() {
         log::info!("uninstall: removed {}", dir.display());
     }
     problems
@@ -1100,11 +1134,28 @@ mod tests {
         delete_key(&s.places.uninstall_key).unwrap();
         Key::create(&s.places.uninstall_key).unwrap().set_string("DisplayName", "Other").unwrap();
         assert_eq!(remove(&s.places, &tools, &s.root.join("removed.exe")), Vec::<String>::new());
+        assert!(s.root.join("Tools").exists(), "a folder setup didn't make stays, even empty");
         let key = Key::open(&s.places.state_key).unwrap().unwrap();
         assert_eq!(key.string("Theme").as_deref(), Some("dark"));
         assert_eq!(key.string("Exe"), None);
         let other = Key::open(&s.places.uninstall_key).unwrap().unwrap();
         assert_eq!(other.string("DisplayName").as_deref(), Some("Other"));
+    }
+
+    #[test]
+    fn another_app_s_installed_apps_entry_is_left_alone() {
+        let s = Sandbox::new("foreignentry");
+        let other = s.exe("Elsewhere/dreams.exe");
+        let key = Key::create(&s.places.uninstall_key).unwrap();
+        key.set_string("DisplayName", "Dreams").unwrap();
+        key.set_string("UninstallString", &format!("{} /uninstall", quoted(&other))).unwrap();
+        drop(key);
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        s.settle(&s.decide(&installed, false, Start::AfterInstall));
+        assert_eq!(uninstall_entry_exe(&s.places), Some(other.clone()));
+        assert_eq!(remove(&s.places, &installed, &s.root.join("removed.exe")), Vec::<String>::new());
+        let key = Key::open(&s.places.uninstall_key).unwrap().unwrap();
+        assert_eq!(key.string("DisplayName").as_deref(), Some("Dreams"));
     }
 
     #[test]
@@ -1205,7 +1256,7 @@ mod tests {
         // The install folder's copy, on its own.
         assert_eq!(removable(&s.places, &download), Err(installed.clone()));
         // The copy the Installed apps entry names.
-        write_uninstall_entry(&s.places, &tools).unwrap();
+        assert!(write_uninstall_entry(&s.places, &tools, None).unwrap());
         assert_eq!(removable(&s.places, &download), Err(tools.clone()));
         assert_eq!(removable(&s.places, &tools), Ok(()));
         // remove() itself keeps entries that name another copy.
