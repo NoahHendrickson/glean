@@ -122,8 +122,10 @@ belongs to. They were added after the comparison with NVIDIA of 16 December
   time as `(interrupts)` and `(DPCs)`. Below each scenario, the report lists
   the processes whose CPU moved by 0.005 cores or more against recording
   off, in cores (on a PC with 16 threads, 0.16 cores is one point of system
-  CPU). `result.json` has the same list as `processesOverOff`. When system
-  CPU jumps in one pass, this names the process.
+  CPU), grouped by process name. `result.json` has the same list as
+  `processesOverOff`. When system CPU jumps in one pass, look here first. A
+  process that starts and exits between two readings is missed, and the
+  list is left out when the readings cover too little of the window.
 - **Each process's own video memory.** `recorderGpuDedicatedMiB` and
   `dwmGpuDedicatedMiB` come from Windows' per-process counter (GPU Process
   Memory, Dedicated Usage). The card's total, `gpuMemoryMiB`, counts every
@@ -136,8 +138,11 @@ belongs to. They were added after the comparison with NVIDIA of 16 December
   takes uneven. `health.twoBuffersPct` is the share of the saved replay with
   two free. It is worked out from the frames Reverie threw away
   (`health.thrownPerSecond`): with two free, every frame shown beyond the
-  recording's rate, 120 a second in the standard scene; with one, about 4.
-  It assumes the display showed every frame of the source. In 13 passes on
+  recording's rate, up to one a recorded frame, so 120 a second in the
+  standard scene; with one, about 4. It assumes the display showed every
+  frame of the source. There is no share for Reverie before 0.5.1, which
+  had no one-buffer mode, or when the source is not well over the
+  recording's rate. In 13 passes on
   the owner's PC (RTX 5090, 16 December 2026) the share went from 0 to 83%.
   At 0% the compositor's 3D engine added 1.11 points over recording off, at
   100% 2.17, and GPU power 16.4 W against 22.4 W (fitted lines). So read GPU

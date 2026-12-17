@@ -42,6 +42,7 @@ static partial class Program
         // Video memory: see SampleMore.cs.
         public List<PerformanceCounter> Memory = new List<PerformanceCounter>();
         public List<string> MemoryInstances = new List<string>();
+        public bool MemoryFailing;
     }
 
     // Seconds of CPU the process has used, or "" if it can't be read.

@@ -152,22 +152,28 @@ async function analyzeRun(runDir, sceneData) {
 
 // How long Reverie had two capture buffers free in the saved replay, worked
 // out from the frames it threw away. With two free it takes the newest frame
-// and throws away every other one the display showed since its last read:
-// the source's rate less the recording's. With one free (thrift.rs) it takes
-// the first, and throws one away at each of its 4 checks a second. Assumes
-// the display showed every frame of the source, as the benchmark's own scene
-// does at its expected rate. No share unless the source runs well over the
-// recording's rate (by more than 16 frames a second). The share moves GPU
-// use, power and the compositor's cost by more than the noise, so it is
-// reported beside them.
+// and throws away the other one waiting, if the display showed one: at most
+// one a tick, so the source's rate less the recording's, up to the
+// recording's rate. With one free (thrift.rs, from 0.5.1) it takes the
+// first, and throws one away at each of its 4 checks a second. Assumes the
+// display showed every frame of the source, as the benchmark's own scene
+// does at its expected rate. No share before 0.5.1, which had no one-buffer
+// mode, nor unless two free would throw away well over the checks' 4 a
+// second. The share moves GPU use, power and the compositor's cost by more
+// than the noise, so it is reported beside them.
 const CHECKS_PER_SECOND = 4;
+const FIRST_WITH_ONE_BUFFER = [0, 5, 1];
+const compareVersions = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 function buffers(log, scenario) {
     if (!log.held || !(log.held.seconds > 0)) return {};
     const thrownPerSecond = log.held.thrown / log.held.seconds;
     const out = { thrownPerSecond: round(thrownPerSecond, 1) };
-    const excess = scenario.expectFps - (log.encoder ? log.encoder.fps : NaN);
-    if (excess > 4 * CHECKS_PER_SECOND) {
-        const share = (thrownPerSecond - CHECKS_PER_SECOND) / (excess - CHECKS_PER_SECOND);
+    const fps = log.encoder ? log.encoder.fps : NaN;
+    const withTwo = Math.min(scenario.expectFps - fps, fps);
+    const version = /^(\d+)\.(\d+)\.(\d+)/.exec(log.version || '');
+    const since = version && compareVersions(version.slice(1).map(Number), FIRST_WITH_ONE_BUFFER) >= 0;
+    if (since && withTwo > 4 * CHECKS_PER_SECOND) {
+        const share = (thrownPerSecond - CHECKS_PER_SECOND) / (withTwo - CHECKS_PER_SECOND);
         out.twoBuffersPct = round(100 * Math.min(1, Math.max(0, share)), 0);
     }
     return out;
@@ -219,12 +225,14 @@ function processesOverOff(off, recorded) {
     const a = off && off.details.cost.processCores;
     const b = recorded && recorded.details.cost.processCores;
     if (!a || !b) return null;
-    const added = {};
+    // Own properties only: a process may be called "constructor".
+    const of = (list, name) => (Object.hasOwn(list, name) ? list[name] : 0);
+    const added = [];
     for (const name of new Set([...Object.keys(a), ...Object.keys(b)])) {
-        const change = round((b[name] || 0) - (a[name] || 0), 3);
-        if (Math.abs(change) >= 0.005) added[name] = change;
+        const change = of(b, name) - of(a, name);
+        if (Math.abs(change) >= 0.005) added.push([name, round(change, 3)]);
     }
-    return Object.fromEntries(Object.entries(added).sort((x, y) => y[1] - x[1]));
+    return Object.fromEntries(added.sort((x, y) => y[1] - x[1]));
 }
 
 // Turns a captured pass (run.cjs's `capture`) into `result.json`. It runs
@@ -272,4 +280,4 @@ async function score(passDir, sceneData, options, log) {
     return result;
 }
 
-module.exports = { analyzeClip, analyzeRun, combine, processesOverOff, score };
+module.exports = { analyzeClip, analyzeRun, buffers, combine, processesOverOff, score };

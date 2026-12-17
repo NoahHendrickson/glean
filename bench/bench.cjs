@@ -177,7 +177,8 @@ async function commandRun(options) {
     const ctx = begin(live);
     const dir = resultsDir(live.label);
     log(`measuring ${ctx.target.path || 'no recorder'}; results in ${dir}`);
-    await run.settleOverlay(log);
+    // The wait is 3 minutes: the PC may be in use again by its end.
+    if (await run.settleOverlay(log)) run.assertFree(ctx, live);
     await run.session(ctx, live, log, () => run.capture(ctx, dir, live, log));
     const result = await analyze.score(dir, ctx.sceneData, live, log);
     return report(result, dir, options);

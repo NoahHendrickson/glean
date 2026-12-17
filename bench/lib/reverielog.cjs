@@ -21,7 +21,9 @@ const RECORDING_ENDED = /recording (saved|stopped|failed|ended)|recording: saved
 // Reverie's account of a saved replay's ticks, since 0.5.0: "held frames in
 // the saved clip (20.8 s): ...; 2400 frames thrown away (a newer one was in
 // the pool); ...; busy ticks, frames thrown away, waits and ages are counted
-// over the 21 whole seconds it touches".
+// over the 21 whole seconds it touches". Only the newest such line counts,
+// and not when it says its counts are incomplete or there was no busy picture.
+const HELD_LINE = /held frames in the saved clip \(/;
 const HELD = /held frames in the saved clip \(([\d.]+) s\): .*?; (\d+) frames thrown away \(.*?counted over the (\d+) whole seconds/;
 // A hotkey another program holds says nothing about recording, and depends
 // on what else is running.
@@ -64,7 +66,8 @@ function parse(text) {
     const failed = last(/couldn't run.*$|already running.*$|not starting: .*$/);
     const replay = last(REPLAY_SAVED);
     const recording = last(RECORDING_SAVED);
-    const held = last(HELD);
+    const heldLine = last(HELD_LINE);
+    const held = heldLine && !/INCOMPLETE/.test(heldLine.input) ? HELD.exec(heldLine.input) : null;
     const lockWaits = lines.map(line => /drain avg ([\d.]+) ms, max ([\d.]+) ms/.exec(line)).filter(Boolean);
     const session = lines.slice(Math.max(lines.map(line => STARTING.test(line)).lastIndexOf(true), 0));
     return {

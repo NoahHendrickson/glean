@@ -264,7 +264,7 @@ async function takeOver(ctx, options, log, undo) {
 // it off, or off where it was on, waits OVERLAY_SETTLE_S first. When it was
 // switched isn't known, so the wait counts from now. The state is kept in
 // the results folder; with none kept yet, or an NVIDIA app that can't be
-// asked, there is no wait.
+// asked, there is no wait. Resolves true when it waited.
 const OVERLAY_FILE = path.join(BENCH, 'results', '.nvidia-overlay.json');
 const OVERLAY_SETTLE_S = 180;
 
@@ -281,17 +281,19 @@ async function overlayOn() {
 
 async function settleOverlay(log, file = OVERLAY_FILE, settleS = OVERLAY_SETTLE_S, state = overlayOn) {
     const on = await state();
-    if (on === null) return;
+    if (on === null) return false;
     let last = null;
     try {
         last = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch { /* none kept yet, or unreadable: no wait */ }
-    if (last && typeof last.on === 'boolean' && last.on !== on) {
+    const waits = Boolean(last && typeof last.on === 'boolean' && last.on !== on);
+    if (waits) {
         log(`NVIDIA's overlay was switched ${on ? 'on' : 'off'} since the last pass; waiting ${settleS} s for the PC to settle`);
         await sleep(settleS * 1000);
     }
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ on, at: new Date().toISOString() }) + '\n');
+    return waits;
 }
 
 async function restore(undo, log) {

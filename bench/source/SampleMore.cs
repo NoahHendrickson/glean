@@ -29,10 +29,12 @@ static partial class Program
 
     // Brings the process's video memory counters in line with a listing:
     // one per adapter it uses ("pid_<pid>_luid_..."). One that is no longer
-    // listed is dropped; one that can't be opened is tried on a later look.
+    // listed is dropped; one that can't be opened is tried on the next look,
+    // and until then the process's total is left empty, not given without it.
     static void FindMemory(Watched w, string[] instances)
     {
         if (instances == null) return;
+        w.MemoryFailing = false;
         HashSet<string> listed = new HashSet<string>(instances);
         for (int i = w.Memory.Count - 1; i >= 0; i--)
         {
@@ -53,15 +55,15 @@ static partial class Program
                 w.Memory.Add(counter);
                 w.MemoryInstances.Add(instance);
             }
-            catch (Exception) { }
+            catch (Exception) { w.MemoryFailing = true; }
         }
     }
 
     // The process's video memory in MiB over every adapter, or "" when none
-    // was found or one could not be read: unknown, not zero.
+    // was found or one could not be opened or read: unknown, not zero.
     static string DedicatedMiB(Watched w)
     {
-        if (w.Memory.Count == 0) return "";
+        if (w.Memory.Count == 0 || w.MemoryFailing) return "";
         long bytes = 0;
         try { foreach (PerformanceCounter counter in w.Memory) bytes += counter.RawValue; }
         catch (Exception) { return ""; }
@@ -84,7 +86,10 @@ static partial class Program
     }
 
     // Writes every process's CPU time every ProcessesIntervalMs, as rows of
-    // "utcMs,pid,cpuSec,name" (the name last: it may hold a comma). The
+    // "utcMs,pid,started,cpuSec,name" (the name last: it may hold a comma).
+    // "started" is the raw "Elapsed Time" value, which holds the process's
+    // start and never changes: with the pid it tells a process from a later
+    // one that was given the same pid. The
     // "Process V2" counters are used because anyone may read them, for
     // processes of every account. Interrupt and DPC time, which no process
     // is charged with, are written as "(interrupts)" and "(DPCs)", pid -1.
@@ -96,7 +101,7 @@ static partial class Program
         {
             using (StreamWriter file = new StreamWriter(outFile))
             {
-                file.WriteLine("utcMs,pid,cpuSec,name");
+                file.WriteLine("utcMs,pid,started,cpuSec,name");
                 file.Flush();
                 PerformanceCounterCategory processes = new PerformanceCounterCategory("Process V2");
                 PerformanceCounterCategory processors = new PerformanceCounterCategory("Processor");
@@ -113,6 +118,7 @@ static partial class Program
                     {
                         string now = UtcMs();
                         InstanceDataCollectionCollection data = processes.ReadCategory();
+                        InstanceDataCollection starts = data["Elapsed Time"];
                         foreach (InstanceData d in data["% Processor Time"].Values)
                         {
                             // "name:pid"
@@ -122,12 +128,14 @@ static partial class Program
                             if (at <= 0 || !int.TryParse(instance.Substring(at + 1), System.Globalization.NumberStyles.Integer, Inv, out pid)) continue;
                             string name = instance.Substring(0, at);
                             if (name == "_Total" || name == "Idle") continue;
+                            InstanceData start = starts == null ? null : starts[instance];
                             rows.Append(now).Append(',').Append(pid.ToString(Inv)).Append(',')
+                                .Append(start == null ? "" : start.RawValue.ToString(Inv)).Append(',')
                                 .Append((d.RawValue / 1e7).ToString("F4", Inv)).Append(',').Append(name).Append('\n');
                         }
                         InstanceDataCollectionCollection cpus = processors.ReadCategory();
-                        rows.Append(now).Append(",-1,").Append(ProcessorSeconds(cpus, "% Interrupt Time").ToString("F4", Inv)).Append(",(interrupts)\n");
-                        rows.Append(now).Append(",-1,").Append(ProcessorSeconds(cpus, "% DPC Time").ToString("F4", Inv)).Append(",(DPCs)\n");
+                        rows.Append(now).Append(",-1,0,").Append(ProcessorSeconds(cpus, "% Interrupt Time").ToString("F4", Inv)).Append(",(interrupts)\n");
+                        rows.Append(now).Append(",-1,0,").Append(ProcessorSeconds(cpus, "% DPC Time").ToString("F4", Inv)).Append(",(DPCs)\n");
                     }
                     // A reading that fails leaves a gap; the next one goes on.
                     catch (Exception) { rows.Clear(); }
