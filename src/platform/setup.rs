@@ -619,7 +619,7 @@ pub fn show_running() {
         answer => {
             log::info!("the running Reverie didn't answer ({answer:?})");
             message(
-                "Reverie is already running.\n\nIts icon is in the notification area by the clock (it may be under the ^ arrow). Alt+O opens the overlay.",
+                "Reverie is already running.\n\nIts icon is in the notification area by the clock (it may be under the ^ arrow). Double-click it to open the overlay.",
                 MB_OK | MB_ICONINFORMATION,
             );
         }
