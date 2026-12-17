@@ -149,8 +149,10 @@ const METRICS = {
     'off.dwmGpuDedicatedMiB': { unit: 'MiB', better: null, optional: true, label: 'Recording off: compositor (dwm) video memory' },
 
     // The recorder's own account, from its log. Reverie logs its counters once
-    // a minute, so a pass, which is shorter, has only the last two: a
-    // pipeline restart is an error in the log and a lost capture a warning.
+    // a minute, so a pass, which is shorter, has none of them, only
+    // logErrors and logWarnings (a pipeline restart is an error in the log and
+    // a lost capture a warning) and the saved replay's thrownPerSecond and
+    // twoBuffersPct.
     'health.pipelineRestarts': { unit: '', better: 'lower', floor: 0, gate: { max: 0 }, label: 'Video pipeline restarts' },
     'health.encoderStarts': { unit: '', better: null, label: 'Encoder starts' },
     'health.skips': { unit: '', better: 'lower', floor: 0, label: 'Tick skips' },

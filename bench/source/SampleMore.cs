@@ -121,13 +121,14 @@ static partial class Program
                         InstanceDataCollection starts = data["Elapsed Time"];
                         foreach (InstanceData d in data["% Processor Time"].Values)
                         {
-                            // "name:pid"
+                            // "name:pid"; the total, "_Total", has no pid.
                             string instance = d.InstanceName;
                             int at = instance.LastIndexOf(':');
                             int pid;
                             if (at <= 0 || !int.TryParse(instance.Substring(at + 1), System.Globalization.NumberStyles.Integer, Inv, out pid)) continue;
                             string name = instance.Substring(0, at);
-                            if (name == "_Total" || name == "Idle") continue;
+                            // The idle process, pid 0, is time no process used.
+                            if (pid == 0) continue;
                             InstanceData start = starts == null ? null : starts[instance];
                             rows.Append(now).Append(',').Append(pid.ToString(Inv)).Append(',')
                                 .Append(start == null ? "" : start.RawValue.ToString(Inv)).Append(',')
