@@ -37,6 +37,9 @@ macro_rules! repo {
 /// the newest non-draft, non-prerelease release's asset.
 pub const FEED_URL: &str = concat!("https://github.com/", repo!(), "/releases/latest/download/latest.json");
 
+/// The project's page, for the Installed apps entry (`platform::setup`).
+pub const HOME_PAGE: &str = concat!("https://github.com/", repo!());
+
 /// Every download URL must start with this: the project's own releases.
 pub const DOWNLOAD_PREFIX: &str = concat!("https://github.com/", repo!(), "/releases/download/");
 

@@ -106,11 +106,20 @@ Reverie has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table s
 | Self-monitoring (0.3.6): capture restart when the monitor goes away, the watchdog, restart after a crash, the health line, the warning tray icon | Compiles; not yet checked on the PC |
 | Recordings cut short by a crash or a full drive (0.3.6) | Recovery tested against ffmpeg on macOS; the Windows side compiles, not yet checked on the PC |
 | Not yet checked on the PC | Audio sync (the clap test), the "Never stops" list in step 4 below, monitor sleep and wake, the PresentMon comparison with NVIDIA |
+| First-run setup (after 0.6.0): install to `%LOCALAPPDATA%\Programs\Reverie`, Start menu and Installed apps entries, a second start opening the overlay, uninstall | Tested on Windows against temporary folders and test registry keys, and the signal to a running Reverie against a test window; not yet run end to end on the PC |
 | HDR | Not started |
 
 ## Using it
 
-1. Copy `reverie.exe` anywhere, for example `C:\Tools\Reverie\`, and run it. Reverie's logo appears in the tray, white on a dark taskbar and dark on a light one (amber while something needs attention).
+1. **Installing.** Download `reverie.exe` and open it. That's all: it installs itself, with no admin rights and nothing to click.
+   - It copies itself to `%LOCALAPPDATA%\Programs\Reverie\reverie.exe`, starts from there and closes the copy you opened. You can delete the download afterwards.
+   - The installed copy adds Reverie to the Start menu (search for "Reverie" to open it) and to Settings > Apps > Installed apps, turns on "Start with Windows" (switch it off in the tray menu or the overlay's settings menu; Reverie stays in the Start menu), opens the overlay, and says "Reverie is installed".
+   - Reverie's logo appears in the tray, white on a dark taskbar and dark on a light one (amber while something needs attention). Windows may put it under the ^ arrow by the clock.
+   - Opening Reverie while it runs, from the Start menu or any copy of `reverie.exe`, opens the overlay. A copy that isn't the installed one never installs a second time and never replaces the installed one, even if it is newer: it starts the installed Reverie instead, and if the copy you opened is newer, the installed one checks for the update at once, so the overlay offers it.
+   - Copies of 0.6.0 and earlier stay where they are. When one updates itself, it adds itself to the Start menu and Installed apps where it is ("Reverie is in the Start menu"), and leaves "Start with Windows" as it was. The same goes for a copy that finds Reverie's settings already there (`%APPDATA%\reverie\reverie.toml`) when it's opened, unless "Start with Windows" names another copy that exists: that one starts instead.
+   - Each time Reverie starts, it puts its Start menu entry back if it's gone and points it at the copy that runs, so there is one entry. If you move Reverie's folder and start it from the new place, the Start menu entry, the Installed apps entry and "Start with Windows" follow it.
+   - If installing fails partway, Reverie runs from where you opened it and says what went wrong; the log has the details. Its next start adds that copy to the Start menu where it is.
+   - Where it all is: the record of which copy is Reverie's is `HKEY_CURRENT_USER\Software\Reverie` (`Exe`), the Installed apps entry is `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Reverie`, and the Start menu entry is `Reverie.lnk` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs`.
 2. The hotkeys:
 
    | Key | Does |
@@ -133,8 +142,8 @@ Reverie has run on the target PC (Windows 11, RTX 5090) since 0.3.3. The table s
    The replay buffer's length costs space: about 0.9 GB per minute for each 120 Mbps of maximum bitrate, so about 2.25 GB per minute at Auto's 300 Mbps for 1440p120 (up to that in the variable rate-control modes, which size it for the ceiling). On the SSD (the default) that space is a file and the RAM cost is a few MB; in Memory mode it is RAM, and Reverie never uses more than half the PC's RAM, so if that cuts the length short the overlay says how much it will actually hold.
 
    It takes focus like any window, so press Alt+O or Esc, or click back into the game, to close it.
-4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry; click again to remove it; replay is on from the moment Reverie starts), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
-5. **Updates.** About 30 s after startup and then once a day, Reverie quietly checks GitHub for a new version (to turn this off, set `updates.check_automatically = false` in the settings file). When one is out, the overlay header shows a blue download button beside the bug button (hover it for the version, click it to install), the updates row in the overlay's settings menu reads "Update to X.Y.Z" instead of "Check for updates", and the tray menu offers it too. A check you start from the menu keeps the menu open, so the result shows where you clicked; for half a second after the row changes, clicks on it are ignored, so a double-click on "Check for updates" can't start an install. If an install fails, the row says why and turns back into "Check for updates", which fetches fresh release details (and finds a newer version, if one is out) before you try again. Nothing installs until you click it, and never during a recording (the header and the menu say "stop recording first"). Updating restarts Reverie, which clears the replay buffer. Reverie must be in a folder your account can write to (not Program Files); it never asks for admin rights.
+4. Right-click the tray icon for the same actions, plus "Start with Windows" (a per-user Run entry, on from a new install; click again to remove it; replay is on from the moment Reverie starts), "Edit settings file", "Open log" and "Exit". Double-click the icon to open the overlay.
+5. **Updates.** About 30 s after startup and then once a day, Reverie quietly checks GitHub for a new version (to turn this off, set `updates.check_automatically = false` in the settings file). When one is out, the overlay header shows a blue download button beside the bug button (hover it for the version, click it to install), the updates row in the overlay's settings menu reads "Update to X.Y.Z" instead of "Check for updates", and the tray menu offers it too. A check you start from the menu keeps the menu open, so the result shows where you clicked; for half a second after the row changes, clicks on it are ignored, so a double-click on "Check for updates" can't start an install. If an install fails, the row says why and turns back into "Check for updates", which fetches fresh release details (and finds a newer version, if one is out) before you try again. Nothing installs until you click it, and never during a recording (the header and the menu say "stop recording first"). Updating restarts Reverie, which clears the replay buffer. The update replaces `reverie.exe` where it is, so the Start menu entry and "Start with Windows" keep working. Reverie must be in a folder your account can write to (not Program Files; the install folder, `%LOCALAPPDATA%\Programs\Reverie`, is); it never asks for admin rights.
 6. Settings live in `%APPDATA%\reverie\reverie.toml` (written with defaults on first run). Changes made in the overlay apply at once; edits to the file apply the next time Reverie starts.
 7. The log is at `%LOCALAPPDATA%\reverie\reverie.log`.
 
@@ -172,11 +181,11 @@ The SSD can never stop the buffer. If a write or read fails, the disk fills up, 
 
 Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which Reverie will never do.
 
-To remove Reverie: untick "Start with Windows", exit, then delete the folder, `%APPDATA%\reverie` and `%LOCALAPPDATA%\reverie`.
+To remove Reverie: Settings > Apps > Installed apps, Reverie, Uninstall (or run `reverie.exe --uninstall`). After you confirm, it asks a running Reverie to exit (waiting up to 30 s, so a recording is saved), then removes `reverie.exe`, its folder if nothing else is in it, the Start menu entry, "Start with Windows" and its registry entries. Each of those goes only if it points at Reverie's own copy. Windows can't delete a running exe, so the uninstaller moves its own `reverie.exe` to the temp folder (`reverie-removed-<number>.exe`), which Windows clears. Your clips and settings are kept: to remove those too, delete `%APPDATA%\reverie` and `%LOCALAPPDATA%\reverie`, and the clips folder if you want.
 
 ### Coming from glean
 
-Reverie doesn't update from glean: glean 0.4.7 accepts only builds signed as glean or rewind, from glean's or rewind's release address, so it refuses Reverie's address and signature. Install Reverie by hand next to it, for example in `C:\Tools\Reverie\`, quit glean (tray icon, Exit), and start `reverie.exe`. On its first start, Reverie:
+Reverie doesn't update from glean: glean 0.4.7 accepts only builds signed as glean or rewind, from glean's or rewind's release address, so it refuses Reverie's address and signature. Quit glean (tray icon, Exit), then download `reverie.exe` and open it. It installs itself as for anyone new (see Installing, above), except that it leaves "Start with Windows" to the steps below. On its first start, Reverie:
 
 - copies `%APPDATA%\glean\glean.toml` to `%APPDATA%\reverie\reverie.toml`, unchanged, unless that file already exists. Your clips folder comes with it, so clips keep going where they did (new installs use `Videos\Reverie`). A file with no `output.folder` in it, which only a hand-written one can be, saves to Reverie's default, `Videos\Reverie`, not glean's `Videos\glean`.
 - if those settings load: copies glean's gallery thumbnails to `%LOCALAPPDATA%\reverie\thumbs`, never replacing one Reverie has, so the clips glean saved keep their pictures;
@@ -202,6 +211,8 @@ From macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
     # -> target/x86_64-pc-windows-msvc/release/reverie.exe
 
 On Windows: `cargo build --release`.
+
+A build run from cargo's `target` folder (`target\debug` or `target\release`), or with `%APPDATA%` or `%LOCALAPPDATA%` pointed elsewhere (as the benchmark does), never installs itself, never starts the installed Reverie instead, and changes no Start menu or registry entry: it runs where it is, as 0.6.0 did. A copy of a build placed anywhere else behaves like a download.
 
 Run the tests on any OS with `cargo test --locked`. Local runs skip MP4 round trips when `ffmpeg` or `ffprobe` is missing, and skip a codec's checks when ffmpeg lacks its encoder (`libsvtav1`, `libx265` or `libx264`).
 

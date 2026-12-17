@@ -158,6 +158,17 @@ impl Overlay {
         !self.shared.hwnd.get().is_invalid()
     }
 
+    /// Brings the open panel to the front. Windows allows it only when the
+    /// user just started something, as another start of Reverie does.
+    pub fn focus(&self) {
+        let hwnd = self.shared.hwnd.get();
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
     pub fn close(&mut self) {
         self.shared.close();
     }

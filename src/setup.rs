@@ -1,0 +1,321 @@
+//! First-run setup: where Reverie's exe lives, and what a copy opened from
+//! somewhere else does. The Windows half, which touches files, shortcuts
+//! and the registry, is `platform::setup`.
+//!
+//! - A new user downloads `reverie.exe` and opens it. That copy writes
+//!   itself to `%LOCALAPPDATA%\Programs\Reverie\reverie.exe`, starts the
+//!   copy there and exits (`Plan::Install`). The copy there becomes
+//!   Reverie's home (`Plan::Settle`): it records itself, adds itself to the
+//!   Start menu (so searching for Reverie finds it) and to Installed apps,
+//!   and turns on "Start with Windows".
+//! - A copy that finds Reverie's settings already there belongs to someone
+//!   who used Reverie before this existed. It is never moved: it becomes
+//!   home where it is, in the Start menu and Installed apps, with "Start
+//!   with Windows" as it was.
+//! - Opening any other copy later starts the home instead and exits
+//!   (`Plan::HandOff`), so there is never a second install and an older
+//!   download never replaces a newer one. The home offers the newer
+//!   version, if any, through its own signed update.
+//! - Each start of the home puts its Start menu entry back if it's gone,
+//!   and points it at the home if the home moved: there is one entry, and
+//!   it opens the copy that runs.
+//!
+//! A copy that runs under redirected settings folders (the benchmark's) or
+//! from cargo's `target` folder skips all of this (`platform::setup`).
+
+use std::path::{Path, PathBuf};
+
+use crate::update::Version;
+
+/// Started by a copy that just put this one in the install folder: wait
+/// for that copy to exit, then say Reverie is installed.
+pub const AFTER_INSTALL_ARG: &str = "--after-install";
+
+/// Started from Installed apps: remove Reverie.
+pub const UNINSTALL_ARG: &str = "--uninstall";
+
+/// How this process was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// By the user, a shortcut or "Start with Windows".
+    Opened,
+    /// By the previous version, at the end of an update.
+    AfterUpdate,
+    /// After a crash, by Reverie or by Windows.
+    AfterCrash,
+    /// By the copy that installed this one (`AFTER_INSTALL_ARG`).
+    AfterInstall,
+}
+
+/// What a starting copy knows about where Reverie is.
+#[derive(Debug)]
+pub struct Facts<'a> {
+    /// This process's exe.
+    pub me: &'a Path,
+    /// The home's exe as recorded, if one is recorded and its file exists.
+    pub home: Option<&'a Path>,
+    /// The exe "Start with Windows" runs, if the entry exists and its file
+    /// does too.
+    pub run_entry: Option<&'a Path>,
+    /// Where a new install goes: `%LOCALAPPDATA%\Programs\Reverie\reverie.exe`.
+    pub install_exe: &'a Path,
+    /// Reverie's settings file exists: Reverie ran on this account before.
+    pub has_settings: bool,
+    /// glean's settings file exists: its import brings "Start with
+    /// Windows" across as glean had it (`crate::rename`).
+    pub glean_settings: bool,
+    pub start: Start,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Another copy is Reverie's: start it and exit.
+    HandOff(PathBuf),
+    /// Write this exe to the install folder, start it there and exit.
+    Install,
+    /// This copy becomes Reverie's home, where it is. `autostart` turns on
+    /// "Start with Windows": only for a new user who isn't coming from
+    /// glean.
+    Settle { autostart: bool },
+    /// This copy is the home: keep its entries up to date.
+    Refresh,
+    /// Run here and change nothing: another copy is home, but this one was
+    /// started by an update or after a crash, so it is the one running.
+    Stay,
+}
+
+pub fn plan(f: &Facts) -> Plan {
+    let opened = f.start == Start::Opened;
+    if let Some(home) = f.home {
+        if same_path(home, f.me) {
+            return Plan::Refresh;
+        }
+        return if opened { Plan::HandOff(home.to_path_buf()) } else { Plan::Stay };
+    }
+    // No home recorded: "Start with Windows" names the copy a user of an
+    // earlier version runs, if it is on.
+    if opened
+        && let Some(run) = f.run_entry
+        && !same_path(run, f.me)
+    {
+        return Plan::HandOff(run.to_path_buf());
+    }
+    if !opened || f.has_settings || same_path(f.me, f.install_exe) {
+        return Plan::Settle { autostart: !f.has_settings && !f.glean_settings };
+    }
+    Plan::Install
+}
+
+/// Whether two Windows paths name the same file: case and slashes aside.
+/// Both should be full paths, as `std::fs::canonicalize` gives them.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+        let s = s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s);
+        s.trim_end_matches('\\').to_string()
+    };
+    norm(a) == norm(b)
+}
+
+/// The exe a Run entry's command starts: `"C:\path\reverie.exe"`, with or
+/// without quotes and arguments.
+pub fn run_command_exe(command: &str) -> Option<PathBuf> {
+    let c = command.trim();
+    let exe = if let Some(rest) = c.strip_prefix('"') {
+        &rest[..rest.find('"')?]
+    } else {
+        let end = c.to_ascii_lowercase().find(".exe")? + 4;
+        &c[..end]
+    };
+    (!exe.is_empty()).then(|| PathBuf::from(exe))
+}
+
+/// The command a Run entry or the Installed apps entry uses to start `exe`.
+pub fn quoted(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// Whether `exe` is a build in cargo's `target` folder, such as
+/// `target\release\reverie.exe`: a developer's copy, which never installs
+/// itself or hands off to the installed one.
+pub fn is_cargo_build(exe: &Path) -> bool {
+    let s = exe.to_string_lossy().to_lowercase();
+    let parts: Vec<&str> = s.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    let Some((_, dirs)) = parts.split_last() else { return false };
+    let in_profile = dirs.last().is_some_and(|d| *d == "debug" || *d == "release");
+    in_profile && dirs.contains(&"target")
+}
+
+/// A version in a message's 64-bit argument, 20 bits each.
+pub fn pack_version(v: Version) -> u64 {
+    let part = |n: u64| n.min(0xF_FFFF);
+    (part(v.major) << 40) | (part(v.minor) << 20) | part(v.patch)
+}
+
+pub fn unpack_version(n: u64) -> Version {
+    Version { major: (n >> 40) & 0xF_FFFF, minor: (n >> 20) & 0xF_FFFF, patch: n & 0xF_FFFF }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INSTALL: &str = r"C:\Users\a\AppData\Local\Programs\Reverie\reverie.exe";
+    const DOWNLOAD: &str = r"C:\Users\a\Downloads\reverie.exe";
+    const TOOLS: &str = r"C:\Tools\reverie\reverie.exe";
+
+    struct F {
+        me: &'static str,
+        home: Option<&'static str>,
+        run: Option<&'static str>,
+        settings: bool,
+        glean: bool,
+        start: Start,
+    }
+
+    impl F {
+        fn new(me: &'static str) -> Self {
+            Self { me, home: None, run: None, settings: false, glean: false, start: Start::Opened }
+        }
+
+        fn plan(&self) -> Plan {
+            let (me, install) = (PathBuf::from(self.me), PathBuf::from(INSTALL));
+            let home = self.home.map(PathBuf::from);
+            let run = self.run.map(PathBuf::from);
+            plan(&Facts {
+                me: &me,
+                home: home.as_deref(),
+                run_entry: run.as_deref(),
+                install_exe: &install,
+                has_settings: self.settings,
+                glean_settings: self.glean,
+                start: self.start,
+            })
+        }
+    }
+
+    const NEW: Plan = Plan::Settle { autostart: true };
+    const EXISTING: Plan = Plan::Settle { autostart: false };
+
+    #[test]
+    fn a_new_user_installs_then_settles_in_the_install_folder() {
+        assert_eq!(F::new(DOWNLOAD).plan(), Plan::Install);
+        // The installed copy, started by the download.
+        assert_eq!(F { start: Start::AfterInstall, ..F::new(INSTALL) }.plan(), NEW);
+        // Put there by hand, or the record was lost: settles there too.
+        assert_eq!(F::new(INSTALL).plan(), NEW);
+    }
+
+    #[test]
+    fn a_glean_user_installs_without_turning_on_start_with_windows() {
+        assert_eq!(F { glean: true, ..F::new(DOWNLOAD) }.plan(), Plan::Install);
+        let installed = F { glean: true, start: Start::AfterInstall, ..F::new(INSTALL) };
+        assert_eq!(installed.plan(), EXISTING);
+    }
+
+    #[test]
+    fn an_existing_copy_stays_where_it_is() {
+        // Updated in place from 0.6.0, with or without "Start with Windows".
+        for run in [None, Some(TOOLS)] {
+            let updated = F { settings: true, run, start: Start::AfterUpdate, ..F::new(TOOLS) };
+            assert_eq!(updated.plan(), EXISTING);
+            assert_eq!(F { settings: true, run, ..F::new(TOOLS) }.plan(), EXISTING);
+        }
+        // An existing user's copy in Downloads is not moved either.
+        assert_eq!(F { settings: true, ..F::new(DOWNLOAD) }.plan(), EXISTING);
+        // Restarted after a crash before anything was recorded.
+        assert_eq!(F { settings: true, start: Start::AfterCrash, ..F::new(TOOLS) }.plan(), EXISTING);
+    }
+
+    #[test]
+    fn opening_another_copy_starts_the_home() {
+        for home in [INSTALL, TOOLS] {
+            for settings in [false, true] {
+                let f = F { home: Some(home), settings, ..F::new(DOWNLOAD) };
+                assert_eq!(f.plan(), Plan::HandOff(PathBuf::from(home)));
+            }
+        }
+        // Started by its own update or after its own crash, it is the copy
+        // running: it runs and changes nothing.
+        for start in [Start::AfterUpdate, Start::AfterCrash] {
+            assert_eq!(F { home: Some(INSTALL), settings: true, start, ..F::new(DOWNLOAD) }.plan(), Plan::Stay);
+        }
+    }
+
+    #[test]
+    fn the_home_refreshes() {
+        for start in [Start::Opened, Start::AfterUpdate, Start::AfterCrash, Start::AfterInstall] {
+            assert_eq!(F { home: Some(TOOLS), settings: true, start, ..F::new(TOOLS) }.plan(), Plan::Refresh);
+        }
+        // Case and slashes don't make it another copy.
+        let f = F { home: Some(r"c:/tools/REVERIE/reverie.exe"), settings: true, ..F::new(TOOLS) };
+        assert_eq!(f.plan(), Plan::Refresh);
+    }
+
+    #[test]
+    fn an_unrecorded_copy_that_starts_with_windows_is_the_one_to_start() {
+        // An existing user's 0.6.0, still not updated, and a new download.
+        assert_eq!(F { run: Some(TOOLS), settings: true, ..F::new(DOWNLOAD) }.plan(), Plan::HandOff(PathBuf::from(TOOLS)));
+        // An update of the download itself doesn't hand off: it's running.
+        let updated = F { run: Some(TOOLS), settings: true, start: Start::AfterUpdate, ..F::new(DOWNLOAD) };
+        assert_eq!(updated.plan(), EXISTING);
+    }
+
+    #[test]
+    fn a_hand_off_never_hands_back() {
+        // Whatever this copy hands off to settles or refreshes there.
+        let cases = [
+            F { home: Some(INSTALL), ..F::new(DOWNLOAD) },
+            F { run: Some(TOOLS), settings: true, ..F::new(DOWNLOAD) },
+        ];
+        for f in cases {
+            let Plan::HandOff(to) = f.plan() else { panic!("{} hands off", f.me) };
+            let to: &'static str = Box::leak(to.to_string_lossy().into_owned().into_boxed_str());
+            let there = F { me: to, ..f };
+            assert!(matches!(there.plan(), Plan::Refresh | Plan::Settle { .. }), "{:?}", there.plan());
+        }
+    }
+
+    #[test]
+    fn same_path_ignores_case_slashes_and_the_long_path_prefix() {
+        let p = |s: &str| PathBuf::from(s);
+        assert!(same_path(&p(r"C:\Tools\reverie\reverie.exe"), &p(r"c:\tools\Reverie\REVERIE.EXE")));
+        assert!(same_path(&p(r"\\?\C:\Tools\reverie\reverie.exe"), &p("C:/Tools/reverie/reverie.exe")));
+        assert!(!same_path(&p(r"C:\Tools\reverie\reverie.exe"), &p(r"C:\Tools\reverie2\reverie.exe")));
+        assert!(!same_path(&p(r"C:\Tools\reverie\reverie.exe"), &p(r"C:\Tools\reverie\reverie (1).exe")));
+    }
+
+    #[test]
+    fn reads_the_exe_from_a_run_command() {
+        let exe = |s: &str| run_command_exe(s).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(exe(r#""C:\Tools\reverie\reverie.exe""#).as_deref(), Some(r"C:\Tools\reverie\reverie.exe"));
+        assert_eq!(exe(r#""C:\My Apps\reverie.exe" --flag"#).as_deref(), Some(r"C:\My Apps\reverie.exe"));
+        assert_eq!(exe(r"C:\Tools\reverie\reverie.EXE --flag").as_deref(), Some(r"C:\Tools\reverie\reverie.EXE"));
+        assert_eq!(exe(""), None);
+        assert_eq!(exe(r#""""#), None);
+        assert_eq!(exe(r#""C:\unterminated"#), None);
+        assert_eq!(exe("notepad"), None);
+        assert_eq!(quoted(Path::new(r"C:\My Apps\reverie.exe")), r#""C:\My Apps\reverie.exe""#);
+    }
+
+    #[test]
+    fn knows_a_cargo_build() {
+        assert!(is_cargo_build(Path::new(r"C:\Tools\reverie-build\target\release\reverie.exe")));
+        assert!(is_cargo_build(Path::new(r"C:\src\reverie\target\x86_64-pc-windows-msvc\debug\reverie.exe")));
+        assert!(is_cargo_build(Path::new("/home/x/reverie/target/debug/reverie.exe")));
+        assert!(!is_cargo_build(Path::new(INSTALL)));
+        assert!(!is_cargo_build(Path::new(TOOLS)));
+        assert!(!is_cargo_build(Path::new(r"C:\release\reverie.exe")));
+        assert!(!is_cargo_build(Path::new(r"C:\target\reverie.exe")));
+    }
+
+    #[test]
+    fn versions_survive_a_message() {
+        for v in ["0.6.0", "0.7.12", "1.0.0", "1048575.1048575.1048575"] {
+            let v = Version::parse(v).unwrap();
+            assert_eq!(unpack_version(pack_version(v)), v);
+        }
+        let v = unpack_version(pack_version(Version::parse("0.7.0").unwrap()));
+        assert!(v > Version::parse("0.6.9").unwrap());
+    }
+}

@@ -62,6 +62,13 @@ const WM_UPDATE_CHECKED: u32 = WM_APP + 4;
 const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 5;
 /// A feedback report's send finished: its id and outcome.
 const WM_FEEDBACK_SENT: u32 = WM_APP + 6;
+/// Another start asked for the overlay (`setup::SIGNAL_SHOW`), with its
+/// version as LPARAM.
+const WM_SHOW_OVERLAY: u32 = WM_APP + 7;
+
+/// The tray window's class. A second start finds the running Reverie's
+/// window by it (`setup::signal`).
+pub(super) const CLASS_NAME: &str = "reverie_tray";
 
 /// The background update check: first about 30 s after startup, so it
 /// never competes with starting capture, then once a day.
@@ -179,6 +186,8 @@ struct State {
     /// The overlay has the global hotkeys suspended (`SuspendHotkeys`):
     /// they are registered when it restores them, not before.
     hotkeys_suspended: bool,
+    /// The message another start sends (`setup::SIGNAL_NAME`).
+    signal: u32,
 }
 
 thread_local! {
@@ -201,13 +210,15 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 /// Runs the tray until Exit. `updated` is true when this process was just
-/// installed by an update, so it says so once. `ready` runs once the
-/// tray's window exists, the last step that can stop the start, before the
-/// first tick shows the notes queued so far.
-pub fn run(app: App, updated: bool, ready: impl FnOnce(&App)) -> Result<()> {
+/// installed by an update, so it says so once. `show` opens the overlay
+/// once the tray is up (a new install). `ready` runs once the tray's window
+/// exists, the last step that can stop the start, before the first tick
+/// shows the notes queued so far.
+pub fn run(app: App, updated: bool, show: bool, ready: impl FnOnce(&App)) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = w!("reverie_tray");
+        let class_name = HSTRING::from(CLASS_NAME);
+        let class = PCWSTR(class_name.as_ptr());
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
         if RegisterClassW(&wc) == 0 {
             bail!("RegisterClassW failed");
@@ -237,6 +248,7 @@ pub fn run(app: App, updated: bool, ready: impl FnOnce(&App)) -> Result<()> {
                 problem: None,
                 icon_added: false,
                 hotkeys_suspended: false,
+                signal: RegisterWindowMessageW(&HSTRING::from(super::setup::SIGNAL_NAME)),
             })
         });
         // Capture and hotkeys run without the icon; `tick` keeps trying.
@@ -251,6 +263,9 @@ pub fn run(app: App, updated: bool, ready: impl FnOnce(&App)) -> Result<()> {
         SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
         // A buffer that started in RAM instead of on the SSD says so now.
         tick(hwnd);
+        if show {
+            show_overlay(hwnd);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -793,6 +808,15 @@ fn toggle_overlay(hwnd: HWND) {
     }
 }
 
+/// Opens the overlay, or brings it to the front if it's open: for another
+/// start of Reverie, which shouldn't look like nothing happened.
+fn show_overlay(hwnd: HWND) {
+    let open = with_state(|st| st.overlay.as_ref().filter(|o| o.is_open()).map(Overlay::focus)).flatten();
+    if open.is_none() {
+        toggle_overlay(hwnd);
+    }
+}
+
 fn overlay_action(hwnd: HWND, action: Action) {
     match action {
         Action::SaveClip => save_clip(hwnd),
@@ -1140,6 +1164,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             install_downloaded(hwnd, *result);
             LRESULT(0)
         }
+        WM_SHOW_OVERLAY => {
+            log::info!("another start asked for the overlay");
+            show_overlay(hwnd);
+            // A newer copy was opened: look for the update now, so the
+            // overlay offers it.
+            let theirs = crate::setup::unpack_version(lparam.0 as u64);
+            if crate::update::Version::parse(CURRENT_VERSION).is_some_and(|mine| theirs > mine) {
+                log::info!("update: Reverie {theirs} was opened; checking now");
+                check_for_updates(hwnd, false);
+            }
+            LRESULT(0)
+        }
         WM_FEEDBACK_SENT => {
             let sent = unsafe { Box::from_raw(lparam.0 as *mut (u64, Outcome)) };
             let (id, outcome) = *sent;
@@ -1173,9 +1209,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => {
+            let ids = with_state(|st| (st.taskbar_created, st.signal, st.hwnd));
+            // Another start of Reverie (`setup::signal`). Answered at once;
+            // the work happens after the sender has its answer.
+            if let Some((_, signal, h)) = ids
+                && msg == signal
+                && signal != 0
+            {
+                let next = match wparam.0 {
+                    super::setup::SIGNAL_SHOW => Some((WM_SHOW_OVERLAY, WPARAM(0), lparam)),
+                    super::setup::SIGNAL_EXIT => {
+                        log::info!("asked to exit (Reverie is being removed)");
+                        Some((WM_COMMAND, WPARAM(ID_EXIT), LPARAM(0)))
+                    }
+                    _ => None,
+                };
+                if let Some((m, w, l)) = next {
+                    unsafe {
+                        let _ = PostMessageW(Some(h), m, w, l);
+                    }
+                }
+                return LRESULT(super::setup::SIGNAL_ANSWER);
+            }
             // Explorer restarted: put the icon back.
-            let taskbar = with_state(|st| (st.taskbar_created, st.hwnd));
-            if let Some((tc, h)) = taskbar
+            if let Some((tc, _, h)) = ids
                 && msg == tc
                 && tc != 0
             {

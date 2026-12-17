@@ -30,6 +30,7 @@ pub mod rate_control;
 pub mod rename;
 pub mod replay;
 pub mod ring;
+pub mod setup;
 pub mod update;
 
 #[cfg(windows)]

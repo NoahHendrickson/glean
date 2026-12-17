@@ -1,0 +1,1045 @@
+//! First-run setup on Windows: the files, shortcuts and registry entries
+//! behind `crate::setup`, which decides what happens.
+//!
+//! Everything here is per-user and needs no admin rights: the install
+//! folder is `%LOCALAPPDATA%\Programs\Reverie`, the Start menu entry is a
+//! `Reverie.lnk` shortcut in the user's own Start menu folder (which is what
+//! Windows search finds), and the registry entries are under
+//! `HKEY_CURRENT_USER`:
+//! - `Software\Reverie`: the record. `Exe` is the home's exe.
+//! - `Software\Microsoft\Windows\CurrentVersion\Uninstall\Reverie`: the
+//!   entry in Installed apps, whose Uninstall runs `reverie.exe --uninstall`.
+//! - `Software\Microsoft\Windows\CurrentVersion\Run`, value `Reverie`:
+//!   "Start with Windows", as `tray` sets it.
+//!
+//! A second Reverie that finds one running asks it to open the overlay
+//! with a message to its tray window (`show_running`). Nothing here opens
+//! another process or touches anything that isn't Reverie's (ANTICHEAT.md).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetValueExW,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_UserProgramFiles,
+    IShellLinkW, KF_FLAG_CREATE, KF_FLAG_DEFAULT, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellLink,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
+    RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+};
+use windows::core::{GUID, HSTRING, PCWSTR, w};
+
+use super::paths::{Dirs, expand};
+use super::tray;
+use super::updater::{retry, write_synced};
+use crate::setup::{Facts, Plan, Start, is_cargo_build, pack_version, quoted, run_command_exe, same_path};
+use crate::update::{CURRENT_VERSION, Version};
+
+/// The message a starting Reverie sends a running one's tray window
+/// (`RegisterWindowMessageW`, so every copy gets the same number).
+/// WPARAM is a command; LPARAM the sender's version (`pack_version`).
+pub const SIGNAL_NAME: &str = "reverie-instance-signal";
+/// Open the overlay.
+pub const SIGNAL_SHOW: usize = 1;
+/// Exit, for the uninstaller.
+pub const SIGNAL_EXIT: usize = 2;
+/// What a Reverie that understood the message answers. Versions before
+/// this message answer 0.
+pub const SIGNAL_ANSWER: isize = 0x5245_5645;
+
+/// How long the old copy watches the one it started (as the updater does).
+const LAUNCH_WATCH: Duration = Duration::from_millis(1500);
+
+const STATE_KEY: &str = "Software\\Reverie";
+const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Reverie";
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const SHORTCUT_NAME: &str = "Reverie.lnk";
+const SHORTCUT_TIP: &str = "Reverie: always-on replay buffer and recorder";
+
+/// Where setup's files and registry entries are. Tests point these at
+/// temporary folders and keys of their own.
+#[derive(Clone, Debug)]
+pub struct Places {
+    pub state_key: String,
+    pub uninstall_key: String,
+    pub run_key: String,
+    pub run_value: String,
+    /// The install folder's exe: `%LOCALAPPDATA%\Programs\Reverie\reverie.exe`.
+    pub install_exe: PathBuf,
+    /// The Start menu shortcut, in the user's Start menu Programs folder.
+    pub start_menu: PathBuf,
+}
+
+impl Places {
+    pub fn real() -> Result<Self> {
+        let programs = known_folder(&FOLDERID_UserProgramFiles, KF_FLAG_CREATE)
+            .unwrap_or_else(|_| PathBuf::from(expand("%LOCALAPPDATA%")).join("Programs"));
+        Ok(Self {
+            state_key: STATE_KEY.into(),
+            uninstall_key: UNINSTALL_KEY.into(),
+            run_key: RUN_KEY.into(),
+            run_value: tray::RUN_VALUE.into(),
+            install_exe: programs.join("Reverie").join("reverie.exe"),
+            start_menu: known_folder(&FOLDERID_Programs, KF_FLAG_DEFAULT).context("finding the Start menu")?.join(SHORTCUT_NAME),
+        })
+    }
+}
+
+fn known_folder(id: &GUID, flags: KNOWN_FOLDER_FLAG) -> Result<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(id, flags, None)?;
+        let path = p.to_string();
+        CoTaskMemFree(Some(p.0 as *const _));
+        Ok(PathBuf::from(path?))
+    }
+}
+
+/// `p` as a full path without the `\\?\` prefix `canonicalize` adds, or
+/// as it is if it can't be resolved.
+pub fn full_path(p: &Path) -> PathBuf {
+    match fs::canonicalize(p) {
+        Ok(c) => {
+            let s = c.to_string_lossy();
+            match s.strip_prefix(r"\\?\") {
+                Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+                _ => c,
+            }
+        }
+        Err(_) => p.to_path_buf(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The registry.
+
+/// A key under `HKEY_CURRENT_USER`.
+struct Key(HKEY);
+
+impl Key {
+    /// None if the key doesn't exist.
+    fn open(path: &str) -> Result<Option<Self>> {
+        let mut key = HKEY::default();
+        let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ | KEY_SET_VALUE, &mut key) };
+        if r == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        r.ok().with_context(|| format!("opening HKCU\\{path}"))?;
+        Ok(Some(Self(key)))
+    }
+
+    fn create(path: &str) -> Result<Self> {
+        let mut key = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(path),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        }
+        .ok()
+        .with_context(|| format!("creating HKCU\\{path}"))?;
+        Ok(Self(key))
+    }
+
+    /// A string value (REG_SZ, or REG_EXPAND_SZ expanded).
+    fn string(&self, name: &str) -> Option<String> {
+        let name = HSTRING::from(name);
+        let mut size = 0u32;
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        unsafe { RegGetValueW(self.0, PCWSTR::null(), &name, flags, None, None, Some(&mut size)) }.ok().ok()?;
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let r = unsafe { RegGetValueW(self.0, PCWSTR::null(), &name, flags, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) };
+        r.ok().ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    fn set_string(&self, name: &str, value: &str) -> Result<()> {
+        let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+        unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_SZ, Some(bytes)) }.ok().with_context(|| format!("writing {name}"))?;
+        Ok(())
+    }
+
+    fn set_dword(&self, name: &str, value: u32) -> Result<()> {
+        unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_DWORD, Some(&value.to_le_bytes())) }
+            .ok()
+            .with_context(|| format!("writing {name}"))?;
+        Ok(())
+    }
+
+    /// Fine if it's already gone.
+    fn delete_value(&self, name: &str) -> Result<()> {
+        let r = unsafe { RegDeleteValueW(self.0, &HSTRING::from(name)) };
+        if r == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        r.ok().with_context(|| format!("deleting {name}"))?;
+        Ok(())
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+/// Deletes a key and everything in it; fine if it's already gone.
+fn delete_key(path: &str) -> Result<()> {
+    let r = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(path)) };
+    if r == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    r.ok().with_context(|| format!("deleting HKCU\\{path}"))?;
+    Ok(())
+}
+
+/// The home's exe, as recorded.
+pub fn read_record(places: &Places) -> Option<PathBuf> {
+    let key = Key::open(&places.state_key).ok()??;
+    key.string("Exe").filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+fn write_record(places: &Places, exe: &Path) -> Result<()> {
+    Key::create(&places.state_key)?.set_string("Exe", &exe.to_string_lossy())
+}
+
+/// The entry in Settings > Apps > Installed apps.
+fn write_uninstall_entry(places: &Places, exe: &Path) -> Result<()> {
+    let key = Key::create(&places.uninstall_key)?;
+    let dir = exe.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    key.set_string("DisplayName", "Reverie")?;
+    key.set_string("DisplayVersion", CURRENT_VERSION)?;
+    key.set_string("DisplayIcon", &format!("{},0", exe.display()))?;
+    key.set_string("InstallLocation", &dir)?;
+    key.set_string("UninstallString", &format!("{} {}", quoted(exe), crate::setup::UNINSTALL_ARG))?;
+    key.set_string("URLInfoAbout", crate::update::HOME_PAGE)?;
+    key.set_dword("NoModify", 1)?;
+    key.set_dword("NoRepair", 1)?;
+    let kb = fs::metadata(exe).map(|m| m.len().div_ceil(1024)).unwrap_or(0);
+    key.set_dword("EstimatedSize", u32::try_from(kb).unwrap_or(u32::MAX))?;
+    Ok(())
+}
+
+/// The exe "Start with Windows" runs, if the entry exists.
+fn run_entry(places: &Places) -> Option<PathBuf> {
+    let key = Key::open(&places.run_key).ok()??;
+    run_command_exe(&key.string(&places.run_value)?)
+}
+
+fn set_run_entry(places: &Places, exe: &Path) -> Result<()> {
+    Key::create(&places.run_key)?.set_string(&places.run_value, &quoted(exe))
+}
+
+// ---------------------------------------------------------------------------
+// Shortcuts.
+
+/// COM for the shell link object, on the calling thread. `setup` runs
+/// these on a thread of its own, so the apartment is its to choose.
+struct Com;
+
+impl Com {
+    fn init() -> Self {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Com
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Writes a shortcut to `exe` at `lnk`, with Reverie's icon. Call with COM
+/// initialized.
+fn make_shortcut(lnk: &Path, exe: &Path) -> Result<()> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(exe.as_os_str()))?;
+        if let Some(dir) = exe.parent() {
+            link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+        }
+        link.SetDescription(&HSTRING::from(SHORTCUT_TIP))?;
+        link.SetIconLocation(&HSTRING::from(exe.as_os_str()), 0)?;
+        let file: IPersistFile = windows::core::Interface::cast(&link)?;
+        file.Save(&HSTRING::from(lnk.as_os_str()), true)?;
+    }
+    Ok(())
+}
+
+/// The file a shortcut points at, or None if it can't be read. Call with
+/// COM initialized.
+fn shortcut_target(lnk: &Path) -> Option<PathBuf> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        file.Load(&HSTRING::from(lnk.as_os_str()), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    }
+}
+
+/// Makes sure the Start menu entry is there and opens `home`. Returns
+/// whether it was added where there was none.
+fn tend_start_menu(lnk: &Path, home: &Path) -> Result<bool> {
+    let exists = lnk.exists();
+    if exists && shortcut_target(lnk).is_some_and(|t| same_path(&t, home)) {
+        return Ok(false);
+    }
+    make_shortcut(lnk, home).with_context(|| format!("writing {}", lnk.display()))?;
+    log::info!("setup: Start menu entry {}: {}", if exists { "pointed here" } else { "added" }, lnk.display());
+    Ok(!exists)
+}
+
+// ---------------------------------------------------------------------------
+// Deciding, at the start.
+
+/// What this start does about where Reverie lives.
+pub struct Setup {
+    pub places: Places,
+    /// This process's exe, as a full path.
+    pub me: PathBuf,
+    /// The home's exe, as recorded.
+    pub record: Option<PathBuf>,
+    pub plan: Plan,
+    pub start: Start,
+}
+
+/// Looks at where this copy is and what's recorded, and decides. None if
+/// setup doesn't apply to this copy: one running under redirected settings
+/// folders (the benchmark does that, to keep its runs apart from the
+/// owner's Reverie) or a build in cargo's `target` folder.
+pub fn prepare(dirs: &Dirs, start: Start) -> Option<Setup> {
+    let me = match std::env::current_exe() {
+        Ok(p) => full_path(&p),
+        Err(e) => {
+            log::warn!("setup: skipped: can't find this exe: {e}");
+            return None;
+        }
+    };
+    if let Some(why) = redirected() {
+        log::info!("setup: skipped: {why}");
+        return None;
+    }
+    if is_cargo_build(&me) {
+        log::info!("setup: skipped: {} is a cargo build", me.display());
+        return None;
+    }
+    let places = match Places::real() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("setup: skipped: {e:#}");
+            return None;
+        }
+    };
+    let glean = PathBuf::from(expand("%APPDATA%")).join("glean").join("glean.toml");
+    Some(decide(places, me, dirs.config_file.exists(), glean.exists(), start))
+}
+
+/// `prepare` with the facts gathered.
+fn decide(places: Places, me: PathBuf, has_settings: bool, glean_settings: bool, start: Start) -> Setup {
+    let record = read_record(&places);
+    let home = record.as_ref().map(|r| full_path(r)).filter(|p| p.is_file());
+    let run = run_entry(&places).map(|p| full_path(&p)).filter(|p| p.is_file());
+    let install_exe = full_path(&places.install_exe);
+    let plan = crate::setup::plan(&Facts {
+        me: &me,
+        home: home.as_deref(),
+        run_entry: run.as_deref(),
+        install_exe: &install_exe,
+        has_settings,
+        glean_settings,
+        start,
+    });
+    log::info!(
+        "setup: {plan:?} (this exe {}, recorded {}, start with Windows {})",
+        me.display(),
+        record.as_ref().map_or("nothing".into(), |r| r.display().to_string()),
+        run.as_ref().map_or("off".into(), |p| p.display().to_string()),
+    );
+    Setup { places, me, record, plan, start }
+}
+
+/// Whether `%APPDATA%` or `%LOCALAPPDATA%` points somewhere other than the
+/// account's real folder, and if so which.
+fn redirected() -> Option<String> {
+    for (var, id) in [("%APPDATA%", &FOLDERID_RoamingAppData), ("%LOCALAPPDATA%", &FOLDERID_LocalAppData)] {
+        let Ok(real) = known_folder(id, KF_FLAG_DEFAULT) else { continue };
+        let env = expand(var);
+        // Full paths, so a short name (C:\Users\RUNNER~1) is the same folder.
+        if !same_path(&full_path(Path::new(&env)), &full_path(&real)) {
+            return Some(format!("{var} is {env}, not {}", real.display()));
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Installing and handing off, before Reverie starts.
+
+/// Starts `exe` (Reverie's own, in its own folder) and lets it take the
+/// foreground, which this process has as the one the user opened. With
+/// `watch`, waits a moment: an exe that exits at once couldn't start.
+pub fn launch(exe: &Path, arg: Option<&str>, watch: bool) -> Result<()> {
+    let dir = exe.parent().context("finding the folder")?;
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(dir);
+    if let Some(a) = arg {
+        cmd.arg(a);
+    }
+    let mut child = cmd.spawn().with_context(|| format!("starting {}", exe.display()))?;
+    log::info!("setup: started {} (process {})", exe.display(), child.id());
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
+    if watch {
+        let started = Instant::now();
+        while started.elapsed() < LAUNCH_WATCH {
+            if let Ok(Some(status)) = child.try_wait() {
+                bail!("{} exited as soon as it started ({status})", exe.display());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
+/// Writes this exe to the install folder and returns the copy's path. The
+/// bytes are written fresh, as the updater writes a download: the copy
+/// doesn't carry the browser's "downloaded from the internet" mark, which
+/// would make Windows ask before each start from the Start menu. Call
+/// holding the single-instance lock, so no Reverie runs from there.
+pub fn install(places: &Places, me: &Path) -> Result<PathBuf> {
+    let target = places.install_exe.clone();
+    let dir = target.parent().context("finding the install folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let bytes = fs::read(me).with_context(|| format!("reading {}", me.display()))?;
+    let new = dir.join("reverie.exe.new");
+    write_synced(&new, &bytes).with_context(|| format!("writing {}", new.display()))?;
+    if let Err(e) = retry(|| fs::rename(&new, &target)) {
+        let _ = fs::remove_file(&new);
+        return Err(anyhow!(e)).with_context(|| format!("putting reverie.exe in {}", dir.display()));
+    }
+    log::info!("setup: copied {} to {}", me.display(), target.display());
+    Ok(target)
+}
+
+// ---------------------------------------------------------------------------
+// Settling in, once the home is up.
+
+/// What `settle` tells the user, as card notes.
+pub struct Note {
+    pub title: String,
+    pub text: String,
+    pub error: bool,
+}
+
+/// For `Plan::Settle` and `Plan::Refresh`: records this copy as home,
+/// writes the Installed apps entry, makes sure the Start menu entry is
+/// there and opens this copy, and turns on "Start with Windows" if the plan
+/// says so, or repairs an entry whose exe is gone. Runs on a thread of its
+/// own (COM), and never stops Reverie: problems come back as a note.
+pub fn settle(setup: &Setup, overlay_key: &str) -> Vec<Note> {
+    let settle = match setup.plan {
+        Plan::Settle { autostart } => Some(autostart),
+        Plan::Refresh => None,
+        _ => return Vec::new(),
+    };
+    let (places, me, record, start) = (setup.places.clone(), setup.me.clone(), setup.record.clone(), setup.start);
+    let overlay_key = overlay_key.to_string();
+    let worker = std::thread::Builder::new().name("setup".into()).spawn(move || {
+        let _com = Com::init();
+        settle_here(&places, &me, record, settle, start, &overlay_key)
+    });
+    match worker.map(|t| t.join()) {
+        Ok(Ok(notes)) => notes,
+        Ok(Err(_)) => vec![problem_note(&setup.me, &["setup crashed".into()])],
+        Err(e) => vec![problem_note(&setup.me, &[format!("couldn't start ({e})")])],
+    }
+}
+
+/// `autostart` is None for a refresh.
+fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Option<bool>, start: Start, overlay_key: &str) -> Vec<Note> {
+    let mut problems = Vec::new();
+    if !prev.as_ref().is_some_and(|p| p == me) {
+        match write_record(places, me) {
+            Ok(()) => match &prev {
+                Some(p) => log::info!("setup: Reverie's home is now {} (it was {})", me.display(), p.display()),
+                None => log::info!("setup: Reverie's home is {}", me.display()),
+            },
+            Err(e) => {
+                log::error!("setup: recording {} failed: {e:#}", me.display());
+                problems.push(format!("recording where Reverie is failed ({e})"));
+            }
+        }
+    }
+    if let Err(e) = write_uninstall_entry(places, me) {
+        log::error!("setup: the Installed apps entry failed: {e:#}");
+        problems.push(format!("the Installed apps entry failed ({e})"));
+    }
+    let added = match tend_start_menu(&places.start_menu, me) {
+        Ok(added) => added,
+        Err(e) => {
+            log::error!("setup: the Start menu entry failed: {e:#}");
+            problems.push(format!("adding it to the Start menu failed ({e})"));
+            false
+        }
+    };
+
+    // "Start with Windows": on for a new user, or pointed here if its exe
+    // is gone (the folder moved). An entry for another copy that exists is
+    // the user's choice and stays.
+    let run = Key::open(&places.run_key).ok().flatten().and_then(|k| k.string(&places.run_value));
+    let run_exe = run.as_deref().and_then(run_command_exe);
+    let autostart = autostart == Some(true);
+    let broken = run.is_some() && !run_exe.as_ref().is_some_and(|p| p.is_file());
+    if autostart || broken {
+        match set_run_entry(places, me) {
+            Ok(()) if broken => log::info!("setup: Start with Windows pointed here (it named {})", run.unwrap_or_default()),
+            Ok(()) => log::info!("setup: Start with Windows turned on"),
+            Err(e) => {
+                log::error!("setup: Start with Windows failed: {e:#}");
+                problems.push(format!("Start with Windows couldn't be turned on ({e})"));
+            }
+        }
+    }
+
+    let mut notes = Vec::new();
+    if start == Start::AfterInstall {
+        notes.push(Note {
+            title: "Reverie is installed".into(),
+            text: format!("Search for Reverie in Start to open it, or press {overlay_key}."),
+            error: false,
+        });
+    } else if prev.is_none() && added {
+        notes.push(Note {
+            title: "Reverie is in the Start menu".into(),
+            text: "Search for Reverie to open it. It stays in its folder.".into(),
+            error: false,
+        });
+    }
+    if !problems.is_empty() {
+        notes.push(problem_note(me, &problems));
+    }
+    notes
+}
+
+fn problem_note(me: &Path, problems: &[String]) -> Note {
+    let dir = me.parent().unwrap_or(me);
+    Note {
+        title: "Setup didn't finish".into(),
+        text: format!("Reverie runs from {}, but {}. The log has the details.", dir.display(), problems.join("; ")),
+        error: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A second start.
+
+/// What a running Reverie said to `signal`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// It understood.
+    Done,
+    /// It's a version from before this message.
+    Old,
+    /// No tray window turned up in time.
+    NoWindow,
+}
+
+/// Sends a running Reverie's tray window `command`, waiting up to `wait`
+/// for the window (a Reverie that is starting has the lock before it has a
+/// window). Lets it take the foreground, which this process has as the one
+/// the user opened. `class` is the tray window's class (tests use their own).
+pub fn signal(class: &str, command: usize, wait: Duration) -> Answer {
+    let class = HSTRING::from(class);
+    let deadline = Instant::now() + wait;
+    let hwnd = loop {
+        match unsafe { FindWindowW(&class, w!("Reverie")) } {
+            Ok(h) if !h.is_invalid() => break h,
+            _ if Instant::now() >= deadline => return Answer::NoWindow,
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    };
+    send(hwnd, command)
+}
+
+fn send(hwnd: HWND, command: usize) -> Answer {
+    let msg = unsafe { RegisterWindowMessageW(&HSTRING::from(SIGNAL_NAME)) };
+    if msg == 0 {
+        return Answer::Old;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+    let version = Version::parse(CURRENT_VERSION).map_or(0, pack_version);
+    let mut answer = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(hwnd, msg, WPARAM(command), LPARAM(version as isize), SMTO_ABORTIFHUNG, 5000, Some(&mut answer))
+    };
+    if sent.0 != 0 && answer as isize == SIGNAL_ANSWER { Answer::Done } else { Answer::Old }
+}
+
+/// Reverie is already running: ask it to open the overlay. One too old to
+/// understand gets a message box instead, so a second start never looks
+/// like nothing happened.
+pub fn show_running() {
+    match signal(tray::CLASS_NAME, SIGNAL_SHOW, Duration::from_secs(10)) {
+        Answer::Done => log::info!("asked the running Reverie to open the overlay"),
+        answer => {
+            log::info!("the running Reverie didn't answer ({answer:?})");
+            message(
+                "Reverie is already running.\n\nIts icon is in the notification area by the clock (it may be under the ^ arrow). Alt+O opens the overlay.",
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+}
+
+fn message(text: &str, style: MESSAGEBOX_STYLE) -> bool {
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Reverie"), style | MB_SETFOREGROUND) == IDYES }
+}
+
+// ---------------------------------------------------------------------------
+// Removing Reverie, from Installed apps.
+
+/// `reverie.exe --uninstall`: asks, closes a running Reverie, removes its
+/// exe, Start menu entry, "Start with Windows" and registry entries, and
+/// keeps clips and settings.
+pub fn uninstall() -> Result<()> {
+    log::info!("uninstall: asked");
+    let asked = "Remove Reverie from this PC?\n\nThis removes Reverie, its Start menu entry and its Start with Windows entry. Your clips and settings are kept.";
+    if !message(asked, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) {
+        log::info!("uninstall: cancelled");
+        return Ok(());
+    }
+    let places = Places::real()?;
+    // A running Reverie is asked to exit, and given time to save a
+    // recording.
+    let _instance = match tray::single_instance(Duration::ZERO)? {
+        Ok(i) => Some(i),
+        Err(tray::Holder::Glean) => None,
+        Err(tray::Holder::Reverie) => {
+            log::info!("uninstall: asking the running Reverie to exit: {:?}", signal(tray::CLASS_NAME, SIGNAL_EXIT, Duration::from_secs(5)));
+            match tray::single_instance(Duration::from_secs(30))? {
+                Ok(i) => Some(i),
+                Err(_) => {
+                    message("Reverie is still running, so it wasn't removed.\n\nExit it from its icon in the notification area, then remove it again.", MB_OK | MB_ICONWARNING);
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let me = full_path(&std::env::current_exe()?);
+    let problems = remove(&places, &me);
+    if problems.is_empty() {
+        log::info!("uninstall: done");
+        message(
+            "Reverie is removed.\n\nYour clips and settings are kept. To remove the settings too, delete the folders %APPDATA%\\reverie and %LOCALAPPDATA%\\reverie.",
+            MB_OK | MB_ICONINFORMATION,
+        );
+    } else {
+        log::error!("uninstall: {}", problems.join("; "));
+        message(&format!("Reverie is mostly removed, but:\n\n{}", problems.join("\n")), MB_OK | MB_ICONWARNING);
+    }
+    Ok(())
+}
+
+/// Removes what setup added and the home's files; returns what couldn't
+/// be removed. Call holding the single-instance lock, with COM free to
+/// initialize on this thread.
+pub fn remove(places: &Places, me: &Path) -> Vec<String> {
+    let _com = Com::init();
+    let mut problems = Vec::new();
+    let home = read_record(places).map_or_else(|| me.to_path_buf(), |r| full_path(&r));
+    let ours = |p: &Path| same_path(p, &home) || same_path(p, me);
+
+    if run_entry(places).is_some_and(|p| ours(&full_path(&p))) {
+        match Key::open(&places.run_key).and_then(|k| k.map_or(Ok(()), |k| k.delete_value(&places.run_value))) {
+            Ok(()) => log::info!("uninstall: removed Start with Windows"),
+            Err(e) => problems.push(format!("Start with Windows: {e:#}")),
+        }
+    }
+    let lnk = &places.start_menu;
+    if lnk.exists() && shortcut_target(lnk).is_some_and(|t| ours(&t)) {
+        match fs::remove_file(lnk) {
+            Ok(()) => log::info!("uninstall: removed {}", lnk.display()),
+            Err(e) => problems.push(format!("{}: {e}", lnk.display())),
+        }
+    }
+    for key in [&places.uninstall_key, &places.state_key] {
+        if let Err(e) = delete_key(key) {
+            problems.push(format!("{e:#}"));
+        }
+    }
+    problems.extend(remove_files(&home, me));
+    problems
+}
+
+/// Deletes the home's exe and what the updater may have left beside it,
+/// then its folder if that's empty. The running exe can't be deleted, but
+/// can be moved: it goes to the temp folder, which Windows clears.
+fn remove_files(home: &Path, me: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(dir) = home.parent() else { return problems };
+    let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for leftover in [dir.join(format!("{name}.new")), dir.join(format!("{name}.old"))] {
+        let _ = fs::remove_file(leftover);
+    }
+    if home.exists() {
+        let gone = if same_path(home, me) {
+            let aside = std::env::temp_dir().join(format!("reverie-removed-{}.exe", std::process::id()));
+            retry(|| fs::rename(home, &aside)).inspect(|()| log::info!("uninstall: moved {} to {}", home.display(), aside.display()))
+        } else {
+            retry(|| fs::remove_file(home)).inspect(|()| log::info!("uninstall: deleted {}", home.display()))
+        };
+        if let Err(e) = gone {
+            problems.push(format!("{} is still there ({e}); delete it to finish", home.display()));
+            return problems;
+        }
+    }
+    // Only an empty folder goes: one shared with other files keeps them.
+    if fs::remove_dir(dir).is_ok() {
+        log::info!("uninstall: removed {}", dir.display());
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Temporary folders and registry keys of this test's own.
+    struct Sandbox {
+        root: PathBuf,
+        places: Places,
+    }
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            let id = format!("{name}-{}", std::process::id());
+            let root = std::env::temp_dir().join(format!("reverie-setup-{id}"));
+            let _ = fs::remove_dir_all(&root);
+            for d in ["Programs", "StartMenu", "Downloads", "Tools"] {
+                fs::create_dir_all(root.join(d)).unwrap();
+            }
+            let root = full_path(&root);
+            let base = format!("Software\\Reverie-test-{id}");
+            let places = Places {
+                state_key: format!("{base}\\State"),
+                uninstall_key: format!("{base}\\Uninstall"),
+                run_key: format!("{base}\\Run"),
+                run_value: "Reverie".into(),
+                install_exe: root.join("Programs").join("Reverie").join("reverie.exe"),
+                start_menu: root.join("StartMenu").join(SHORTCUT_NAME),
+            };
+            Self { root, places }
+        }
+
+        /// A stand-in exe: any file will do, nothing runs it.
+        fn exe(&self, at: &str) -> PathBuf {
+            let p = self.root.join(at);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"MZ not really an exe").unwrap();
+            p
+        }
+
+        fn run_value(&self) -> Option<String> {
+            Key::open(&self.places.run_key).unwrap().and_then(|k| k.string("Reverie"))
+        }
+
+        fn decide(&self, me: &Path, has_settings: bool, start: Start) -> Setup {
+            decide(self.places.clone(), me.to_path_buf(), has_settings, false, start)
+        }
+
+        fn settle(&self, setup: &Setup) -> Vec<String> {
+            settle(setup, "Alt+O").into_iter().map(|n| format!("{}: {}", n.title, n.text)).collect()
+        }
+
+        fn target(&self, lnk: &Path) -> Option<PathBuf> {
+            let _com = Com::init();
+            shortcut_target(lnk)
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let base = self.places.state_key.trim_end_matches("\\State").to_string();
+            let _ = delete_key(&base);
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_new_install_from_downloads() {
+        let s = Sandbox::new("new");
+        let download = s.exe("Downloads/reverie.exe");
+        // The download: nothing recorded, no settings.
+        let setup = s.decide(&download, false, Start::Opened);
+        assert_eq!(setup.plan, Plan::Install);
+        let installed = install(&s.places, &download).unwrap();
+        assert_eq!(installed, s.places.install_exe);
+        assert_eq!(fs::read(&installed).unwrap(), fs::read(&download).unwrap());
+        assert!(!installed.with_file_name("reverie.exe.new").exists());
+
+        // The installed copy, started by the download.
+        let setup = s.decide(&installed, false, Start::AfterInstall);
+        assert_eq!(setup.plan, Plan::Settle { autostart: true });
+        let notes = s.settle(&setup);
+        assert_eq!(notes, ["Reverie is installed: Search for Reverie in Start to open it, or press Alt+O."]);
+        assert_eq!(read_record(&s.places), Some(installed.clone()));
+        assert_eq!(s.target(&s.places.start_menu), Some(installed.clone()));
+        assert_eq!(s.run_value(), Some(quoted(&installed)));
+        let entry = Key::open(&s.places.uninstall_key).unwrap().unwrap();
+        assert_eq!(entry.string("DisplayName").as_deref(), Some("Reverie"));
+        assert_eq!(entry.string("DisplayVersion").as_deref(), Some(CURRENT_VERSION));
+        assert_eq!(entry.string("UninstallString"), Some(format!("{} --uninstall", quoted(&installed))));
+        assert_eq!(entry.string("DisplayIcon"), Some(format!("{},0", installed.display())));
+
+        // Opening the download again starts the installed copy.
+        let again = s.decide(&download, true, Start::Opened);
+        assert_eq!(again.plan, Plan::HandOff(installed.clone()));
+        // And the next start there only refreshes, quietly.
+        let next = s.decide(&installed, true, Start::Opened);
+        assert_eq!(next.plan, Plan::Refresh);
+        assert!(s.settle(&next).is_empty());
+        assert_eq!(fs::read_dir(s.root.join("StartMenu")).unwrap().count(), 1, "one entry");
+    }
+
+    #[test]
+    fn install_writes_fresh_bytes_without_the_download_mark() {
+        let s = Sandbox::new("motw");
+        let download = s.exe("Downloads/reverie.exe");
+        let mark = format!("{}:Zone.Identifier", download.display());
+        fs::write(&mark, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        assert!(fs::read(&mark).is_ok(), "the test's mark was written");
+        let installed = install(&s.places, &download).unwrap();
+        assert!(fs::read(format!("{}:Zone.Identifier", installed.display())).is_err());
+        // Over a copy already there.
+        fs::write(&download, b"MZ a newer one").unwrap();
+        install(&s.places, &download).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"MZ a newer one");
+    }
+
+    #[test]
+    fn an_existing_copy_settles_where_it_is() {
+        let s = Sandbox::new("existing");
+        let tools = s.exe("Tools/reverie.exe");
+        set_run_entry(&s.places, &tools).unwrap();
+        // 0.6.0 updated itself to this version.
+        let setup = s.decide(&tools, true, Start::AfterUpdate);
+        assert_eq!(setup.plan, Plan::Settle { autostart: false });
+        let notes = s.settle(&setup);
+        assert_eq!(notes, ["Reverie is in the Start menu: Search for Reverie to open it. It stays in its folder."]);
+        assert!(tools.exists(), "never moved");
+        assert!(!s.places.install_exe.exists());
+        assert_eq!(read_record(&s.places), Some(tools.clone()));
+        assert_eq!(s.target(&s.places.start_menu), Some(tools.clone()));
+        assert_eq!(s.run_value(), Some(quoted(&tools)));
+        // Its next start refreshes, quietly.
+        assert!(s.settle(&s.decide(&tools, true, Start::Opened)).is_empty());
+    }
+
+    #[test]
+    fn start_with_windows_off_stays_off_for_an_existing_user() {
+        let s = Sandbox::new("off");
+        let tools = s.exe("Tools/reverie.exe");
+        let setup = s.decide(&tools, true, Start::Opened);
+        s.settle(&setup);
+        assert_eq!(s.run_value(), None);
+    }
+
+    #[test]
+    fn the_start_menu_entry_comes_back_and_follows_the_home() {
+        let s = Sandbox::new("entry");
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        s.settle(&s.decide(&installed, false, Start::AfterInstall));
+        // Deleted, or pointed somewhere else: each start puts it right.
+        fs::remove_file(&s.places.start_menu).unwrap();
+        assert!(s.settle(&s.decide(&installed, true, Start::AfterUpdate)).is_empty());
+        assert_eq!(s.target(&s.places.start_menu), Some(installed.clone()));
+        let other = s.exe("Tools/other.exe");
+        {
+            let _com = Com::init();
+            make_shortcut(&s.places.start_menu, &other).unwrap();
+        }
+        assert!(s.settle(&s.decide(&installed, true, Start::Opened)).is_empty());
+        assert_eq!(s.target(&s.places.start_menu), Some(installed));
+    }
+
+    #[test]
+    fn a_moved_home_takes_its_entries_along() {
+        let s = Sandbox::new("moved");
+        let tools = s.exe("Tools/reverie.exe");
+        set_run_entry(&s.places, &tools).unwrap();
+        s.settle(&s.decide(&tools, true, Start::AfterUpdate));
+        // The user moves the folder and starts it from the new place.
+        let moved = s.exe("Apps/reverie/reverie.exe");
+        fs::remove_file(&tools).unwrap();
+        let setup = s.decide(&moved, true, Start::Opened);
+        assert_eq!(setup.plan, Plan::Settle { autostart: false });
+        assert!(s.settle(&setup).is_empty(), "nothing new to say");
+        assert_eq!(read_record(&s.places), Some(moved.clone()));
+        assert_eq!(s.target(&s.places.start_menu), Some(moved.clone()));
+        assert_eq!(fs::read_dir(s.root.join("StartMenu")).unwrap().count(), 1, "still one entry");
+        assert_eq!(s.run_value(), Some(quoted(&moved)), "the entry named a file that's gone");
+        let entry = Key::open(&s.places.uninstall_key).unwrap().unwrap();
+        assert_eq!(entry.string("UninstallString"), Some(format!("{} --uninstall", quoted(&moved))));
+    }
+
+    #[test]
+    fn a_failed_start_menu_entry_is_said_and_tried_again() {
+        let s = Sandbox::new("fail");
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        // A folder where the shortcut's file would go.
+        fs::create_dir_all(&s.places.start_menu).unwrap();
+        let notes = s.settle(&s.decide(&installed, false, Start::AfterInstall));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].starts_with("Setup didn't finish: Reverie runs from") && notes[1].contains("Start menu"), "{notes:?}");
+        // The rest still happened.
+        assert_eq!(read_record(&s.places), Some(installed.clone()));
+        assert_eq!(s.run_value(), Some(quoted(&installed)));
+        fs::remove_dir(&s.places.start_menu).unwrap();
+        assert!(s.settle(&s.decide(&installed, true, Start::Opened)).is_empty());
+        assert_eq!(s.target(&s.places.start_menu), Some(installed));
+    }
+
+    #[test]
+    fn removing_takes_away_only_what_is_reverie_s() {
+        let s = Sandbox::new("remove");
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        s.settle(&s.decide(&installed, false, Start::AfterInstall));
+        fs::write(installed.with_file_name("reverie.exe.old"), b"old").unwrap();
+        let elsewhere = s.exe("Downloads/reverie.exe");
+        assert_eq!(remove(&s.places, &elsewhere), Vec::<String>::new());
+        assert!(!installed.exists() && !installed.parent().unwrap().exists());
+        assert!(!s.places.start_menu.exists());
+        assert_eq!(s.run_value(), None);
+        assert!(read_record(&s.places).is_none());
+        assert!(Key::open(&s.places.uninstall_key).unwrap().is_none());
+        assert!(elsewhere.exists(), "only the home is removed");
+    }
+
+    #[test]
+    fn removing_keeps_other_files_and_entries() {
+        let s = Sandbox::new("keep");
+        let tools = s.exe("Tools/reverie.exe");
+        fs::write(s.root.join("Tools").join("notes.txt"), b"mine").unwrap();
+        s.settle(&s.decide(&tools, true, Start::Opened));
+        // "Start with Windows" and a Start menu entry of the same name for
+        // something else stay.
+        let other = s.exe("Elsewhere/other.exe");
+        set_run_entry(&s.places, &other).unwrap();
+        {
+            let _com = Com::init();
+            make_shortcut(&s.places.start_menu, &other).unwrap();
+        }
+        // Removed from the home itself: its exe goes to the temp folder.
+        assert_eq!(remove(&s.places, &tools), Vec::<String>::new());
+        assert!(!tools.exists());
+        assert!(s.root.join("Tools").join("notes.txt").exists());
+        assert_eq!(s.run_value(), Some(quoted(&other)));
+        assert!(s.places.start_menu.exists());
+        let aside = std::env::temp_dir().join(format!("reverie-removed-{}.exe", std::process::id()));
+        assert!(aside.exists());
+        let _ = fs::remove_file(aside);
+    }
+
+    #[test]
+    fn a_redirected_folder_is_noticed() {
+        // This test process runs with the account's real folders.
+        assert_eq!(redirected(), None);
+    }
+
+    /// The tray side of the signal, on a window of the test's own class.
+    #[test]
+    fn a_running_reverie_answers_the_signal() {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostQuitMessage,
+            RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPED,
+        };
+
+        type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+        static GOT: AtomicUsize = AtomicUsize::new(0);
+        /// A Reverie from before the message: it doesn't know it.
+        unsafe extern "system" fn old(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            let signal = unsafe { RegisterWindowMessageW(&HSTRING::from(SIGNAL_NAME)) };
+            if msg == signal {
+                GOT.store(wparam.0, Ordering::SeqCst);
+                if wparam.0 == SIGNAL_EXIT {
+                    unsafe { PostQuitMessage(0) };
+                }
+                return LRESULT(SIGNAL_ANSWER);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class = format!("reverie_test_tray_{}", std::process::id());
+        let old_class = format!("{class}_old");
+        assert_eq!(signal(&class, SIGNAL_SHOW, Duration::from_millis(300)), Answer::NoWindow);
+        let (c, o) = (class.clone(), old_class.clone());
+        let (ready, wait) = std::sync::mpsc::channel();
+        let tray = std::thread::spawn(move || unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let mut windows = Vec::new();
+            for (name, wndproc) in [(&c, proc as Proc), (&o, old as Proc)] {
+                let name = HSTRING::from(name.as_str());
+                let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: PCWSTR(name.as_ptr()), ..Default::default() };
+                assert_ne!(RegisterClassW(&wc), 0);
+                let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), &name, w!("Reverie"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(instance.into()), None).unwrap();
+                windows.push(hwnd);
+            }
+            ready.send(()).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            for h in windows {
+                let _ = DestroyWindow(h);
+            }
+        });
+        wait.recv().unwrap();
+        assert_eq!(signal(&class, SIGNAL_SHOW, Duration::from_secs(5)), Answer::Done);
+        assert_eq!(GOT.load(Ordering::SeqCst), SIGNAL_SHOW);
+        // A version from before the message.
+        assert_eq!(signal(&old_class, SIGNAL_SHOW, Duration::from_secs(5)), Answer::Old);
+        assert_eq!(signal(&class, SIGNAL_EXIT, Duration::from_secs(5)), Answer::Done);
+        tray.join().unwrap();
+    }
+}
