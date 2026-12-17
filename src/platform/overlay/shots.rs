@@ -405,7 +405,8 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             p.relayout(t);
             click(p, t, Id::Select(Select::Quality));
         }),
-        // AV1 set, but the GPU encodes H.264: H.264's sizes.
+        // AV1 set, but the GPU encodes H.264 (no AV1, and HEVC failed to
+        // start): H.264's sizes.
         ("settings-quality-open-h264-fallback", |p, t| {
             p.model.codec_fallback = Some((VideoCodec::Av1, VideoCodec::H264));
             p.model.capture_label = "2560x1440 \u{b7} encoding H.264".into();

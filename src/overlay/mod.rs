@@ -119,7 +119,7 @@ pub struct Model {
     /// The resolution being captured, when capture is running.
     pub capture_size: Option<(u32, u32)>,
     /// The codec set and the one encoding instead, when capture runs with
-    /// another (a GPU without AV1 encodes H.264): the clip size estimates
+    /// another (a GPU without AV1 encodes HEVC): the clip size estimates
     /// are then the running codec's.
     pub codec_fallback: Option<(VideoCodec, VideoCodec)>,
     /// What capture runs with, when it runs (`App::running`): what the

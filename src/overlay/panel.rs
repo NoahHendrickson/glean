@@ -534,7 +534,7 @@ impl Panel {
 
     /// The codec the clip size estimates are for: the one set on the
     /// Settings tab, unless capture runs with another in its place (a GPU
-    /// without AV1 encodes H.264), whose sizes those clips then have.
+    /// without AV1 encodes HEVC), whose sizes those clips then have.
     pub fn estimate_codec(&self) -> VideoCodec {
         let set = self.settings().codec().unwrap_or(VideoCodec::Av1);
         match self.model.codec_fallback {
