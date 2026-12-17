@@ -59,9 +59,11 @@ pub struct Facts<'a> {
     /// This account can write in the home's folder, so it can update
     /// itself there.
     pub home_writable: bool,
-    /// The exe "Start with Windows" runs, if the entry exists and its file
-    /// does too.
+    /// The exe "Start with Windows" runs, if the entry exists, its file
+    /// does too, and it is Reverie's.
     pub run_entry: Option<&'a Path>,
+    /// This account can write in `run_entry`'s folder.
+    pub run_writable: bool,
     /// Where a new install goes: `%LOCALAPPDATA%\Programs\Reverie\reverie.exe`.
     pub install_exe: &'a Path,
     /// `install_exe` exists: a copy is installed there, recorded or not.
@@ -94,29 +96,35 @@ pub enum Plan {
 
 pub fn plan(f: &Facts) -> Plan {
     let opened = f.start == Start::Opened;
+    // A copy in a folder this account can't change can't update itself:
+    // the copy the user opened (a newer download, or a copy moved somewhere
+    // they own) takes its place, as if it weren't there, and so does the
+    // copy that one installs.
     if let Some(home) = f.home {
         if same_path(home, f.me) {
             return Plan::Refresh;
         }
-        if !opened {
+        if f.home_writable {
+            return if opened { Plan::HandOff(home.to_path_buf()) } else { Plan::Stay };
+        }
+        if !opened && f.start != Start::AfterInstall {
             return Plan::Stay;
         }
-        // A home in a folder this account can't change can't update itself:
-        // the copy the user opened (a newer download, or a copy moved
-        // somewhere they own) takes over, as if nothing were recorded.
-        if f.home_writable {
-            return Plan::HandOff(home.to_path_buf());
-        }
     }
-    let stuck = |p: &Path| !f.home_writable && f.home.is_some_and(|h| same_path(h, p));
+    let stuck = |p: &Path| {
+        (!f.home_writable && f.home.is_some_and(|h| same_path(h, p)))
+            || (!f.run_writable && f.run_entry.is_some_and(|r| same_path(r, p)))
+    };
     // No home recorded: "Start with Windows" names the copy a user of an
     // earlier version runs, if it is on. Without it, a copy already in the
     // install folder is the one to start: it is never written over, so an
     // older download can't replace it.
     if opened {
-        match f.run_entry {
-            Some(run) if !same_path(run, f.me) && !stuck(run) => return Plan::HandOff(run.to_path_buf()),
-            None if f.installed && !same_path(f.install_exe, f.me) => return Plan::HandOff(f.install_exe.to_path_buf()),
+        match f.run_entry.filter(|run| !stuck(run)) {
+            Some(run) if !same_path(run, f.me) => return Plan::HandOff(run.to_path_buf()),
+            None if f.installed && !same_path(f.install_exe, f.me) && !stuck(f.install_exe) => {
+                return Plan::HandOff(f.install_exe.to_path_buf());
+            }
             _ => {}
         }
     }
@@ -193,6 +201,7 @@ mod tests {
         home: Option<&'static str>,
         stuck: bool,
         run: Option<&'static str>,
+        run_stuck: bool,
         installed: bool,
         settings: bool,
         glean: bool,
@@ -201,7 +210,7 @@ mod tests {
 
     impl F {
         fn new(me: &'static str) -> Self {
-            Self { me, home: None, stuck: false, run: None, installed: false, settings: false, glean: false, start: Start::Opened }
+            Self { me, home: None, stuck: false, run: None, run_stuck: false, installed: false, settings: false, glean: false, start: Start::Opened }
         }
 
         fn plan(&self) -> Plan {
@@ -213,6 +222,7 @@ mod tests {
                 home: home.as_deref(),
                 home_writable: !self.stuck,
                 run_entry: run.as_deref(),
+                run_writable: !self.run_stuck,
                 install_exe: &install,
                 installed: self.installed || self.me == INSTALL,
                 has_settings: self.settings,
@@ -315,6 +325,16 @@ mod tests {
         assert_eq!(f.plan(), Plan::Stay);
         // The home itself refreshes.
         assert_eq!(F { home: Some(TOOLS), stuck: true, settings: true, ..F::new(TOOLS) }.plan(), Plan::Refresh);
+        // The copy a new user's download installs settles in its place.
+        let f = F { home: Some(TOOLS), stuck: true, start: Start::AfterInstall, ..F::new(INSTALL) };
+        assert_eq!(f.plan(), NEW);
+        // Nor is an unrecorded copy that can't update handed off to: a 0.6.0
+        // user's, which "Start with Windows" runs from a folder they can't
+        // change, or one in the install folder.
+        let f = F { run: Some(TOOLS), run_stuck: true, settings: true, ..F::new(DOWNLOAD) };
+        assert_eq!(f.plan(), EXISTING);
+        let f = F { run: Some(INSTALL), run_stuck: true, installed: true, settings: true, ..F::new(DOWNLOAD) };
+        assert_eq!(f.plan(), EXISTING);
     }
 
     #[test]

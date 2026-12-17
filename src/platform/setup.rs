@@ -257,14 +257,10 @@ fn write_record(places: &Places, exe: &Path) -> Result<()> {
 
 /// The entry in Settings > Apps > Installed apps. An entry of the same name
 /// that isn't Reverie's is left alone (`Ok(false)`).
-fn write_uninstall_entry(places: &Places, exe: &Path, prev: Option<&Path>) -> Result<bool> {
-    if let Some(key) = Key::open(&places.uninstall_key)? {
-        let named = key.string("UninstallString").as_deref().and_then(run_command_exe);
-        let ours = named.is_some_and(|n| same_path(&n, exe) || prev.is_some_and(|p| same_path(&n, p)) || is_reverie_exe(&n));
-        if !ours {
-            log::warn!("setup: HKCU\\{} is another app's: left alone", places.uninstall_key);
-            return Ok(false);
-        }
+fn write_uninstall_entry(places: &Places, exe: &Path) -> Result<bool> {
+    if Key::open(&places.uninstall_key)?.is_some() && uninstall_entry_exe(places).is_none() {
+        log::warn!("setup: HKCU\\{} is another app's: left alone", places.uninstall_key);
+        return Ok(false);
     }
     let key = Key::create(&places.uninstall_key)?;
     let dir = exe.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
@@ -281,10 +277,16 @@ fn write_uninstall_entry(places: &Places, exe: &Path, prev: Option<&Path>) -> Re
     Ok(true)
 }
 
-/// The exe the Installed apps entry removes, if the entry exists.
+/// The exe the Installed apps entry removes, if the entry is Reverie's:
+/// named Reverie, with an UninstallString of `"<exe>" --uninstall`, as
+/// `write_uninstall_entry` writes them.
 fn uninstall_entry_exe(places: &Places) -> Option<PathBuf> {
     let key = Key::open(&places.uninstall_key).ok()??;
-    run_command_exe(&key.string("UninstallString")?)
+    let command = key.string("UninstallString")?;
+    let exe = run_command_exe(&command)?;
+    let ours = key.string("DisplayName").as_deref() == Some("Reverie")
+        && command.trim() == format!("{} {}", quoted(&exe), crate::setup::UNINSTALL_ARG);
+    ours.then_some(exe)
 }
 
 /// The exe "Start with Windows" runs, if the entry exists.
@@ -399,6 +401,9 @@ pub struct Setup {
     pub record: Option<PathBuf>,
     pub plan: Plan,
     pub start: Start,
+    /// A copy in a folder this account can't change, whose place this one
+    /// takes: "Start with Windows" moves over from it.
+    pub replaces: Option<PathBuf>,
 }
 
 /// Looks at where this copy is and what's recorded, and decides. Call
@@ -435,18 +440,22 @@ fn this_exe() -> std::result::Result<PathBuf, String> {
 fn decide(places: Places, me: PathBuf, has_settings: bool, glean_settings: bool, start: Start) -> Setup {
     let record = read_record(&places);
     let home = record.as_ref().map(|r| full_path(r)).filter(|p| p.is_file());
-    let run = run_entry(&places).map(|p| full_path(&p)).filter(|p| p.is_file());
+    // A Run value of the same name for another app's exe is that app's.
+    let run = run_entry(&places).map(|p| full_path(&p)).filter(|p| p.is_file() && is_reverie_exe(p));
     let install_exe = full_path(&places.install_exe);
-    // Only asked when another copy is opened, since it writes a file there.
-    let home_writable = match &home {
-        Some(h) if start == Start::Opened && !same_path(h, &me) => h.parent().is_some_and(writable),
+    // Only asked of another copy, when this one was opened or installed,
+    // since it writes a file there.
+    let can_write = |p: &Option<PathBuf>| match p {
+        Some(p) if matches!(start, Start::Opened | Start::AfterInstall) && !same_path(p, &me) => p.parent().is_some_and(writable),
         _ => true,
     };
+    let (home_writable, run_writable) = (can_write(&home), can_write(&run));
     let plan = crate::setup::plan(&Facts {
         me: &me,
         home: home.as_deref(),
         home_writable,
         run_entry: run.as_deref(),
+        run_writable,
         install_exe: &install_exe,
         installed: install_exe.is_file(),
         has_settings,
@@ -460,7 +469,12 @@ fn decide(places: Places, me: PathBuf, has_settings: bool, glean_settings: bool,
         if home_writable { "" } else { " in a folder this account can't change" },
         run.as_ref().map_or("off".into(), |p| p.display().to_string()),
     );
-    Setup { places, me, record, plan, start }
+    let replaces = match plan {
+        Plan::Settle { .. } if !home_writable => home,
+        Plan::Settle { .. } if !run_writable => run,
+        _ => None,
+    };
+    Setup { places, me, record, plan, start, replaces }
 }
 
 /// Whether this account can create files in `dir`, as the updater checks.
@@ -578,10 +592,11 @@ pub fn settle(setup: &Setup, overlay_key: &str) -> Vec<Note> {
         _ => return Vec::new(),
     };
     let (places, me, record, start) = (setup.places.clone(), setup.me.clone(), setup.record.clone(), setup.start);
+    let replaces = setup.replaces.clone();
     let overlay_key = overlay_key.to_string();
     let worker = std::thread::Builder::new().name("setup".into()).spawn(move || {
         let _com = Com::init();
-        settle_here(&places, &me, record, settle, start, &overlay_key)
+        settle_here(&places, &me, record, replaces, settle, start, &overlay_key)
     });
     match worker.map(|t| t.join()) {
         Ok(Ok(notes)) => notes,
@@ -591,7 +606,15 @@ pub fn settle(setup: &Setup, overlay_key: &str) -> Vec<Note> {
 }
 
 /// `autostart` is None for a refresh.
-fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Option<bool>, start: Start, overlay_key: &str) -> Vec<Note> {
+fn settle_here(
+    places: &Places,
+    me: &Path,
+    prev: Option<PathBuf>,
+    replaces: Option<PathBuf>,
+    autostart: Option<bool>,
+    start: Start,
+    overlay_key: &str,
+) -> Vec<Note> {
     let mut problems = Vec::new();
     if !prev.as_ref().is_some_and(|p| p == me) {
         match write_record(places, me) {
@@ -605,7 +628,7 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
             }
         }
     }
-    if let Err(e) = write_uninstall_entry(places, me, prev.as_deref()) {
+    if let Err(e) = write_uninstall_entry(places, me) {
         log::error!("setup: the Installed apps entry failed: {e:#}");
         problems.push(format!("the Installed apps entry failed ({e})"));
     }
@@ -644,7 +667,11 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
         log::info!("setup: glean starts with Windows, so Reverie doesn't");
     }
     let autostart = autostart == Some(true) && !glean_starts;
-    let broken = run.is_some() && !run_exe.as_ref().is_some_and(|p| p.is_file()) && !glean_starts;
+    // Reverie's entry follows the home: from a file that's gone (the folder
+    // moved), or from a copy this one took the place of. Another app's
+    // value of the same name stays.
+    let replaced = |p: &Path| replaces.as_ref().is_some_and(|r| same_path(&full_path(p), r));
+    let broken = run_exe.as_ref().is_some_and(|p| is_reverie_exe(p) && (!p.is_file() || replaced(p))) && !glean_starts;
     if autostart || broken {
         match set_run_entry(places, me) {
             Ok(()) if broken => log::info!("setup: Start with Windows pointed here (it named {})", run.unwrap_or_default()),
@@ -1152,10 +1179,47 @@ mod tests {
         drop(key);
         let installed = s.exe("Programs/Reverie/reverie.exe");
         s.settle(&s.decide(&installed, false, Start::AfterInstall));
-        assert_eq!(uninstall_entry_exe(&s.places), Some(other.clone()));
+        let entry = Key::open(&s.places.uninstall_key).unwrap().unwrap();
+        assert_eq!(entry.string("UninstallString"), Some(format!("{} /uninstall", quoted(&other))));
+        drop(entry);
+        // Not even one that looks like Reverie's at a glance.
+        assert_eq!(uninstall_entry_exe(&s.places), None);
         assert_eq!(remove(&s.places, &installed, &s.root.join("removed.exe")), Vec::<String>::new());
         let key = Key::open(&s.places.uninstall_key).unwrap().unwrap();
         assert_eq!(key.string("DisplayName").as_deref(), Some("Dreams"));
+    }
+
+    #[test]
+    fn another_app_s_run_value_of_the_same_name_is_left_alone() {
+        let s = Sandbox::new("foreignrun");
+        let other = s.exe("Elsewhere/dreams.exe");
+        set_run_entry(&s.places, &other).unwrap();
+        let download = s.exe("Downloads/reverie.exe");
+        // Not handed off to, and not taken over.
+        assert_eq!(s.decide(&download, false, Start::Opened).plan, Plan::Install);
+        let tools = s.exe("Tools/reverie.exe");
+        s.settle(&s.decide(&tools, true, Start::Opened));
+        fs::remove_file(&other).unwrap();
+        s.settle(&s.decide(&tools, true, Start::Opened));
+        assert_eq!(s.run_value(), Some(quoted(&other)));
+    }
+
+    #[test]
+    fn start_with_windows_moves_over_from_a_copy_this_one_replaces() {
+        let s = Sandbox::new("replaces");
+        let stuck = s.exe("Tools/reverie.exe");
+        set_run_entry(&s.places, &stuck).unwrap();
+        write_record(&s.places, &stuck).unwrap();
+        // As `decide` gives it when the old copy's folder can't be changed.
+        let download = s.exe("Downloads/reverie.exe");
+        let mut setup = s.decide(&download, true, Start::Opened);
+        assert_eq!(setup.plan, Plan::HandOff(stuck.clone()), "its folder is writable here");
+        setup.plan = Plan::Settle { autostart: false };
+        setup.replaces = Some(stuck.clone());
+        s.settle(&setup);
+        assert_eq!(s.run_value(), Some(quoted(&download)));
+        assert_eq!(read_record(&s.places), Some(download.clone()));
+        assert_eq!(s.target(&s.places.start_menu), Some(download));
     }
 
     #[test]
@@ -1256,7 +1320,7 @@ mod tests {
         // The install folder's copy, on its own.
         assert_eq!(removable(&s.places, &download), Err(installed.clone()));
         // The copy the Installed apps entry names.
-        assert!(write_uninstall_entry(&s.places, &tools, None).unwrap());
+        assert!(write_uninstall_entry(&s.places, &tools).unwrap());
         assert_eq!(removable(&s.places, &download), Err(tools.clone()));
         assert_eq!(removable(&s.places, &tools), Ok(()));
         // remove() itself keeps entries that name another copy.
