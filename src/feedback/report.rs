@@ -117,8 +117,10 @@ fn settings_line(cfg: &Config, size: Option<(u32, u32)>) -> String {
     };
     let quality = match (cfg.rate_control(max_mbps), codec) {
         (Ok(rate), Some(codec)) => match QualityOption::of(rate, codec) {
+            Some(QualityOption::Normal) => "Normal".to_string(),
             Some(QualityOption::High) => "High".to_string(),
             Some(QualityOption::Ultra) => "Ultra".to_string(),
+            Some(QualityOption::Insane) => "Insane".to_string(),
             None => rate_words(rate),
         },
         (Ok(rate), None) => rate_words(rate),
@@ -257,6 +259,11 @@ mod tests {
         assert!(settings_line(&cfg, None).contains(", quality level 33, "));
         cfg.video.quality = Some(QualityOption::Ultra.level(crate::media::VideoCodec::Hevc));
         assert!(settings_line(&cfg, None).contains(", Ultra, "));
+        // HEVC 12, Ultra until Ultra became 17's, is Insane.
+        cfg.video.quality = Some(12);
+        assert!(settings_line(&cfg, None).contains(", Insane, "));
+        cfg.video.quality = Some(QualityOption::Normal.level(crate::media::VideoCodec::Hevc));
+        assert!(settings_line(&cfg, None).contains(", Normal, "));
         cfg.replay.seconds = 45;
         assert!(settings_line(&cfg, None).contains(", 45 s buffer"));
     }
