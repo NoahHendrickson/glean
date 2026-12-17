@@ -162,9 +162,8 @@ fn start() -> Result<()> {
         }
         Some(crate::setup::Plan::Install) => {
             let s = setup.as_ref().expect("a plan");
-            // The installed copy waits for this one to exit.
-            // A copy that didn't start goes, so the next start doesn't hand
-            // off to it.
+            // The installed copy waits for this one to exit. One that didn't
+            // start goes, so the next start doesn't hand off to it.
             let started = setup::install(&s.places, &s.me).and_then(|exe| {
                 setup::launch(&exe, Some(crate::setup::AFTER_INSTALL_ARG), true).inspect_err(|_| setup::discard(&exe))
             });

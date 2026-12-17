@@ -666,7 +666,12 @@ fn settle_here(
     if autostart == Some(true) && glean_starts {
         log::info!("setup: glean starts with Windows, so Reverie doesn't");
     }
-    let autostart = autostart == Some(true) && !glean_starts;
+    // A value of the same name that runs something else is another app's.
+    let foreign = run_exe.as_ref().is_some_and(|p| !is_reverie_exe(p)) || (run.is_some() && run_exe.is_none());
+    if autostart == Some(true) && foreign {
+        log::info!("setup: the Run value {} is another app's ({}): left alone", places.run_value, run.as_deref().unwrap_or_default());
+    }
+    let autostart = autostart == Some(true) && !glean_starts && !foreign;
     // Reverie's entry follows the home: from a file that's gone (the folder
     // moved), or from a copy this one took the place of. Another app's
     // value of the same name stays.
@@ -1201,6 +1206,13 @@ mod tests {
         s.settle(&s.decide(&tools, true, Start::Opened));
         fs::remove_file(&other).unwrap();
         s.settle(&s.decide(&tools, true, Start::Opened));
+        assert_eq!(s.run_value(), Some(quoted(&other)));
+        // Nor does a new install's "Start with Windows" write over it.
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        delete_key(&s.places.state_key).unwrap();
+        let setup = s.decide(&installed, false, Start::AfterInstall);
+        assert_eq!(setup.plan, Plan::Settle { autostart: true });
+        s.settle(&setup);
         assert_eq!(s.run_value(), Some(quoted(&other)));
     }
 
