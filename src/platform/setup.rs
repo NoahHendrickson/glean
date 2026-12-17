@@ -248,6 +248,12 @@ fn write_uninstall_entry(places: &Places, exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The exe the Installed apps entry removes, if the entry exists.
+fn uninstall_entry_exe(places: &Places) -> Option<PathBuf> {
+    let key = Key::open(&places.uninstall_key).ok()??;
+    run_command_exe(&key.string("UninstallString")?)
+}
+
 /// The exe "Start with Windows" runs, if the entry exists.
 fn run_entry(places: &Places) -> Option<PathBuf> {
     let key = Key::open(&places.run_key).ok()??;
@@ -670,7 +676,10 @@ pub fn uninstall() -> Result<()> {
         Ok(i) => Some(i),
         Err(tray::Holder::Glean) => None,
         Err(tray::Holder::Reverie) => {
-            log::info!("uninstall: asking the running Reverie to exit: {:?}", signal(tray::CLASS_NAME, SIGNAL_EXIT, Duration::from_secs(5)));
+            // Sent before logging: with no log, `log::info!` skips its
+            // arguments.
+            let answer = signal(tray::CLASS_NAME, SIGNAL_EXIT, Duration::from_secs(5));
+            log::info!("uninstall: asked the running Reverie to exit: {answer:?}");
             match tray::single_instance(Duration::from_secs(30))? {
                 Ok(i) => Some(i),
                 Err(_) => {
@@ -680,6 +689,12 @@ pub fn uninstall() -> Result<()> {
             }
         }
     };
+    // Again, holding the lock: nothing installs or records itself now.
+    if let Err(home) = removable(&places, &me) {
+        log::info!("uninstall: refused: {} is installed now", home.display());
+        message(&format!("Reverie was installed in {} meanwhile, so nothing was removed.", home.parent().unwrap_or(&home).display()), MB_OK | MB_ICONWARNING);
+        return Ok(());
+    }
     let aside = std::env::temp_dir().join(format!("reverie-removed-{}.exe", std::process::id()));
     let problems = remove(&places, &me, &aside);
     if problems.is_empty() {
@@ -695,13 +710,18 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
-/// Whether `--uninstall` from `me` may remove Reverie: only the home may,
-/// or any copy if no home is recorded or its file is gone. Otherwise the
-/// home's exe, so the user is sent to the entry in Installed apps, which
-/// runs the home.
+/// Whether `--uninstall` from `me` may remove Reverie: only the installed
+/// copy may. That is the recorded home; with no record, or its file gone,
+/// the copy the Installed apps entry names, or else the one in the install
+/// folder. With none of those, any copy may remove itself. Otherwise the
+/// installed exe, so the user is sent to Installed apps, which runs it.
 fn removable(places: &Places, me: &Path) -> std::result::Result<(), PathBuf> {
-    match read_record(places).map(|r| full_path(&r)) {
-        Some(home) if home.is_file() && !same_path(&home, me) => Err(home),
+    let existing = |p: Option<PathBuf>| p.map(|p| full_path(&p)).filter(|p| p.is_file());
+    let home = existing(read_record(places))
+        .or_else(|| existing(uninstall_entry_exe(places)))
+        .or_else(|| existing(Some(places.install_exe.clone())));
+    match home {
+        Some(home) if !same_path(&home, me) => Err(home),
         _ => Ok(()),
     }
 }
@@ -729,8 +749,13 @@ pub fn remove(places: &Places, me: &Path, aside: &Path) -> Vec<String> {
             Err(e) => problems.push(format!("{}: {e}", lnk.display())),
         }
     }
-    for key in [&places.uninstall_key, &places.state_key] {
-        if let Err(e) = delete_key(key) {
+    // The record and the Installed apps entry go if they name this copy,
+    // or a file that's gone; never if they name another copy.
+    let mine_or_gone = |p: Option<PathBuf>| p.map(|p| full_path(&p)).is_none_or(|p| !p.is_file() || ours(&p));
+    for (key, exe) in [(&places.uninstall_key, uninstall_entry_exe(places)), (&places.state_key, read_record(places))] {
+        if !mine_or_gone(exe) {
+            log::info!("uninstall: kept HKCU\\{key}: it names another copy");
+        } else if let Err(e) = delete_key(key) {
             problems.push(format!("{e:#}"));
         }
     }
@@ -752,8 +777,9 @@ fn remove_files(me: &Path, aside: &Path) -> Vec<String> {
     if me.exists() {
         match retry(|| fs::rename(me, aside)) {
             Ok(()) => log::info!("uninstall: moved {} to {}", me.display(), aside.display()),
+            // On another drive than the temp folder, it can't be moved.
             Err(e) => {
-                problems.push(format!("{} is still there ({e}); delete it to finish", me.display()));
+                problems.push(format!("{} couldn't be moved out ({e}). Close this message, then delete it", me.display()));
                 return problems;
             }
         }
@@ -991,6 +1017,27 @@ mod tests {
         assert!(elsewhere.exists(), "only the home is removed");
         // With nothing recorded, any copy may remove itself.
         assert_eq!(removable(&s.places, &elsewhere), Ok(()));
+    }
+
+    #[test]
+    fn without_a_record_the_installed_copy_is_still_the_one_to_remove() {
+        let s = Sandbox::new("unrecorded");
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        let tools = s.exe("Tools/reverie.exe");
+        let download = s.exe("Downloads/reverie.exe");
+        // The install folder's copy, on its own.
+        assert_eq!(removable(&s.places, &download), Err(installed.clone()));
+        // The copy the Installed apps entry names.
+        write_uninstall_entry(&s.places, &tools).unwrap();
+        assert_eq!(removable(&s.places, &download), Err(tools.clone()));
+        assert_eq!(removable(&s.places, &tools), Ok(()));
+        // remove() itself keeps entries that name another copy.
+        write_record(&s.places, &tools).unwrap();
+        let aside = s.root.join("removed.exe");
+        assert_eq!(remove(&s.places, &download, &aside), Vec::<String>::new());
+        assert_eq!(read_record(&s.places), Some(tools.clone()));
+        assert_eq!(uninstall_entry_exe(&s.places), Some(tools.clone()));
+        assert!(tools.exists() && installed.exists() && !download.exists());
     }
 
     #[test]

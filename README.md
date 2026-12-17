@@ -181,7 +181,7 @@ The SSD can never stop the buffer. If a write or read fails, the disk fills up, 
 
 Play games in **borderless** or the default fullscreen (flip-model) mode. True exclusive fullscreen can't be captured without hooking the game, which Reverie will never do.
 
-To remove Reverie: Settings > Apps > Installed apps, Reverie, Uninstall (or run `reverie.exe --uninstall` from Reverie's own folder: another copy says where the installed one is and sends you to Installed apps). After you confirm, it asks a running Reverie to exit (waiting up to 30 s, so a recording is saved), then removes `reverie.exe`, its folder if nothing else is in it, the Start menu entry, "Start with Windows" and its registry entries. Each of those goes only if it points at Reverie's own copy. Windows can't delete a running exe, so the uninstaller moves its own `reverie.exe` to the temp folder (`reverie-removed-<number>.exe`), which Windows clears. Your clips and settings are kept: to remove those too, delete `%APPDATA%\reverie` and `%LOCALAPPDATA%\reverie`, and the clips folder if you want.
+To remove Reverie: Settings > Apps > Installed apps, Reverie, Uninstall (or run `reverie.exe --uninstall` from Reverie's own folder: another copy says where the installed one is and sends you to Installed apps). After you confirm, it asks a running Reverie to exit (waiting up to 30 s, so a recording is saved), then removes `reverie.exe`, its folder if nothing else is in it, the Start menu entry, "Start with Windows" and its registry entries. Each of those goes only if it points at Reverie's own copy. Windows can't delete a running exe, so the uninstaller moves its own `reverie.exe` to the temp folder (`reverie-removed-<number>.exe`), which Windows clears. A copy on another drive than the temp folder can't be moved there: the uninstaller says so, and you delete `reverie.exe` once its message is closed. Your clips and settings are kept: to remove those too, delete `%APPDATA%\reverie` and `%LOCALAPPDATA%\reverie`, and the clips folder if you want.
 
 ### Coming from glean
 
@@ -212,7 +212,7 @@ From macOS or Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
 
 On Windows: `cargo build --release`.
 
-A build run from cargo's `target` folder (`target\debug` or `target\release`), or with `%APPDATA%` or `%LOCALAPPDATA%` pointed elsewhere (as the benchmark does), never installs itself, never starts the installed Reverie instead, and changes no Start menu or registry entry: it runs where it is, as 0.6.0 did. A copy of a build placed anywhere else behaves like a download.
+A build run from cargo's `target` folder (`target\debug` or `target\release`), or with `%APPDATA%` or `%LOCALAPPDATA%` pointed elsewhere (as the benchmark does), never installs itself, never starts the installed Reverie instead, and adds, changes or removes none of setup's entries (the Start menu entry, Installed apps, the record, or "Start with Windows"), and `--uninstall` from it removes nothing: it runs where it is, as 0.6.0 did. The import from glean still moves glean's "Start with Windows" over to it, as in 0.6.0. A copy of a build placed anywhere else behaves like a download.
 
 Run the tests on any OS with `cargo test --locked`. Local runs skip MP4 round trips when `ffmpeg` or `ffprobe` is missing, and skip a codec's checks when ffmpeg lacks its encoder (`libsvtav1`, `libx265` or `libx264`).
 

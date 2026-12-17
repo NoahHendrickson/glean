@@ -108,7 +108,10 @@ pub fn plan(f: &Facts) -> Plan {
             _ => {}
         }
     }
-    if !opened || f.has_settings || same_path(f.me, f.install_exe) {
+    // A copy "Start with Windows" runs is an existing one, settings or not:
+    // it isn't moved, and doesn't write over the install folder.
+    let starts_with_windows = f.run_entry.is_some_and(|run| same_path(run, f.me));
+    if !opened || f.has_settings || starts_with_windows || same_path(f.me, f.install_exe) {
         let asked = matches!(f.start, Start::Opened | Start::AfterInstall);
         return Plan::Settle { autostart: asked && !f.has_settings && !f.glean_settings };
     }
@@ -260,9 +263,14 @@ mod tests {
         // "Start with Windows" names the copy to start, when it is on.
         let f = F { installed: true, run: Some(TOOLS), settings: true, ..F::new(DOWNLOAD) };
         assert_eq!(f.plan(), Plan::HandOff(PathBuf::from(TOOLS)));
-        // The copy it names settles where it is.
+        // The copy it names settles where it is, even without settings,
+        // and never writes over the install folder.
         let f = F { installed: true, run: Some(TOOLS), settings: true, ..F::new(TOOLS) };
         assert_eq!(f.plan(), EXISTING);
+        for installed in [false, true] {
+            let f = F { installed, run: Some(DOWNLOAD), ..F::new(DOWNLOAD) };
+            assert!(matches!(f.plan(), Plan::Settle { .. }), "{:?}", f.plan());
+        }
     }
 
     #[test]

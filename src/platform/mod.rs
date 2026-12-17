@@ -124,7 +124,11 @@ fn start() -> Result<()> {
         }
         Err(tray::Holder::Glean) => {
             log::warn!("not starting: glean is running");
-            rename::say_glean_is_running();
+            // Said only to someone who just opened Reverie, not after an
+            // update or a crash.
+            if start == crate::setup::Start::Opened {
+                rename::say_glean_is_running();
+            }
             return Ok(());
         }
     };
