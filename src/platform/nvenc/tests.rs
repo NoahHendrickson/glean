@@ -254,7 +254,7 @@ fn only_p3_has_a_distinct_av1_retry() {
 }
 
 #[test]
-fn a_gpu_without_av1_gets_h264_then_hevc() {
+fn a_gpu_without_av1_gets_hevc_then_h264() {
     use std::cell::RefCell;
 
     use crate::rate_control::QualityOption;
@@ -270,12 +270,13 @@ fn a_gpu_without_av1_gets_h264_then_hevc() {
     };
     let (av1, hevc, h264) = (VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264);
     let every = [av1, hevc, h264];
-    // A card with AV1 keeps AV1; one without it gets H.264, or HEVC when
-    // H.264 can't start either (a capture past its size limit).
+    // A card with AV1 keeps AV1; one without it gets HEVC, or H.264 when
+    // HEVC can't start either.
     assert_eq!(pick(av1, &every), (Ok(av1), vec![av1]));
-    assert_eq!(pick(av1, &[hevc, h264]), (Ok(h264), vec![av1, h264]));
-    assert_eq!(pick(av1, &[hevc]), (Ok(hevc), vec![av1, h264, hevc]));
-    assert_eq!(pick(av1, &[]), (Err("no HEVC".into()), vec![av1, h264, hevc]));
+    assert_eq!(pick(av1, &[hevc, h264]), (Ok(hevc), vec![av1, hevc]));
+    assert_eq!(pick(av1, &[hevc]), (Ok(hevc), vec![av1, hevc]));
+    assert_eq!(pick(av1, &[h264]), (Ok(h264), vec![av1, hevc, h264]));
+    assert_eq!(pick(av1, &[]), (Err("no H.264".into()), vec![av1, hevc, h264]));
     // HEVC asked for is HEVC only, whatever else the card has.
     assert_eq!(pick(hevc, &every), (Ok(hevc), vec![hevc]));
     assert_eq!(pick(hevc, &[av1, h264]), (Err("no HEVC".into()), vec![hevc]));
@@ -284,6 +285,7 @@ fn a_gpu_without_av1_gets_h264_then_hevc() {
     assert_eq!(pick(h264, &[av1, hevc]), (Ok(hevc), vec![h264, hevc]));
     // A quality level follows the codec that runs.
     let high = RateControl::Quality { level: 20 };
+    assert_eq!(high.for_codec(av1, hevc), RateControl::Quality { level: QualityOption::High.level(hevc) });
     assert_eq!(high.for_codec(av1, h264), RateControl::Quality { level: QualityOption::High.level(h264) });
     assert_eq!(high.for_codec(av1, av1), high);
 }

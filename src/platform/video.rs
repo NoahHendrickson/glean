@@ -521,8 +521,8 @@ fn run_once(cfg: &Config, shared: &Shared, max_mbps: u32) -> Result<()> {
                     gop: fps, // a keyframe every second
                 };
                 let enc = Encoder::new(&device, settings.clone())?;
-                // What runs, which may not be what was asked for: H.264 or HEVC for
-                // AV1, or flat for a refused variable mode.
+                // What runs, which may not be what was asked for: HEVC or H.264 for
+                // AV1, HEVC for H.264, or flat for a refused variable mode.
                 log::info!(
                     "started encoder {}x{} @ {} fps, {} Mbps ceiling, {} rate control{}, {}",
                     settings.width,
