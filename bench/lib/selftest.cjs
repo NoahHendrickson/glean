@@ -127,9 +127,9 @@ function fakeRun(dir, { seconds, events, clips, mode = 'reverie', expect = clips
         else rows.push([22, 6, (t - 1) * 0.01, 'svchost']);
         if (!off) rows.push([30, 7, t * 0.02, 'odd,name'], [31, 8, t * 0.01, 'constructor']);
         if (!off && t <= 1) rows.push([40, 9, 5 + t * 0.04, 'worker']);
-        // Idle, with 360 s used before the run, and missing from the
-        // window's first reading in the recording run: it didn't move.
-        if (off || ms !== 250) rows.push([50, 10, 360, 'idle']);
+        // Busy until the window, then idle, and missing from the window's
+        // first reading in the recording run: nothing in the window.
+        if (off || ms !== 250) rows.push([50, 10, 360 + Math.min(t, 0.25), 'idle']);
         processes.push(...rows.map(([pid, started, cpu, name]) => `${startUtcMs + ms},${pid},${started},${cpu.toFixed(4)},${name}`));
     }
     fs.writeFileSync(path.join(dir, 'processes.csv'), processes.join('\n') + '\n');

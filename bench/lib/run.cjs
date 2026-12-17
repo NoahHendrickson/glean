@@ -262,8 +262,8 @@ async function takeOver(ctx, options, log, undo) {
 // That fits 3 of 3 but was not tested directly, and the process was not
 // named then. So a pass that finds the overlay on where the last pass found
 // it off, or off where it was on, waits OVERLAY_SETTLE_S first. When it was
-// switched isn't known, so the wait counts from now, and starts again if
-// the overlay was switched during it. The state is kept in the results
+// switched isn't known, so the wait counts from now. At its end the overlay
+// is asked again, and the wait repeats if it is not as it was. The state is kept in the results
 // folder; with none kept yet, or an NVIDIA app that can't be asked, there
 // is no wait. Resolves true when it waited.
 const OVERLAY_FILE = path.join(BENCH, 'results', '.nvidia-overlay.json');

@@ -324,9 +324,10 @@ function sourceRate(player, from, to) {
 // the processes of one name added together, largest first. Interrupt and
 // DPC time are "(interrupts)" and "(DPCs)". The file's readings are 2 s
 // apart. A process's time is added up from one reading to the next, from
-// its last reading before the window's first, so one that exits in the
-// window keeps what it used up to its last reading, and one missing from a
-// reading isn't counted from zero when it is back. One never seen before
+// the window's first reading, so one that exits in the window keeps what it
+// used up to its last reading. One missing from the window's first reading
+// but seen before it counts from its first reading in the window: what it
+// used before that may have been before the window. One never seen before
 // started since the reading before: it counts from zero. A process is its
 // pid and start, so a later process given the same pid is another one. A
 // process that starts and exits between two readings is not seen. Cores
@@ -355,16 +356,14 @@ function processCores(file, from, to) {
     const span = times[times.length - 1] - times[0];
     const edges = [from, ...times, to];
     if (span < 0.7 * (to - from) || edges.some((time, i) => i > 0 && time - edges[i - 1] > 5000)) return null;
-    // Each process's time at the last reading that listed it, up to the
-    // window's first reading.
-    const seen = new Map();
-    for (const time of all.filter(time => time <= times[0])) {
-        for (const [key, { seconds }] of readings.get(time)) seen.set(key, seconds);
-    }
+    // The processes seen before the window's first reading, and each
+    // process's time at the last reading in the window that listed it.
+    const before = new Set(all.filter(time => time < times[0]).flatMap(time => [...readings.get(time).keys()]));
+    const seen = new Map([...readings.get(times[0])].map(([key, { seconds }]) => [key, seconds]));
     const cores = new Map();
     for (const time of times.slice(1)) {
         for (const [key, { name, seconds }] of readings.get(time)) {
-            const used = seen.has(key) ? seconds - seen.get(key) : seconds;
+            const used = seen.has(key) ? seconds - seen.get(key) : before.has(key) ? 0 : seconds;
             seen.set(key, seconds);
             cores.set(name, (cores.get(name) || 0) + Math.max(0, used) / (span / 1000));
         }

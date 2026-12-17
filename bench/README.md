@@ -407,8 +407,9 @@ their settings (up to 7.95 points, against a median of 1.6). That fits 3 of
 3 but was not tested directly. So a pass that finds the overlay on where
 the last pass found it off, or off where it was on, waits 3 minutes before
 it starts; the benchmark can't tell when it was switched, so the wait
-counts from the moment the pass finds the change, and starts again if the
-overlay is switched during it. The pass checks that the PC is free after
+counts from the moment the pass finds the change. At its end the pass
+asks again, and waits again if the overlay is not as it was when the wait
+began (switched and switched back within one wait goes unseen). The pass checks that the PC is free after
 the wait. It keeps the state in `bench/results/.nvidia-overlay.json`.
 The first pass after that file is deleted can't tell, so switch the overlay
 a few minutes before it. To spend less time waiting, run all the passes for
