@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::feedback::{Draft, Feedback, Report, SystemInfo};
 use crate::max_bitrate::Running;
+use crate::media::VideoCodec;
 use crate::update::UpdateState;
 
 pub mod feedback_form;
@@ -117,6 +118,10 @@ pub struct Model {
     pub capture_label: String,
     /// The resolution being captured, when capture is running.
     pub capture_size: Option<(u32, u32)>,
+    /// The codec set and the one encoding instead, when capture runs with
+    /// another (a GPU without AV1 encodes H.264): the clip size estimates
+    /// are then the running codec's.
+    pub codec_fallback: Option<(VideoCodec, VideoCodec)>,
     /// What capture runs with, when it runs (`App::running`): what the
     /// panel judges whether a settings change restarts capture against.
     pub running: Option<Running>,
@@ -168,6 +173,7 @@ pub(crate) fn test_model(settings: Config) -> Model {
         recording: None,
         capture_label: String::new(),
         capture_size: None,
+        codec_fallback: None,
         running: None,
         game: None,
         clips: Vec::new(),

@@ -106,12 +106,47 @@ Every metric is named `<scenario>.<group>.<name>`, for example
 | `sync` | The clicks in the saved sound against the frames they were played with | Sound-to-picture delay (mean, spread, at the last click, drift). Positive means the sound is late. |
 | `replay` | The saved replay as a file | Decodes without errors, length, how much of the newest footage is missing at the end, sound end against picture end. |
 | `recording` | A recording started and stopped at known frames | Decodes, first frame after the start command, footage missing before the stop command, length error, delay, unique frames. |
-| `cost` | 20 s with only the replay buffer running | GPU use, power and video memory over recording off, NVENC use, system CPU and the RAM left to programs against recording off, the recorder's CPU, RAM and share of the GPU's 3D and encode engines, the desktop compositor's CPU and 3D engine against recording off, the source's own frame rate, 1% low and late frames against recording off, the seconds in which the source missed its rate, and how many encoder sessions were open. |
-| `health` | Reverie's own log | Errors and warnings (a pipeline restart is an error, a lost audio capture a warning). Reverie's own counters (tick skips, late ticks) are written once a minute, so they appear only in a log that covers a minute or more, which a pass does not. |
+| `cost` | 20 s with only the replay buffer running | GPU use, power and video memory over recording off, NVENC use, system CPU and the RAM left to programs against recording off, the recorder's CPU, RAM, video memory and share of the GPU's 3D and encode engines, the desktop compositor's CPU, 3D engine and video memory against recording off, the source's own frame rate, 1% low and late frames against recording off, the seconds in which the source missed its rate, and how many encoder sessions were open. |
+| `health` | Reverie's own log | Errors and warnings (a pipeline restart is an error, a lost audio capture a warning). Reverie's own counters (tick skips, late ticks) are written once a minute, so they appear only in a log that covers a minute or more, which a pass does not. Frames thrown away a second in the saved replay, and from them the share of it with two capture buffers free (not judged). |
 | `off` | The run with nothing recording | For reference; never judged. |
 
 `lib/metrics.cjs` lists every metric with its unit, which direction is
 better, and its limits.
+
+**Where the added cost goes.** Three readings say which program a cost
+belongs to. They were added after the comparison with NVIDIA of 16 December
+2026, so older results don't have them.
+
+- **Every process's CPU.** The sampler writes every process's CPU time
+  every 2 s to `processes.csv` in the run folder, with interrupt and DPC
+  time as `(interrupts)` and `(DPCs)`. Below each scenario, the report lists
+  the processes whose CPU moved by 0.005 cores or more against recording
+  off, in cores (on a PC with 16 threads, 0.16 cores is one point of system
+  CPU), grouped by process name. `result.json` has the same list as
+  `processesOverOff`. When system CPU jumps in one pass, look here first. A
+  process that starts and exits between two readings is missed, and the
+  list is left out when the readings cover too little of the window.
+- **Each process's own video memory.** `recorderGpuDedicatedMiB` and
+  `dwmGpuDedicatedMiB` come from Windows' per-process counter (GPU Process
+  Memory, Dedicated Usage). The card's total, `gpuMemoryMiB`, counts every
+  program: on the owner's PC it moved by 150 MiB between passes with other
+  programs. The compositor's figure includes the capture buffers it shares
+  with Reverie, which Reverie's own figure counts too, so don't add the two.
+- **Two capture buffers free.** Reverie keeps one capture buffer free
+  instead of two when the game runs well over the recording's rate
+  (`src/thrift.rs`), and goes back to two when that makes the frames it
+  takes uneven. `health.twoBuffersPct` is the share of the saved replay with
+  two free. It is worked out from the frames Reverie threw away
+  (`health.thrownPerSecond`): with two free, every frame shown beyond the
+  recording's rate, up to one a recorded frame, so 120 a second in the
+  standard scene; with one, about 4. It assumes the display showed every
+  frame of the source. There is no share for Reverie before 0.5.1, which
+  had no one-buffer mode, or when the source is not well over the
+  recording's rate. In 13 passes on
+  the owner's PC (RTX 5090, 16 December 2026) the share went from 0 to 83%.
+  At 0% the compositor's 3D engine added 1.11 points over recording off, at
+  100% 2.17, and GPU power 16.4 W against 22.4 W (fitted lines). So read GPU
+  use, power and the compositor's cost beside this share.
 
 **Read PSNR and SSIM, not VMAF, on this scene.** VMAF stays within a point
 or two of its ceiling here whatever the encoder does: fast motion hides
@@ -364,6 +399,21 @@ notice out of its own clip, but Reverie records the screen as it is, so a
 Reverie pass run with the overlay on scores lower on the static text and the
 hard stretch than one run with it off. Compare Reverie's quality from passes
 with the overlay off, or with that notice turned off in the NVIDIA app.
+
+Switching the overlay on or off can leave the PC busier for a while. In
+the comparison of 16 December 2026, the three Reverie passes that started
+about 40 s after the overlay was switched off had the highest added system CPU of
+their settings (up to 7.95 points, against a median of 1.6). That fits 3 of
+3 but was not tested directly. So a pass that finds the overlay on where
+the last pass found it off, or off where it was on, waits 3 minutes before
+it starts; the benchmark can't tell when it was switched, so the wait
+counts from the moment the pass finds the change. At its end the pass
+asks again, and waits again if the overlay is not as it was when the wait
+began (switched and switched back within one wait goes unseen). The pass checks that the PC is free after
+the wait. It keeps the state in `bench/results/.nvidia-overlay.json`.
+The first pass after that file is deleted can't tell, so switch the overlay
+a few minutes before it. To spend less time waiting, run all the passes for
+one recorder, then switch the overlay once, rather than alternating.
 
 ## Other commands
 

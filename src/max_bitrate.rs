@@ -15,7 +15,7 @@ const MAX_MBPS_RANGE: RangeInclusive<u32> = 1..=1000;
 const RETIRED_DEFAULT_MBPS: u32 = 120;
 
 /// In the Destiny fights `rate_control::HIGH_BUSY_MBPS` was measured in,
-/// this maximum left room for High's 180-192 Mbps and let Ultra reach 285
+/// this maximum left room for High's 180-192 Mbps and let level 15 (then Ultra, now Insane) reach 285
 /// Mbps (AV1, RTX 5090): Auto's figure there.
 const TESTED_MAX_MBPS: f64 = 300.0;
 

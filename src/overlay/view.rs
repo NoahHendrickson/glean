@@ -505,7 +505,7 @@ impl Panel {
                 }
                 Some(lines)
             }
-            Id::QualityInfo => Some(format::quality_tooltip(self.settings(), self.model.capture_size)),
+            Id::QualityInfo => Some(format::quality_tooltip(self.settings(), self.model.capture_size, self.estimate_codec())),
             _ => None,
         }
     }
@@ -922,11 +922,12 @@ impl Panel {
         let mut y = top;
         heading(b, &mut y, w, "Video");
 
-        // Quality, in one row: frame rate, then High or Ultra, the maximum
-        // bitrate (Auto or a number) and an info button whose tooltip says
-        // what each option does, about how big clips get and what Auto
-        // does. The maximum's button is as wide as its longest reading, so
-        // nothing after it moves. 16 between groups, 8 inside them.
+        // Quality, in one row: frame rate, then Normal, High, Ultra or Insane, the
+        // maximum bitrate (Auto or a number) and an info button whose
+        // tooltip says what each option does, about how big clips get and
+        // what Auto does. The list shows each option's estimated clip size.
+        // The maximum's button is as wide as its longest reading, so nothing
+        // after it moves. 16 between groups, 8 inside them.
         row_label(b, y, "Quality");
         let fps = control(y, SHORT_SELECT_W);
         self.select(b, fps, Select::Fps, false);
