@@ -33,6 +33,7 @@ use super::view::Kind;
 use super::{Action, AudioDevices, Model, StorageInfo, test_model, test_release};
 use crate::config::Config;
 use crate::feedback::{MSG_NETWORK, Outcome, SystemInfo};
+use crate::media::VideoCodec;
 use crate::platform::audio::AudioDevice;
 use crate::update::{CheckOutcome, Release, UpdateState};
 
@@ -400,6 +401,14 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("settings-quality-open-no-capture", |p, t| {
             p.model.capture_size = None;
             p.model.settings.replay.seconds = 29 * 60 + 59;
+            p.tab = Tab::Settings;
+            p.relayout(t);
+            click(p, t, Id::Select(Select::Quality));
+        }),
+        // AV1 set, but the GPU encodes H.264: H.264's sizes.
+        ("settings-quality-open-h264-fallback", |p, t| {
+            p.model.codec_fallback = Some((VideoCodec::Av1, VideoCodec::H264));
+            p.model.capture_label = "2560x1440 \u{b7} encoding H.264".into();
             p.tab = Tab::Settings;
             p.relayout(t);
             click(p, t, Id::Select(Select::Quality));

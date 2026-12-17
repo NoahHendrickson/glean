@@ -200,7 +200,7 @@ mod tests {
 
     /// Scores each codec's quality levels on a recorded scene, at 1440p120
     /// with a 300 Mbps ceiling (Auto's there), and prints a table (run with
-    /// `--nocapture`): the measurement H.264's High and Ultra levels come
+    /// `--nocapture`): the measurement H.264's High and Insane (then Ultra) levels come
     /// from. `REVERIE_QUALITY_SOURCE` names the recording (at least
     /// 2560x1440 and 120 fps), `REVERIE_QUALITY_STARTS` the seconds where
     /// each stretch starts (default 0): one second to settle, then two

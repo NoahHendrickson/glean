@@ -72,7 +72,8 @@ const HEADER: &str = "\
 #                      and climbs in hard scenes)
 # video.quality        AV1 1-63 / HEVC and H.264 1-51, lower is finer. Settings' Normal = AV1 25 / HEVC 20 /
 #                      H.264 18, High = AV1 20 / HEVC 16 / H.264 15 (the default when unset),
-#                      Ultra = AV1 15 / HEVC 12 / H.264 12; other levels show as Custom.
+#                      Ultra = AV1 17 / HEVC 14 / H.264 14, Insane = AV1 15 / HEVC 12 / H.264 12
+#                      (called Ultra before 17 was); other levels show as Custom.
 #                      Versions 0.4.3 and earlier refuse a file with rate_control, quality or average_mbps
 #                      and start from defaults.
 # video.monitor        0 = primary, 1.. = other monitors

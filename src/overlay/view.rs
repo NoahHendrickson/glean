@@ -922,7 +922,7 @@ impl Panel {
         let mut y = top;
         heading(b, &mut y, w, "Video");
 
-        // Quality, in one row: frame rate, then Normal, High or Ultra, the
+        // Quality, in one row: frame rate, then Normal, High, Ultra or Insane, the
         // maximum bitrate (Auto or a number) and an info button whose
         // tooltip says what each option does, about how big clips get and
         // what Auto does. The list shows each option's estimated clip size.
