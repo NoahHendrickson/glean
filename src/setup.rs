@@ -18,6 +18,11 @@
 //!   "Start with Windows" runs, or else one already in the install folder,
 //!   is the one started. The home offers a newer version, if there is
 //!   one, through its own signed update.
+//! - Uninstalling keeps settings, and leaves a note that Reverie was
+//!   removed. A download opened while that note and the settings are there
+//!   installs again, as for a new user, but keeps the settings and puts
+//!   "Start with Windows" back as it was. The installed copy clears the
+//!   note once it has settled.
 //! - Each start of the home puts its Start menu entry back if it's gone,
 //!   and points it at the home if the home moved: there is one entry, and
 //!   it opens the copy that runs.
@@ -73,6 +78,10 @@ pub struct Facts<'a> {
     /// glean's settings file exists: its import brings "Start with
     /// Windows" across as glean had it (`crate::rename`).
     pub glean_settings: bool,
+    /// The note uninstall leaves: Reverie was removed, and whether "Start
+    /// with Windows" was on then. It counts only while the settings are
+    /// still there; without them this is a new user.
+    pub removed: Option<bool>,
     pub start: Start,
 }
 
@@ -129,11 +138,18 @@ pub fn plan(f: &Facts) -> Plan {
         }
     }
     // A copy "Start with Windows" runs is an existing one, settings or not:
-    // it isn't moved, and doesn't write over the install folder.
+    // it isn't moved, and doesn't write over the install folder. Settings
+    // make an existing user too, unless Reverie was removed since.
+    let removed = f.removed.filter(|_| f.has_settings);
     let starts_with_windows = f.run_entry.is_some_and(|run| same_path(run, f.me));
-    if !opened || f.has_settings || starts_with_windows || same_path(f.me, f.install_exe) {
+    let existing = f.has_settings && removed.is_none();
+    if !opened || existing || starts_with_windows || same_path(f.me, f.install_exe) {
         let asked = matches!(f.start, Start::Opened | Start::AfterInstall);
-        return Plan::Settle { autostart: asked && !f.has_settings && !f.glean_settings };
+        let autostart = match removed {
+            Some(was_on) => was_on,
+            None => !f.has_settings && !f.glean_settings,
+        };
+        return Plan::Settle { autostart: asked && autostart };
     }
     Plan::Install
 }
@@ -205,12 +221,13 @@ mod tests {
         installed: bool,
         settings: bool,
         glean: bool,
+        removed: Option<bool>,
         start: Start,
     }
 
     impl F {
         fn new(me: &'static str) -> Self {
-            Self { me, home: None, stuck: false, run: None, run_stuck: false, installed: false, settings: false, glean: false, start: Start::Opened }
+            Self { me, home: None, stuck: false, run: None, run_stuck: false, installed: false, settings: false, glean: false, removed: None, start: Start::Opened }
         }
 
         fn plan(&self) -> Plan {
@@ -227,6 +244,7 @@ mod tests {
                 installed: self.installed || self.me == INSTALL,
                 has_settings: self.settings,
                 glean_settings: self.glean,
+                removed: self.removed,
                 start: self.start,
             })
         }
@@ -335,6 +353,34 @@ mod tests {
         assert_eq!(f.plan(), EXISTING);
         let f = F { run: Some(INSTALL), run_stuck: true, installed: true, settings: true, ..F::new(DOWNLOAD) };
         assert_eq!(f.plan(), EXISTING);
+    }
+
+    #[test]
+    fn a_removed_reverie_installs_again_with_its_settings() {
+        // Opened after an uninstall that kept the settings: it installs, and
+        // the installed copy puts "Start with Windows" back as it was.
+        for was_on in [false, true] {
+            let f = F { settings: true, removed: Some(was_on), ..F::new(DOWNLOAD) };
+            assert_eq!(f.plan(), Plan::Install);
+            let installed = F { start: Start::AfterInstall, ..F { me: INSTALL, ..f } };
+            assert_eq!(installed.plan(), Plan::Settle { autostart: was_on });
+        }
+        // The settings were cleaned away too: a new user, as without the note.
+        let f = F { removed: Some(false), start: Start::AfterInstall, ..F::new(INSTALL) };
+        assert_eq!(f.plan(), NEW);
+        // Started by an update or after a crash, a copy still isn't moved, and
+        // doesn't turn "Start with Windows" on.
+        for start in [Start::AfterUpdate, Start::AfterCrash] {
+            let f = F { settings: true, removed: Some(true), start, ..F::new(TOOLS) };
+            assert_eq!(f.plan(), EXISTING);
+        }
+        // A working copy to start is still started.
+        let f = F { home: Some(TOOLS), settings: true, removed: Some(true), ..F::new(DOWNLOAD) };
+        assert_eq!(f.plan(), Plan::HandOff(PathBuf::from(TOOLS)));
+        let f = F { run: Some(TOOLS), settings: true, removed: Some(true), ..F::new(DOWNLOAD) };
+        assert_eq!(f.plan(), Plan::HandOff(PathBuf::from(TOOLS)));
+        let f = F { installed: true, settings: true, removed: Some(true), ..F::new(DOWNLOAD) };
+        assert_eq!(f.plan(), Plan::HandOff(PathBuf::from(INSTALL)));
     }
 
     #[test]

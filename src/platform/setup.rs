@@ -6,7 +6,12 @@
 //! `Reverie.lnk` shortcut in the user's own Start menu folder (which is what
 //! Windows search finds), and the registry entries are under
 //! `HKEY_CURRENT_USER`:
-//! - `Software\Reverie`: the record. `Exe` is the home's exe.
+//! - `Software\Reverie`: the record. `Exe` is the home's exe. After an
+//!   uninstall, `Removed` (1) and `RemovedStartWithWindows` (0 or 1) are
+//!   the note that Reverie was removed with its settings kept: Reverie's
+//!   own key, with nothing in it of anyone else's to clean, and gone if a
+//!   cleanup tool removes Reverie's leftovers, which then makes the next
+//!   download a new user's.
 //! - `Software\Microsoft\Windows\CurrentVersion\Uninstall\Reverie`: the
 //!   entry in Installed apps, whose Uninstall runs `reverie.exe --uninstall`.
 //! - `Software\Microsoft\Windows\CurrentVersion\Run`, value `Reverie`:
@@ -28,7 +33,7 @@ use windows::Win32::System::Com::{
     CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_EXPAND_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
     RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
     RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
 };
@@ -185,6 +190,15 @@ impl Key {
         Ok(())
     }
 
+    fn dword(&self, name: &str) -> Option<u32> {
+        let mut value = 0u32;
+        let mut size = 4u32;
+        let r = unsafe {
+            RegGetValueW(self.0, PCWSTR::null(), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size))
+        };
+        r.is_ok().then_some(value)
+    }
+
     fn set_dword(&self, name: &str, value: u32) -> Result<()> {
         unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_DWORD, Some(&value.to_le_bytes())) }
             .ok()
@@ -233,8 +247,35 @@ fn delete_key(path: &str) -> Result<()> {
 /// Deletes the record: its `Exe`, then the key if nothing else is in it
 /// (another app may keep settings of its own under the same name).
 fn delete_record(places: &Places) -> Result<()> {
+    delete_state(places, &["Exe"])
+}
+
+const REMOVED: &str = "Removed";
+const REMOVED_AUTOSTART: &str = "RemovedStartWithWindows";
+
+/// The note uninstall leaves: Reverie was removed with its settings kept,
+/// and whether "Start with Windows" was on (`crate::setup::Facts::removed`).
+fn read_removed(places: &Places) -> Option<bool> {
+    let key = Key::open(&places.state_key).ok()??;
+    (key.dword(REMOVED) == Some(1)).then(|| key.dword(REMOVED_AUTOSTART) == Some(1))
+}
+
+fn write_removed(places: &Places, autostart: bool) -> Result<()> {
+    let key = Key::create(&places.state_key)?;
+    key.set_dword(REMOVED_AUTOSTART, u32::from(autostart))?;
+    key.set_dword(REMOVED, 1)
+}
+
+fn clear_removed(places: &Places) -> Result<()> {
+    delete_state(places, &[REMOVED, REMOVED_AUTOSTART])
+}
+
+/// Deletes these values from Reverie's key, then the key if it's empty.
+fn delete_state(places: &Places, names: &[&str]) -> Result<()> {
     let Some(key) = Key::open(&places.state_key)? else { return Ok(()) };
-    key.delete_value("Exe")?;
+    for name in names {
+        key.delete_value(name)?;
+    }
     if key.is_empty() {
         drop(key);
         let r = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(places.state_key.as_str())) };
@@ -460,6 +501,7 @@ fn decide(places: Places, me: PathBuf, has_settings: bool, glean_settings: bool,
         installed: install_exe.is_file(),
         has_settings,
         glean_settings,
+        removed: read_removed(&places),
         start,
     });
     log::info!(
@@ -616,6 +658,7 @@ fn settle_here(
     overlay_key: &str,
 ) -> Vec<Note> {
     let mut problems = Vec::new();
+    let mut recorded = true;
     if !prev.as_ref().is_some_and(|p| p == me) {
         match write_record(places, me) {
             Ok(()) => match &prev {
@@ -625,6 +668,7 @@ fn settle_here(
             Err(e) => {
                 log::error!("setup: recording {} failed: {e:#}", me.display());
                 problems.push(format!("recording where Reverie is failed ({e})"));
+                recorded = false;
             }
         }
     }
@@ -685,6 +729,15 @@ fn settle_here(
                 log::error!("setup: Start with Windows failed: {e:#}");
                 problems.push(format!("Start with Windows couldn't be turned on ({e})"));
             }
+        }
+    }
+
+    // Reverie is home again: the note that it was removed has done its job.
+    // Kept if the record couldn't be written, so the next start tries again.
+    if recorded && read_removed(places).is_some() {
+        match clear_removed(places) {
+            Ok(()) => log::info!("setup: cleared the note that Reverie was removed"),
+            Err(e) => log::error!("setup: clearing the note that Reverie was removed failed: {e:#}"),
         }
     }
 
@@ -889,7 +942,8 @@ pub fn remove(places: &Places, me: &Path, aside: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let ours = |p: &Path| same_path(p, me);
 
-    if run_entry(places).is_some_and(|p| ours(&full_path(&p))) {
+    let autostart = run_entry(places).is_some_and(|p| ours(&full_path(&p)));
+    if autostart {
         match Key::open(&places.run_key).and_then(|k| k.map_or(Ok(()), |k| k.delete_value(&places.run_value))) {
             Ok(()) => log::info!("uninstall: removed Start with Windows"),
             Err(e) => problems.push(format!("Start with Windows: {e:#}")),
@@ -920,6 +974,12 @@ pub fn remove(places: &Places, me: &Path, aside: &Path) -> Vec<String> {
         }
     } else if record.is_some() {
         log::info!("uninstall: kept the record: it names another copy");
+    }
+    // The settings stay: a download opened later installs again, with them
+    // and with "Start with Windows" as it is now (`crate::setup`).
+    match write_removed(places, autostart) {
+        Ok(()) => log::info!("uninstall: noted that Reverie was removed (Start with Windows {})", if autostart { "on" } else { "off" }),
+        Err(e) => log::error!("uninstall: noting that Reverie was removed failed: {e:#}"),
     }
     problems.extend(remove_files(me, aside, &places.install_exe));
     problems
@@ -1232,6 +1292,60 @@ mod tests {
         assert_eq!(s.run_value(), Some(quoted(&download)));
         assert_eq!(read_record(&s.places), Some(download.clone()));
         assert_eq!(s.target(&s.places.start_menu), Some(download));
+    }
+
+    #[test]
+    fn a_removed_reverie_installs_again_with_its_settings() {
+        for was_on in [true, false] {
+            let s = Sandbox::new(if was_on { "reinstall-on" } else { "reinstall-off" });
+            let download = s.exe("Downloads/reverie.exe");
+            let installed = install(&s.places, &download).unwrap();
+            s.settle(&s.decide(&installed, false, Start::AfterInstall));
+            if !was_on {
+                Key::open(&s.places.run_key).unwrap().unwrap().delete_value("Reverie").unwrap();
+            }
+            assert_eq!(remove(&s.places, &installed, &s.root.join("removed.exe")), Vec::<String>::new());
+            assert_eq!(read_removed(&s.places), Some(was_on), "the note says how Start with Windows was");
+            assert_eq!(read_record(&s.places), None);
+
+            // The download, with the settings still there, installs again.
+            let again = s.decide(&download, true, Start::Opened);
+            assert_eq!(again.plan, Plan::Install);
+            // An install that didn't finish leaves the note for the next try.
+            let installed = install(&s.places, &download).unwrap();
+            discard(&installed);
+            assert_eq!(s.decide(&download, true, Start::Opened).plan, Plan::Install);
+            assert_eq!(read_removed(&s.places), Some(was_on));
+
+            let installed = install(&s.places, &download).unwrap();
+            let setup = s.decide(&installed, true, Start::AfterInstall);
+            assert_eq!(setup.plan, Plan::Settle { autostart: was_on });
+            s.settle(&setup);
+            assert_eq!(s.run_value(), was_on.then(|| quoted(&installed)));
+            assert_eq!(read_record(&s.places), Some(installed.clone()));
+            assert_eq!(read_removed(&s.places), None, "cleared once settled");
+            // So the download hands off again, as it did before.
+            assert_eq!(s.decide(&download, true, Start::Opened).plan, Plan::HandOff(installed));
+        }
+    }
+
+    #[test]
+    fn the_removed_note_keeps_another_app_s_values_and_goes_when_cleared() {
+        let s = Sandbox::new("removednote");
+        Key::create(&s.places.state_key).unwrap().set_string("Theme", "dark").unwrap();
+        write_removed(&s.places, true).unwrap();
+        assert_eq!(read_removed(&s.places), Some(true));
+        clear_removed(&s.places).unwrap();
+        assert_eq!(read_removed(&s.places), None);
+        assert_eq!(Key::open(&s.places.state_key).unwrap().unwrap().string("Theme").as_deref(), Some("dark"));
+        // On its own, the key goes with it.
+        delete_key(&s.places.state_key).unwrap();
+        write_removed(&s.places, false).unwrap();
+        assert_eq!(read_removed(&s.places), Some(false));
+        clear_removed(&s.places).unwrap();
+        assert!(Key::open(&s.places.state_key).unwrap().is_none());
+        // Without the note (a cleanup tool took it), nothing is read.
+        assert_eq!(read_removed(&s.places), None);
     }
 
     #[test]
