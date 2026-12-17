@@ -274,7 +274,9 @@ function replayBounds(frames, player, info, saveName) {
 
 // samples.csv, as `BenchSource sample` writes it: the system's columns,
 // then these for each watched process, prefixed with its name.
-const PROCESS_COLUMNS = ['CpuSec', 'WorkingMiB', 'PrivateMiB', 'Gpu3dPct', 'GpuEncodePct', 'GpuCopyPct'];
+// GpuDedicatedMiB (the process's own video memory) is absent from samples
+// taken before the 0.5.2 comparison with NVIDIA.
+const PROCESS_COLUMNS = ['CpuSec', 'WorkingMiB', 'PrivateMiB', 'Gpu3dPct', 'GpuEncodePct', 'GpuCopyPct', 'GpuDedicatedMiB'];
 const sampleHeader = (...names) => ['utcMs', 'systemCpuPct', 'availableMiB', ...names.flatMap(name => PROCESS_COLUMNS.map(column => name + column))].join(',');
 
 function readCsv(file) {
@@ -315,6 +317,59 @@ function sourceRate(player, from, to) {
         sourceMaxMs: round(sorted[0], 3),
         sourceLateFrames: intervals.filter(interval => interval > typical * 1.5).length,
     };
+}
+
+// Every process's CPU between two moments (ms since 1970), from
+// processes.csv (`BenchSource sample --processes`): cores by process name,
+// the processes of one name added together, largest first. Interrupt and
+// DPC time are "(interrupts)" and "(DPCs)". The file's readings are 2 s
+// apart. A process's time is added up from one reading to the next, from
+// the window's first reading, so one that exits in the window keeps what it
+// used up to its last reading. One missing from the window's first reading
+// but seen before it counts from its first reading in the window: what it
+// used before that may have been before the window. One never seen before
+// started since the reading before: it counts from zero. A process is its
+// pid and start, so a later process given the same pid is another one. A
+// process that starts and exits between two readings is not seen. Cores
+// are kept to 4 places, and every process that used any. Null when the
+// file is missing, or its readings in the window cover under 70% of it or
+// leave a gap of over 5 s, counting from the window's start and to its end
+// (a reading that failed writes nothing).
+function processCores(file, from, to) {
+    if (!fs.existsSync(file)) return null;
+    const readings = new Map();
+    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/).slice(1)) {
+        const cells = line.split(',');
+        if (cells.length < 5) continue;
+        const utcMs = Number(cells[0]);
+        const seconds = Number(cells[3]);
+        if (!(utcMs <= to) || !Number.isFinite(seconds)) continue;
+        if (!readings.has(utcMs)) readings.set(utcMs, new Map());
+        // The name is last, and may hold a comma. Interrupts and DPCs share
+        // a pid and start, so the name is part of the key.
+        const name = cells.slice(4).join(',');
+        readings.get(utcMs).set(`${cells[1]}:${cells[2]}:${name}`, { name, seconds });
+    }
+    const all = [...readings.keys()].sort((a, b) => a - b);
+    const times = all.filter(time => time >= from);
+    if (times.length < 2) return null;
+    const span = times[times.length - 1] - times[0];
+    const edges = [from, ...times, to];
+    if (span < 0.7 * (to - from) || edges.some((time, i) => i > 0 && time - edges[i - 1] > 5000)) return null;
+    // The processes seen before the window's first reading, and each
+    // process's time at the last reading in the window that listed it.
+    const before = new Set(all.filter(time => time < times[0]).flatMap(time => [...readings.get(time).keys()]));
+    const seen = new Map([...readings.get(times[0])].map(([key, { seconds }]) => [key, seconds]));
+    const cores = new Map();
+    for (const time of times.slice(1)) {
+        for (const [key, { name, seconds }] of readings.get(time)) {
+            const used = seen.has(key) ? seconds - seen.get(key) : before.has(key) ? 0 : seconds;
+            seen.set(key, seconds);
+            cores.set(name, (cores.get(name) || 0) + Math.max(0, used) / (span / 1000));
+        }
+    }
+    const used = [...cores].map(([name, value]) => [name, round(value, 4)]).filter(([, value]) => value > 0);
+    return Object.fromEntries(used.sort((a, b) => b[1] - a[1]));
 }
 
 // The nvidia-smi columns every GPU reading in the measured window needs.
@@ -369,6 +424,10 @@ function cost(runDir, player, recorderName) {
     // The desktop compositor, sampled in every run.
     put('dwmCpuCores', cores('dwm'));
     put('dwmGpu3dPct', meanOf('dwm', 'Gpu3dPct'));
+    put('dwmGpuDedicatedMiB', meanOf('dwm', 'GpuDedicatedMiB', 0));
+    // Every process's CPU, by name: not a metric, but what names the
+    // process behind added system CPU (analyze.cjs, `processesOverOff`).
+    put('processCores', processCores(`${runDir}/processes.csv`, player.utcMs(begin.time), player.utcMs(end.time)));
     // The recorder's columns: see PROCESS_COLUMNS.
     if (recorderName) {
         put('recorderCpuCores', cores(recorderName));
@@ -377,6 +436,7 @@ function cost(runDir, player, recorderName) {
         put('recorderGpu3dPct', meanOf(recorderName, 'Gpu3dPct'));
         put('recorderGpuEncodePct', meanOf(recorderName, 'GpuEncodePct'));
         put('recorderGpuCopyPct', meanOf(recorderName, 'GpuCopyPct'));
+        put('recorderGpuDedicatedMiB', meanOf(recorderName, 'GpuDedicatedMiB', 0));
     }
     return result;
 }
@@ -408,4 +468,4 @@ function sourceHealth(player, expectedFps, inFront = null) {
     return { problems, undelivered, missedSeconds, seconds: seconds.length };
 }
 
-module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, sampleHeader, CLICK_RATE, CLICK_SAMPLES };
+module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, processCores, sourceRate, sourceHealth, readCsv, sampleHeader, CLICK_RATE, CLICK_SAMPLES };

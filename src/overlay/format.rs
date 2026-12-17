@@ -134,55 +134,106 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
-/// The Quality row's tooltip: what High and Ultra do, each with about how
-/// big a busy game's clips get, for 30 s and for the replay length; then
-/// the most a clip of the replay length can be at the maximum bitrate, what
-/// Auto does, and that the figures are estimates away from where they were
-/// measured. `capture` is the resolution being captured; unknown, the
-/// figures (Auto's maximum too) are 1440p120's, and the text says so.
-/// Custom settings get no size estimate. The sizes are for the codec set
-/// (`QualityOption::busy_mbps`).
-pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>) -> Vec<String> {
+/// What the size estimates are for: the pixel rate (width x height x fps)
+/// and the maximum bitrate, from `capture`, the resolution being captured;
+/// unknown, 1440p120's (Auto's maximum too), and `measured` says so. And
+/// the codec, whose bitrates differ (`QualityOption::busy_mbps`).
+struct EstimateBasis {
+    pixels: u64,
+    max_mbps: u32,
+    measured: bool,
+    codec: VideoCodec,
+}
+
+impl EstimateBasis {
+    fn new(cfg: &Config, capture: Option<(u32, u32)>, codec: VideoCodec) -> Self {
+        let (pixels, measured) = match capture {
+            Some(size) => (pixel_rate(size, cfg.video.fps), false),
+            None => (BUSY_PIXEL_RATE, true),
+        };
+        Self { pixels, max_mbps: cfg.max_mbps_at(Some(pixels)), measured, codec }
+    }
+
+    /// About how big `seconds` of a busy game get with `option`.
+    fn clip(&self, option: QualityOption, seconds: u32) -> String {
+        bytes(clip_bytes(option.busy_mbps(self.pixels, self.max_mbps, self.codec), seconds))
+    }
+}
+
+/// The Quality dropdown's row for `option`: about how big a busy game's
+/// clip of the replay length gets with it, as the tooltip says (one
+/// estimate for both; with the capture size unknown, 1440p120's, said so),
+/// or what it is for when the settings are custom, which get no estimate.
+/// `codec` is the one the estimate is for (`Panel::estimate_codec`).
+pub fn quality_choice_detail(cfg: &Config, capture: Option<(u32, u32)>, codec: VideoCodec, option: QualityOption) -> String {
+    if cfg.quality_option().is_none() {
+        return quality_words(option).to_string();
+    }
+    let seconds = cfg.replay.seconds;
+    let basis = EstimateBasis::new(cfg, capture, codec);
+    // Short, so the longest replay still fits the list's widest.
+    let at = if basis.measured { " (1440p120)" } else { "" };
+    format!("est. {} per {} clip{at}", basis.clip(option, seconds), short_length(u64::from(seconds)))
+}
+
+/// What each quality option is for, in a few words.
+fn quality_words(option: QualityOption) -> &'static str {
+    match option {
+        QualityOption::Normal => "everyday clips, smallest files",
+        QualityOption::High => "clean in fast action, smaller files",
+        QualityOption::Ultra => "between High and Insane, larger files",
+        QualityOption::Insane => "finest detail for editing, largest files",
+    }
+}
+
+/// The Quality row's tooltip: what each option is for, with about how big
+/// a busy game's clips get with it, for 30 s and for the replay length, one
+/// line each; then the most a clip of the replay length can be at the
+/// maximum bitrate and what Auto does. The line under the options says
+/// the sizes are estimates from one game. `capture` is the resolution being
+/// captured; unknown, the figures (Auto's maximum too) are 1440p120's, and
+/// the text says so. Custom settings get no size estimate, and no line per
+/// option either: the Quality list already says what each is for. Never
+/// more lines than before Normal was added (seven with Auto), so it fits
+/// above or below its button where it did then. The sizes are `codec`'s,
+/// as in the Quality list.
+pub fn quality_tooltip(cfg: &Config, capture: Option<(u32, u32)>, codec: VideoCodec) -> Vec<String> {
     let custom = cfg.quality_option().is_none();
-    let (pixels, at) = match capture {
-        Some(size) => (pixel_rate(size, cfg.video.fps), ""),
-        None => (BUSY_PIXEL_RATE, " at 1440p 120 fps"),
-    };
-    let max_mbps = cfg.max_mbps_at(Some(pixels));
-    let codec = cfg.codec().unwrap_or(VideoCodec::Av1);
+    let basis = EstimateBasis::new(cfg, capture, codec);
+    let at = if basis.measured { " at 1440p 120 fps" } else { "" };
+    let max_mbps = basis.max_mbps;
     let replay_secs = cfg.replay.seconds;
     let length = short_length(u64::from(replay_secs));
     let options = [
-        (QualityOption::High, "High: clean in fast action, smaller files."),
-        (QualityOption::Ultra, "Ultra: finest detail, for editing or zooming in, larger files."),
+        (QualityOption::Normal, "Normal, everyday clips"),
+        (QualityOption::High, "High, clean in fast action"),
+        (QualityOption::Ultra, "Ultra, between High and Insane"),
+        (QualityOption::Insane, "Insane, finest detail for editing or zooming in"),
     ];
     let mut lines = Vec::new();
-    for (option, what) in options {
-        lines.push(what.to_string());
-        if !custom {
-            let mbps = option.busy_mbps(pixels, max_mbps, codec);
-            let size = |secs| bytes(clip_bytes(mbps, secs));
-            let mut line = format!("In a busy game{at}: a 30 s clip is about {}", size(30));
-            if replay_secs != 30 {
-                line += &format!(", a {length} clip about {}", size(replay_secs));
-            }
-            lines.push(line + ".");
+    for (option, short) in options.into_iter().filter(|_| !custom) {
+        let mut line = format!("{short}: about {} a 30 s clip", basis.clip(option, 30));
+        if replay_secs != 30 {
+            line += &format!(", {} a {length} clip", basis.clip(option, replay_secs));
         }
+        lines.push(line + ".");
     }
     let most = bytes(clip_bytes(f64::from(max_mbps), replay_secs));
-    let bound = format!("up to {max_mbps} Mbps a {length} clip is never more than about {most}.");
+    let bound = format!("At up to {max_mbps} Mbps a {length} clip is never more than about {most}.");
     if custom {
         lines.push("Now a custom setting from reverie.toml; picking one replaces it.".into());
-        lines.push(format!("At {bound}"));
+    } else if basis.measured {
+        lines.push("Estimates for a busy game at 1440p 120 fps, from one game; quieter scenes are much smaller.".into());
     } else {
-        lines.push(format!("Quieter scenes are much smaller; at {bound}"));
+        lines.push("Estimates for a busy game, from one game at 2560x1440, 120 fps; quieter scenes are much smaller.".into());
     }
+    lines.push(bound);
     let auto = cfg.video.max_mbps.is_none();
     if auto {
         let here = if at.is_empty() { " here" } else { at };
         lines.push(format!("Max: Auto picks the maximum from the resolution and frame rate, {max_mbps} Mbps{here}."));
     }
-    if auto || !custom {
+    if auto && custom {
         lines.push("Away from 2560x1440 at 120 fps these figures are estimates from one game.".into());
     }
     lines
@@ -299,6 +350,7 @@ pub fn hotkey(mods: Mods, vk: u16) -> Result<String, HotkeyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rate_control::{NORMAL_H264_BUSY_MBPS, ULTRA_H264_BUSY_MBPS};
 
     #[test]
     fn quality_tooltip_gives_typical_and_largest_sizes() {
@@ -307,14 +359,14 @@ mod tests {
         cfg.replay.seconds = 90;
         let capture = Some((2560, 1440));
         assert_eq!(
-            quality_tooltip(&cfg, capture),
+            quality_tooltip(&cfg, capture, VideoCodec::Av1),
             [
-                "High: clean in fast action, smaller files.",
-                "In a busy game: a 30 s clip is about 694 MB, a 1 min 30 s clip about 2.1 GB.",
-                "Ultra: finest detail, for editing or zooming in, larger files.",
-                "In a busy game: a 30 s clip is about 1.1 GB, a 1 min 30 s clip about 3.2 GB.",
-                "Quieter scenes are much smaller; at up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
-                "Away from 2560x1440 at 120 fps these figures are estimates from one game.",
+                "Normal, everyday clips: about 431 MB a 30 s clip, 1.3 GB a 1 min 30 s clip.",
+                "High, clean in fast action: about 694 MB a 30 s clip, 2.1 GB a 1 min 30 s clip.",
+                "Ultra, between High and Insane: about 919 MB a 30 s clip, 2.8 GB a 1 min 30 s clip.",
+                "Insane, finest detail for editing or zooming in: about 1.1 GB a 30 s clip, 3.2 GB a 1 min 30 s clip.",
+                "Estimates for a busy game, from one game at 2560x1440, 120 fps; quieter scenes are much smaller.",
+                "At up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
             ]
         );
         // The user's own pixel rate (1080p60 is 0.28 of 1440p120's, and gets
@@ -322,30 +374,31 @@ mod tests {
         // twice.
         cfg.video.fps = 60;
         cfg.replay.seconds = 30;
-        let p1080 = quality_tooltip(&cfg, Some((1920, 1080)));
-        assert_eq!(p1080[1], "In a busy game: a 30 s clip is about 268 MB.");
-        assert_eq!(p1080[3], "In a busy game: a 30 s clip is about 413 MB.");
-        // A low maximum caps both options at the same size.
+        let p1080 = quality_tooltip(&cfg, Some((1920, 1080)), VideoCodec::Av1);
+        assert_eq!(p1080[0], "Normal, everyday clips: about 167 MB a 30 s clip.");
+        assert_eq!(p1080[1], "High, clean in fast action: about 268 MB a 30 s clip.");
+        assert_eq!(p1080[2], "Ultra, between High and Insane: about 355 MB a 30 s clip.");
+        assert_eq!(p1080[3], "Insane, finest detail for editing or zooming in: about 413 MB a 30 s clip.");
+        // A low maximum caps every option at the same size.
         cfg.video.max_mbps = Some(100);
         cfg.video.fps = 120;
         cfg.replay.seconds = 60;
-        let low = quality_tooltip(&cfg, capture);
-        assert_eq!(low[1], "In a busy game: a 30 s clip is about 375 MB, a 1 min clip about 750 MB.");
-        assert_eq!(low[3], low[1]);
-        assert_eq!(low[4], "Quieter scenes are much smaller; at up to 100 Mbps a 1 min clip is never more than about 750 MB.");
+        let low = quality_tooltip(&cfg, capture, VideoCodec::Av1);
+        assert!(low[..4].iter().all(|l| l.ends_with(": about 375 MB a 30 s clip, 750 MB a 1 min clip.")), "{low:?}");
+        assert_eq!(low[5], "At up to 100 Mbps a 1 min clip is never more than about 750 MB.");
         // Capture not known yet: 1440p120's figures, said so.
         cfg.video.max_mbps = Some(300);
         cfg.video.fps = 60;
         cfg.replay.seconds = 90;
-        let unknown = quality_tooltip(&cfg, None);
-        assert_eq!(unknown[1], "In a busy game at 1440p 120 fps: a 30 s clip is about 694 MB, a 1 min 30 s clip about 2.1 GB.");
-        // Custom: no estimate as if an option applied; the bound still holds.
-        cfg.video.quality = Some(25);
+        let unknown = quality_tooltip(&cfg, None, VideoCodec::Av1);
+        assert_eq!(unknown[1], "High, clean in fast action: about 694 MB a 30 s clip, 2.1 GB a 1 min 30 s clip.");
+        assert_eq!(unknown[4], "Estimates for a busy game at 1440p 120 fps, from one game; quieter scenes are much smaller.");
+        // Custom: no estimate as if an option applied (the list says what
+        // each option is for); the bound still holds.
+        cfg.video.quality = Some(30);
         assert_eq!(
-            quality_tooltip(&cfg, capture),
+            quality_tooltip(&cfg, capture, VideoCodec::Av1),
             [
-                "High: clean in fast action, smaller files.",
-                "Ultra: finest detail, for editing or zooming in, larger files.",
                 "Now a custom setting from reverie.toml; picking one replaces it.",
                 "At up to 300 Mbps a 1 min 30 s clip is never more than about 3.4 GB.",
             ]
@@ -357,15 +410,21 @@ mod tests {
         let mut cfg = Config::default();
         cfg.video.max_mbps = Some(300);
         cfg.replay.seconds = 30;
-        let av1 = quality_tooltip(&cfg, Some((2560, 1440)));
-        cfg.video.codec = "hevc".into();
-        assert_eq!(quality_tooltip(&cfg, Some((2560, 1440))), av1, "HEVC spends about what AV1 does");
-        cfg.video.codec = "h264".into();
-        let h264 = quality_tooltip(&cfg, Some((2560, 1440)));
-        // High a fifth more than AV1's 185 Mbps; Ultra at the maximum.
-        assert_eq!(h264[1], format!("In a busy game: a 30 s clip is about {}.", bytes(clip_bytes(222.0, 30))));
-        assert_eq!(h264[3], format!("In a busy game: a 30 s clip is about {}.", bytes(clip_bytes(300.0, 30))));
-        assert_ne!(h264[1], av1[1]);
+        let at = |codec| quality_tooltip(&cfg, Some((2560, 1440)), codec);
+        let av1 = at(VideoCodec::Av1);
+        assert_eq!(at(VideoCodec::Hevc), av1, "HEVC spends about what AV1 does");
+        let h264 = at(VideoCodec::H264);
+        // H.264's own figures: Normal and Ultra measured, High a fifth more
+        // than AV1's 185 Mbps, Insane at the maximum.
+        let size = |mbps| bytes(clip_bytes(mbps, 30));
+        assert_eq!(h264[0], format!("Normal, everyday clips: about {} a 30 s clip.", size(NORMAL_H264_BUSY_MBPS)));
+        assert_eq!(h264[1], format!("High, clean in fast action: about {} a 30 s clip.", size(222.0)));
+        assert_eq!(h264[2], format!("Ultra, between High and Insane: about {} a 30 s clip.", size(ULTRA_H264_BUSY_MBPS)));
+        assert_eq!(h264[3], format!("Insane, finest detail for editing or zooming in: about {} a 30 s clip.", size(300.0)));
+        assert!(h264[..3].iter().zip(&av1).all(|(h, a)| h != a), "{h264:?}");
+        // The list's rows say the same.
+        let row = |option| quality_choice_detail(&cfg, Some((2560, 1440)), VideoCodec::H264, option);
+        assert_eq!(row(QualityOption::High), format!("est. {} per 30 s clip", size(222.0)));
     }
 
     #[test]
@@ -373,28 +432,46 @@ mod tests {
         let mut cfg = Config::default();
         cfg.replay.seconds = 90;
         // At 1440p120 Auto picks 300 Mbps, so the sizes match a fixed 300.
-        let auto = quality_tooltip(&cfg, Some((2560, 1440)));
+        let auto = quality_tooltip(&cfg, Some((2560, 1440)), VideoCodec::Av1);
         let mut fixed = cfg.clone();
         fixed.video.max_mbps = Some(300);
-        assert_eq!(auto[..5], quality_tooltip(&fixed, Some((2560, 1440)))[..5]);
-        assert_eq!(auto[5], "Max: Auto picks the maximum from the resolution and frame rate, 300 Mbps here.");
-        assert_eq!(auto[6], "Away from 2560x1440 at 120 fps these figures are estimates from one game.");
+        assert_eq!(auto[..6], quality_tooltip(&fixed, Some((2560, 1440)), VideoCodec::Av1)[..6]);
+        assert_eq!(auto[6], "Max: Auto picks the maximum from the resolution and frame rate, 300 Mbps here.");
+        // Seven lines at most, as before Normal: it fits beside its button
+        // on a short panel.
         assert_eq!(auto.len(), 7);
         // It follows the frame rate, and the bound with it.
         cfg.video.fps = 60;
-        let p1080 = quality_tooltip(&cfg, Some((1920, 1080)));
-        assert_eq!(p1080[4], "Quieter scenes are much smaller; at up to 120 Mbps a 1 min 30 s clip is never more than about 1.4 GB.");
-        assert_eq!(p1080[5], "Max: Auto picks the maximum from the resolution and frame rate, 120 Mbps here.");
+        let p1080 = quality_tooltip(&cfg, Some((1920, 1080)), VideoCodec::Av1);
+        assert_eq!(p1080[5], "At up to 120 Mbps a 1 min 30 s clip is never more than about 1.4 GB.");
+        assert_eq!(p1080[6], "Max: Auto picks the maximum from the resolution and frame rate, 120 Mbps here.");
         // Size not known: 1440p120's, said so, whatever the frame rate.
-        let unknown = quality_tooltip(&cfg, None);
-        assert_eq!(unknown[1], "In a busy game at 1440p 120 fps: a 30 s clip is about 694 MB, a 1 min 30 s clip about 2.1 GB.");
-        assert_eq!(unknown[5], "Max: Auto picks the maximum from the resolution and frame rate, 300 Mbps at 1440p 120 fps.");
+        let unknown = quality_tooltip(&cfg, None, VideoCodec::Av1);
+        assert_eq!(unknown[1], "High, clean in fast action: about 694 MB a 30 s clip, 2.1 GB a 1 min 30 s clip.");
+        assert_eq!(unknown[6], "Max: Auto picks the maximum from the resolution and frame rate, 300 Mbps at 1440p 120 fps.");
         // Flat or peak by hand: no sizes, but Auto is still explained.
         cfg.video.rate_control = "peak".into();
-        let custom = quality_tooltip(&cfg, Some((1920, 1080)));
-        assert_eq!(custom[3], "At up to 120 Mbps a 1 min 30 s clip is never more than about 1.4 GB.");
-        assert_eq!(custom[4], "Max: Auto picks the maximum from the resolution and frame rate, 120 Mbps here.");
-        assert_eq!(custom.len(), 6);
+        let custom = quality_tooltip(&cfg, Some((1920, 1080)), VideoCodec::Av1);
+        assert_eq!(custom[1], "At up to 120 Mbps a 1 min 30 s clip is never more than about 1.4 GB.");
+        assert_eq!(custom[2], "Max: Auto picks the maximum from the resolution and frame rate, 120 Mbps here.");
+        assert_eq!(custom.len(), 4);
+    }
+
+    #[test]
+    fn quality_tooltip_is_no_taller_than_before_normal() {
+        // Lines before Normal came, for a fixed maximum and Auto: an option
+        // chosen 6 and 7, custom 4 and 6. Where that fitted beside the info
+        // button, this does too, with four options.
+        for (video, max_lines) in [("max_mbps = 300\n", 6), ("", 7), ("max_mbps = 300\nquality = 30\n", 4), ("quality = 30\n", 6)] {
+            for seconds in [30, 90] {
+                for capture in [None, Some((2560, 1440)), Some((1920, 1080))] {
+                    let mut cfg = Config::from_toml(&format!("[video]\n{video}")).unwrap();
+                    cfg.replay.seconds = seconds;
+                    let lines = quality_tooltip(&cfg, capture, VideoCodec::Av1);
+                    assert!(lines.len() <= max_lines, "{video:?} {seconds} s {capture:?}: {lines:?}");
+                }
+            }
+        }
     }
 
     #[test]

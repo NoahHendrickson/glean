@@ -29,8 +29,9 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct VideoConfig {
     /// "av1" (the default), "hevc" or "h264". If the GPU can't encode AV1,
-    /// Reverie uses H.264 instead, or HEVC when the capture is bigger than
-    /// the GPU's H.264 encoder takes (`platform::nvenc::Encoder::new`).
+    /// Reverie uses HEVC instead, or H.264 if HEVC can't start either; H.264
+    /// past the GPU's H.264 size limit records HEVC
+    /// (`platform::nvenc::Encoder::new`).
     pub codec: String,
     /// Output frame rate. Frames are paced to this rate (constant frame rate).
     pub fps: u32,
@@ -49,7 +50,7 @@ pub struct VideoConfig {
     #[serde(skip_serializing_if = "is_default_mode")]
     pub rate_control: String,
     /// The quality level for `rate_control = "quality"`: 1-63 for AV1,
-    /// 1-51 for HEVC, lower is finer. Settings offers two
+    /// 1-51 for HEVC and H.264, lower is finer. Settings offers four
     /// (`QualityOption`); unset means High.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<u32>,
