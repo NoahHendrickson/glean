@@ -210,10 +210,11 @@ const ULTRA_HEVC: u32 = 14;
 /// | H.264 14 | 45.7 | 43.2 | 296 | 1.11 |
 /// | H.264 13 / 12 | 45.8 | 42.9 | 301 | 1.13 |
 ///
-/// No H.264 level reached AV1 17 under the 300 Mbps maximum: 13 and 12 ran
-/// at it and scored the same, so `NORMAL_H264`'s rule has no answer here.
-/// 14 is the finest that stayed under the maximum, a step between High and
-/// Insane; 13 behaved like Insane. One busy clip; scores only.
+/// No tested H.264 level reached AV1 17: 13 and 12 averaged about 301 Mbps,
+/// at the maximum, and scored alike to this precision, so `NORMAL_H264`'s
+/// rule has no answer here. 14 was the finest tested level averaging under
+/// the maximum, a step between High and Insane; 13 behaved like Insane.
+/// One busy clip; scores only.
 const ULTRA_H264: u32 = 14;
 /// Ultra's busy rate in H.264: High's times the 1.11 measured between
 /// H.264 14 and 15 above, as Normal's keeps its ratio to High.
@@ -451,7 +452,7 @@ mod tests {
         // Ultra until 17 took that name, is Insane.
         assert_eq!(levels(VideoCodec::Av1), [25, 20, 17, 15]);
         assert_eq!(levels(VideoCodec::Hevc), [20, 16, 14, 12]);
-        assert_eq!(levels(VideoCodec::H264), [18, 15, ULTRA_H264, 12]);
+        assert_eq!(levels(VideoCodec::H264), [18, 15, 14, 12]);
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
             for option in QualityOption::ALL {
                 let rate = RateControl::Quality { level: option.level(codec) };
@@ -522,14 +523,13 @@ mod tests {
         // A file saved when Ultra was level 15 (HEVC 12, H.264 12) keeps that
         // level, so the same picture, and now shows Insane; 17 (HEVC 14,
         // H.264's Ultra) shows Ultra, where it was Custom.
-        let h264_ultra = format!("codec = \"h264\"\nquality = {ULTRA_H264}\n");
         for (video, option, level) in [
             ("quality = 15\n", QualityOption::Insane, 15),
             ("codec = \"hevc\"\nquality = 12\n", QualityOption::Insane, 12),
             ("codec = \"h264\"\nquality = 12\n", QualityOption::Insane, 12),
             ("quality = 17\n", QualityOption::Ultra, 17),
             ("codec = \"hevc\"\nquality = 14\n", QualityOption::Ultra, 14),
-            (h264_ultra.as_str(), QualityOption::Ultra, ULTRA_H264),
+            ("codec = \"h264\"\nquality = 14\n", QualityOption::Ultra, 14),
         ] {
             let cfg = Config::from_toml(&format!("[video]\n{video}")).unwrap();
             assert_eq!(cfg.quality_option(), Some(option), "{video:?}");
@@ -567,8 +567,11 @@ mod tests {
             let rate = pixel_rate((1920, 1080), fps);
             assert!(insane.busy_mbps(rate, 1000, VideoCodec::Av1) < f64::from(auto_max_mbps(rate)) + 5.0, "{fps}");
         }
-        // 4K120 would want more than the maximum: every option stops there.
-        assert_eq!(high.busy_mbps(3840 * 2160 * 120, 300, VideoCodec::Av1), 300.0);
+        // 4K120 has 2.25 times 1440p120's pixel rate: High, Ultra and Insane
+        // would want more than the maximum and stop there; Normal stays under.
+        let [normal_4k, rest @ ..] = QualityOption::ALL.map(|o| o.busy_mbps(3840 * 2160 * 120, 300, VideoCodec::Av1));
+        assert_eq!(rest, [300.0; 3]);
+        assert!((normal_4k - NORMAL_BUSY_MBPS * 2.25_f64.powf(0.75)).abs() < 1e-9 && normal_4k < 300.0);
         // A low maximum caps every option at the same rate.
         assert_eq!(busy(100, VideoCodec::Av1), [100.0; 4]);
         // HEVC as AV1; H.264 more, still capped, Normal and Ultra on their
@@ -578,7 +581,8 @@ mod tests {
         assert!((high_h264 - 222.0).abs() < 1e-9);
         assert_eq!((normal_h264, ultra_h264, insane_h264), (NORMAL_H264_BUSY_MBPS, ULTRA_H264_BUSY_MBPS, 300.0));
         assert!((normal_h264 / high_h264 - 0.7).abs() < 1e-9, "Normal is clearly smaller than High in H.264 too");
-        assert!(high_h264 < ultra_h264 && ultra_h264 < 300.0, "Ultra between High and Insane in H.264");
+        assert!((ultra_h264 / high_h264 - 1.11).abs() < 1e-9, "Ultra keeps its measured ratio to High in H.264");
+        assert!(ultra_h264 < 300.0);
         assert_eq!(clip_bytes(185.0, 30), 693_750_000);
         assert_eq!(clip_bytes(300.0, 90), 3_375_000_000);
     }

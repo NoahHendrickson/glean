@@ -2583,14 +2583,13 @@ mod tests {
         }
         // 15 was Ultra until 17 took the name: the same level, now Insane,
         // with nothing to do. 17 was Custom, and is Ultra.
-        let h264_ultra = QualityOption::Ultra.level(VideoCodec::H264);
         for (video, label) in [
             ("quality = 15\n".to_string(), "Insane"),
             ("codec = \"hevc\"\nquality = 12\n".to_string(), "Insane"),
             ("codec = \"h264\"\nquality = 12\n".to_string(), "Insane"),
             ("quality = 17\n".to_string(), "Ultra"),
             ("codec = \"hevc\"\nquality = 14\n".to_string(), "Ultra"),
-            (format!("codec = \"h264\"\nquality = {h264_ultra}\n"), "Ultra"),
+            ("codec = \"h264\"\nquality = 14\n".to_string(), "Ultra"),
             ("quality = 25\n".to_string(), "Normal"),
             ("codec = \"hevc\"\nquality = 20\n".to_string(), "Normal"),
             ("codec = \"h264\"\nquality = 18\n".to_string(), "Normal"),
