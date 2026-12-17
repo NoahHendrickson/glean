@@ -315,16 +315,35 @@ fn shortcut_target(lnk: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Makes sure the Start menu entry is there and opens `home`. Returns
-/// whether it was added where there was none.
-fn tend_start_menu(lnk: &Path, home: &Path) -> Result<bool> {
+/// What `tend_start_menu` found.
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    /// There, opening the home.
+    Kept,
+    /// There was none: added.
+    Added,
+    /// It opened another `reverie.exe` (the home moved): pointed here.
+    Repointed,
+    /// A shortcut of the same name opens something that isn't Reverie: left
+    /// alone, and Reverie has no entry.
+    Foreign(PathBuf),
+}
+
+/// Makes sure the Start menu entry is there and opens `home`.
+fn tend_start_menu(lnk: &Path, home: &Path) -> Result<Entry> {
     let exists = lnk.exists();
-    if exists && shortcut_target(lnk).is_some_and(|t| same_path(&t, home)) {
-        return Ok(false);
+    if exists {
+        match shortcut_target(lnk) {
+            Some(t) if same_path(&t, home) => return Ok(Entry::Kept),
+            // Reverie's exe is always `reverie.exe`; a shortcut to anything
+            // else, or one that can't be read, is some other app's.
+            Some(t) if t.file_name().is_some_and(|n| n.eq_ignore_ascii_case("reverie.exe")) => {}
+            other => return Ok(Entry::Foreign(other.unwrap_or_default())),
+        }
     }
     make_shortcut(lnk, home).with_context(|| format!("writing {}", lnk.display()))?;
     log::info!("setup: Start menu entry {}: {}", if exists { "pointed here" } else { "added" }, lnk.display());
-    Ok(!exists)
+    Ok(if exists { Entry::Repointed } else { Entry::Added })
 }
 
 // ---------------------------------------------------------------------------
@@ -440,6 +459,19 @@ pub fn launch(exe: &Path, arg: Option<&str>, watch: bool) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a copy `install` wrote that didn't start, and its folder if
+/// that's empty, so the next start doesn't hand off to it. Call holding the
+/// single-instance lock.
+pub fn discard(exe: &Path) {
+    match retry(|| fs::remove_file(exe)) {
+        Ok(()) => log::info!("setup: deleted {}, which didn't start", exe.display()),
+        Err(e) => log::error!("setup: {} didn't start and couldn't be deleted: {e}", exe.display()),
+    }
+    if let Some(dir) = exe.parent() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
 /// Writes this exe to the install folder and returns the copy's path. The
 /// bytes are written fresh, as the updater writes a download: the copy
 /// doesn't carry the browser's "downloaded from the internet" mark, which
@@ -514,7 +546,15 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
         problems.push(format!("the Installed apps entry failed ({e})"));
     }
     let added = match tend_start_menu(&places.start_menu, me) {
-        Ok(added) => added,
+        Ok(Entry::Foreign(target)) => {
+            log::warn!("setup: {} opens {}, not Reverie: left alone", places.start_menu.display(), target.display());
+            // Said once, when this copy first settles.
+            if prev.is_none() {
+                problems.push(format!("a Start menu entry called Reverie already opens {}, so Reverie didn't replace it", target.display()));
+            }
+            false
+        }
+        Ok(entry) => entry == Entry::Added,
         Err(e) => {
             log::error!("setup: the Start menu entry failed: {e:#}");
             problems.push(format!("adding it to the Start menu failed ({e})"));
@@ -527,7 +567,13 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
     // the user's choice and stays.
     let run = Key::open(&places.run_key).ok().flatten().and_then(|k| k.string(&places.run_value));
     let run_exe = run.as_deref().and_then(run_command_exe);
-    let autostart = autostart == Some(true);
+    // glean's own entry, with its settings gone: both would start at
+    // sign-in, so Reverie's stays off, as for a glean user.
+    let glean_starts = Key::open(&places.run_key).ok().flatten().and_then(|k| k.string(crate::rename::GLEAN_RUN_VALUE)).is_some();
+    if autostart == Some(true) && glean_starts {
+        log::info!("setup: glean starts with Windows, so Reverie doesn't");
+    }
+    let autostart = autostart == Some(true) && !glean_starts;
     let broken = run.is_some() && !run_exe.as_ref().is_some_and(|p| p.is_file());
     if autostart || broken {
         match set_run_entry(places, me) {
@@ -673,15 +719,20 @@ pub fn uninstall() -> Result<()> {
     // A running Reverie is asked to exit, and given time to save a
     // recording.
     let _instance = match tray::single_instance(Duration::ZERO)? {
-        Ok(i) => Some(i),
-        Err(tray::Holder::Glean) => None,
+        Ok(i) => i,
+        // Without the lock, a Reverie could start while this removes it.
+        Err(tray::Holder::Glean) => {
+            log::info!("uninstall: refused: glean is running");
+            message("glean, Reverie's old version, is running, so Reverie wasn't removed.\n\nQuit glean (right-click its icon in the notification area, then Exit) and remove Reverie again.", MB_OK | MB_ICONWARNING);
+            return Ok(());
+        }
         Err(tray::Holder::Reverie) => {
             // Sent before logging: with no log, `log::info!` skips its
             // arguments.
             let answer = signal(tray::CLASS_NAME, SIGNAL_EXIT, Duration::from_secs(5));
             log::info!("uninstall: asked the running Reverie to exit: {answer:?}");
             match tray::single_instance(Duration::from_secs(30))? {
-                Ok(i) => Some(i),
+                Ok(i) => i,
                 Err(_) => {
                     message("Reverie is still running, so it wasn't removed.\n\nExit it from its icon in the notification area, then remove it again.", MB_OK | MB_ICONWARNING);
                     return Ok(());
@@ -950,13 +1001,56 @@ mod tests {
         fs::remove_file(&s.places.start_menu).unwrap();
         assert!(s.settle(&s.decide(&installed, true, Start::AfterUpdate)).is_empty());
         assert_eq!(s.target(&s.places.start_menu), Some(installed.clone()));
-        let other = s.exe("Tools/other.exe");
+        let stale = s.exe("Tools/reverie.exe");
+        {
+            let _com = Com::init();
+            make_shortcut(&s.places.start_menu, &stale).unwrap();
+        }
+        assert!(s.settle(&s.decide(&installed, true, Start::Opened)).is_empty());
+        assert_eq!(s.target(&s.places.start_menu), Some(installed));
+    }
+
+    #[test]
+    fn another_app_s_start_menu_entry_is_left_alone() {
+        let s = Sandbox::new("foreign");
+        let other = s.exe("Elsewhere/dreams.exe");
         {
             let _com = Com::init();
             make_shortcut(&s.places.start_menu, &other).unwrap();
         }
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        let notes = s.settle(&s.decide(&installed, false, Start::AfterInstall));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].contains("already opens") && notes[1].contains("dreams.exe"), "{notes:?}");
+        assert_eq!(s.target(&s.places.start_menu), Some(other.clone()));
+        // Said once.
         assert!(s.settle(&s.decide(&installed, true, Start::Opened)).is_empty());
-        assert_eq!(s.target(&s.places.start_menu), Some(installed));
+        // And removing Reverie keeps it.
+        assert_eq!(remove(&s.places, &installed, &s.root.join("removed.exe")), Vec::<String>::new());
+        assert_eq!(s.target(&s.places.start_menu), Some(other));
+    }
+
+    #[test]
+    fn glean_starting_with_windows_keeps_reverie_s_entry_off() {
+        let s = Sandbox::new("gleanrun");
+        let glean = s.exe("Tools/glean.exe");
+        Key::create(&s.places.run_key).unwrap().set_string(crate::rename::GLEAN_RUN_VALUE, &quoted(&glean)).unwrap();
+        let installed = s.exe("Programs/Reverie/reverie.exe");
+        let setup = s.decide(&installed, false, Start::AfterInstall);
+        assert_eq!(setup.plan, Plan::Settle { autostart: true });
+        s.settle(&setup);
+        assert_eq!(s.run_value(), None);
+    }
+
+    #[test]
+    fn a_copy_that_didn_t_start_is_discarded() {
+        let s = Sandbox::new("discard");
+        let download = s.exe("Downloads/reverie.exe");
+        let installed = install(&s.places, &download).unwrap();
+        discard(&installed);
+        assert!(!installed.exists() && !installed.parent().unwrap().exists());
+        // So the next start of the download, now with settings, settles there.
+        assert_eq!(s.decide(&download, true, Start::Opened).plan, Plan::Settle { autostart: false });
     }
 
     #[test]
