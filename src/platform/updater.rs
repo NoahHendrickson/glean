@@ -124,7 +124,7 @@ pub fn download(release: &Release, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let result = (|| {
         let mut f = fs::File::create(path)?;
         f.write_all(bytes)?;
@@ -215,7 +215,7 @@ fn restore(paths: &Paths, new_in_place: bool) {
 }
 
 /// Five tries, 200 ms apart.
-fn retry(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(super) fn retry(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut last = None;
     for attempt in 0..5 {
         if attempt > 0 {
