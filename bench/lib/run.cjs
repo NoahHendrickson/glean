@@ -255,6 +255,45 @@ async function takeOver(ctx, options, log, undo) {
     }
 }
 
+// NVIDIA's overlay, switched on or off, can leave the PC busier for a while.
+// In the 0.5.2 comparison of 16 December 2026, the three Reverie passes
+// that started about 40 s after it was switched off measured the highest added
+// system CPU of their setups (up to 7.95 points against a median of 1.6).
+// That fits 3 of 3 but was not tested directly, and the process was not
+// named then. So a pass that finds the overlay on where the last pass found
+// it off, or off where it was on, waits OVERLAY_SETTLE_S first. When it was
+// switched isn't known, so the wait counts from now. The state is kept in
+// the results folder; with none kept yet, or an NVIDIA app that can't be
+// asked, there is no wait.
+const OVERLAY_FILE = path.join(BENCH, 'results', '.nvidia-overlay.json');
+const OVERLAY_SETTLE_S = 180;
+
+// True when the overlay is on, false when the NVIDIA app says it is off,
+// null when that can't be told.
+async function overlayOn() {
+    try {
+        await nvidia.instantReplayEnabled();
+        return true;
+    } catch (error) {
+        return /not enabled or not running|overlay_not_available/.test(error.message) ? false : null;
+    }
+}
+
+async function settleOverlay(log, file = OVERLAY_FILE, settleS = OVERLAY_SETTLE_S, state = overlayOn) {
+    const on = await state();
+    if (on === null) return;
+    let last = null;
+    try {
+        last = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch { /* none kept yet, or unreadable: no wait */ }
+    if (last && typeof last.on === 'boolean' && last.on !== on) {
+        log(`NVIDIA's overlay was switched ${on ? 'on' : 'off'} since the last pass; waiting ${settleS} s for the PC to settle`);
+        await sleep(settleS * 1000);
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ on, at: new Date().toISOString() }) + '\n');
+}
+
 async function restore(undo, log) {
     for (const step of undo.reverse()) {
         try {
@@ -324,7 +363,8 @@ async function runOnce(ctx, scenario, kind, runDir, options, log) {
             '--step', String(scenario.step), '--timebase', scenario.timebase, '--load', String(scenario.load), '--expect-hz', String(options.hz)];
         if (marks.some(mark => mark.command)) args.push('--tray-pid', String(recorder.pid));
         for (const mark of marks) args.push('--at', `${mark.at}:${mark.name}${mark.command ? `:${mark.command}` : ''}`);
-        const sampleArgs = ['sample', '--out', path.join(runDir, 'samples.csv'), '--interval-ms', '500', '--seconds', String(seconds + 120)];
+        const sampleArgs = ['sample', '--out', path.join(runDir, 'samples.csv'), '--interval-ms', '500', '--seconds', String(seconds + 120),
+            '--processes', path.join(runDir, 'processes.csv')];
         if (recorder.pid) sampleArgs.push('--pid', `${recorder.name}=${recorder.pid}`);
         // The desktop compositor, in every run, recording or not: both
         // recorders take the picture from it, so part of their cost can
@@ -445,4 +485,4 @@ async function capture(ctx, passDir, options, log) {
     }, null, 2) + '\n');
 }
 
-module.exports = { prepare, assertFree, session, capture, timeline, SCENARIOS, SUITES, LOADS, BENCH };
+module.exports = { prepare, assertFree, settleOverlay, session, capture, timeline, SCENARIOS, SUITES, LOADS, BENCH };

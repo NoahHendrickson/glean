@@ -18,6 +18,11 @@ const REPLAY_SAVED = /INFO\s+saved (.+\.mp4)\s*$/;
 const RECORDING_SAVED = /recording saved (.+\.mp4)\s*$|recording stopped: .*; saved (.+\.mp4)\s*$/;
 const RECORDING_BEGAN = /recording started/;
 const RECORDING_ENDED = /recording (saved|stopped|failed|ended)|recording: saved/;
+// Reverie's account of a saved replay's ticks, since 0.5.0: "held frames in
+// the saved clip (20.8 s): ...; 2400 frames thrown away (a newer one was in
+// the pool); ...; busy ticks, frames thrown away, waits and ages are counted
+// over the 21 whole seconds it touches".
+const HELD = /held frames in the saved clip \(([\d.]+) s\): .*?; (\d+) frames thrown away \(.*?counted over the (\d+) whole seconds/;
 // A hotkey another program holds says nothing about recording, and depends
 // on what else is running.
 const HOTKEY_NOISE = / WARN\s+(hotkey |tray: showing a problem: .*already used)/;
@@ -59,6 +64,7 @@ function parse(text) {
     const failed = last(/couldn't run.*$|already running.*$|not starting: .*$/);
     const replay = last(REPLAY_SAVED);
     const recording = last(RECORDING_SAVED);
+    const held = last(HELD);
     const lockWaits = lines.map(line => /drain avg ([\d.]+) ms, max ([\d.]+) ms/.exec(line)).filter(Boolean);
     const session = lines.slice(Math.max(lines.map(line => STARTING.test(line)).lastIndexOf(true), 0));
     return {
@@ -78,6 +84,9 @@ function parse(text) {
         capture: lines.filter(line => / capture: /.test(line)).map(line => line.replace(/^.*? capture: /, '')),
         // The counters summed over the log's health lines, or null with none.
         health,
+        // Frames thrown away in the newest saved replay, and the whole
+        // seconds they were counted over; null when it says nothing of them.
+        held: held ? { clipSeconds: Number(held[1]), thrown: Number(held[2]), seconds: Number(held[3]) } : null,
         drainMaxMs: lockWaits.length ? Math.max(...lockWaits.map(match => Number(match[2]))) : null,
         errors: lines.filter(line => /^\S+ \S+ ERROR /.test(line)),
         warnings: lines.filter(line => /^\S+ \S+ WARN /.test(line) && !HOTKEY_NOISE.test(line)),

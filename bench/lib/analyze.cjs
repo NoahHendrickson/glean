@@ -143,11 +143,34 @@ async function analyzeRun(runDir, sceneData) {
     const logFile = ['reverie.log', 'glean.log'].map(name => path.join(runDir, name)).find(file => fs.existsSync(file));
     if (logFile) {
         const log = reverielog.read(logFile);
-        put('health', { ...(log.health || {}), logErrors: log.errors.length, logWarnings: log.warnings.length });
+        put('health', { ...(log.health || {}), logErrors: log.errors.length, logWarnings: log.warnings.length, ...buffers(log, scenario) });
         details.log = { ...log, saved: undefined, tail: undefined };
         if (log.rejected) problems.push("the recorder rejected the benchmark's settings and ran on its defaults");
     }
     return { metrics, problems, covered, details };
+}
+
+// How long Reverie had two capture buffers free in the saved replay, worked
+// out from the frames it threw away. With two free it takes the newest frame
+// and throws away every other one the display showed since its last read:
+// the source's rate less the recording's. With one free (thrift.rs) it takes
+// the first, and throws one away at each of its 4 checks a second. Assumes
+// the display showed every frame of the source, as the benchmark's own scene
+// does at its expected rate. No share unless the source runs well over the
+// recording's rate (by more than 16 frames a second). The share moves GPU
+// use, power and the compositor's cost by more than the noise, so it is
+// reported beside them.
+const CHECKS_PER_SECOND = 4;
+function buffers(log, scenario) {
+    if (!log.held || !(log.held.seconds > 0)) return {};
+    const thrownPerSecond = log.held.thrown / log.held.seconds;
+    const out = { thrownPerSecond: round(thrownPerSecond, 1) };
+    const excess = scenario.expectFps - (log.encoder ? log.encoder.fps : NaN);
+    if (excess > 4 * CHECKS_PER_SECOND) {
+        const share = (thrownPerSecond - CHECKS_PER_SECOND) / (excess - CHECKS_PER_SECOND);
+        out.twoBuffersPct = round(100 * Math.min(1, Math.max(0, share)), 0);
+    }
+    return out;
 }
 
 // Joins a scenario's recording-off run and recorder run: adds the
@@ -172,6 +195,7 @@ function combine(name, off, recorded) {
         over('gpuMemoryMiBOverOff', 'gpuMemoryMiB', 0);
         over('dwmCpuCoresOverOff', 'dwmCpuCores', 4);
         over('dwmGpu3dPctOverOff', 'dwmGpu3dPct');
+        over('dwmGpuDedicatedMiBOverOff', 'dwmGpuDedicatedMiB', 0);
         // Memory available to programs, which recording takes away from.
         if (typeof a['off.availableMiB'] === 'number' && typeof b['cost.availableMiB'] === 'number') {
             metrics[`${name}.cost.availableMiBDropOverOff`] = round(a['off.availableMiB'] - b['cost.availableMiB'], 0);
@@ -185,6 +209,22 @@ function combine(name, off, recorded) {
         loss('low1LossPct', 'sourceLow1Fps');
     }
     return metrics;
+}
+
+// What each process used over recording off, in cores, by name: the
+// processes that moved by 0.005 cores or more, largest first. Names where
+// the added system CPU went, and the outlier when it jumps. Null when either
+// run has no processes.csv (passes before it was added).
+function processesOverOff(off, recorded) {
+    const a = off && off.details.cost.processCores;
+    const b = recorded && recorded.details.cost.processCores;
+    if (!a || !b) return null;
+    const added = {};
+    for (const name of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        const change = round((b[name] || 0) - (a[name] || 0), 3);
+        if (Math.abs(change) >= 0.005) added[name] = change;
+    }
+    return Object.fromEntries(Object.entries(added).sort((x, y) => y[1] - x[1]));
 }
 
 // Turns a captured pass (run.cjs's `capture`) into `result.json`. It runs
@@ -205,6 +245,8 @@ async function score(passDir, sceneData, options, log) {
         const recorded = dirs.recorded ? await analyzeRun(path.join(passDir, dirs.recorded), sceneData) : null;
         Object.assign(metrics, combine(name, off, recorded));
         scenarios[name] = { title: (recorded || off).details.title, off: off ? off.details : null, recorded: recorded ? recorded.details : null };
+        const added = processesOverOff(off, recorded);
+        if (added) scenarios[name].processesOverOff = added;
         for (const part of [off, recorded]) {
             for (const problem of part ? part.problems : []) notes.push(`${name}: ${problem}`);
             for (const cover of part ? part.covered : []) covered.push(`${name}: ${cover}`);
@@ -230,4 +272,4 @@ async function score(passDir, sceneData, options, log) {
     return result;
 }
 
-module.exports = { analyzeClip, analyzeRun, combine, score };
+module.exports = { analyzeClip, analyzeRun, combine, processesOverOff, score };

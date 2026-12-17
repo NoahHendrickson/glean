@@ -274,7 +274,9 @@ function replayBounds(frames, player, info, saveName) {
 
 // samples.csv, as `BenchSource sample` writes it: the system's columns,
 // then these for each watched process, prefixed with its name.
-const PROCESS_COLUMNS = ['CpuSec', 'WorkingMiB', 'PrivateMiB', 'Gpu3dPct', 'GpuEncodePct', 'GpuCopyPct'];
+// GpuDedicatedMiB (the process's own video memory) is absent from samples
+// taken before the 0.5.2 comparison with NVIDIA.
+const PROCESS_COLUMNS = ['CpuSec', 'WorkingMiB', 'PrivateMiB', 'Gpu3dPct', 'GpuEncodePct', 'GpuCopyPct', 'GpuDedicatedMiB'];
 const sampleHeader = (...names) => ['utcMs', 'systemCpuPct', 'availableMiB', ...names.flatMap(name => PROCESS_COLUMNS.map(column => name + column))].join(',');
 
 function readCsv(file) {
@@ -315,6 +317,40 @@ function sourceRate(player, from, to) {
         sourceMaxMs: round(sorted[0], 3),
         sourceLateFrames: intervals.filter(interval => interval > typical * 1.5).length,
     };
+}
+
+// Every process's CPU between two moments (ms since 1970), from
+// processes.csv (`BenchSource sample --processes`): cores by process name,
+// the processes of one name added together, largest first. Interrupt and
+// DPC time are "(interrupts)" and "(DPCs)". The file's readings are 2 s
+// apart, so the first and last in the window are used. A process that
+// started in the window counts from zero; one that exited in it is left
+// out. Null when the file is missing or has under two readings in the window.
+function processCores(file, from, to) {
+    if (!fs.existsSync(file)) return null;
+    const readings = new Map();
+    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/).slice(1)) {
+        const cells = line.split(',');
+        if (cells.length < 4) continue;
+        const utcMs = Number(cells[0]);
+        const seconds = Number(cells[2]);
+        if (!(utcMs >= from && utcMs <= to) || !Number.isFinite(seconds)) continue;
+        if (!readings.has(utcMs)) readings.set(utcMs, new Map());
+        // The name is last, and may hold a comma.
+        readings.get(utcMs).set(`${cells[1]}:${cells.slice(3).join(',')}`, seconds);
+    }
+    const times = [...readings.keys()].sort((a, b) => a - b);
+    if (times.length < 2) return null;
+    const first = readings.get(times[0]);
+    const last = readings.get(times[times.length - 1]);
+    const elapsed = (times[times.length - 1] - times[0]) / 1000;
+    const cores = {};
+    for (const [key, seconds] of last) {
+        const name = key.slice(key.indexOf(':') + 1);
+        cores[name] = (cores[name] || 0) + (seconds - (first.get(key) || 0)) / elapsed;
+    }
+    const used = Object.entries(cores).map(([name, value]) => [name, round(value, 4)]).filter(([, value]) => value >= 0.0005);
+    return Object.fromEntries(used.sort((a, b) => b[1] - a[1]));
 }
 
 // The nvidia-smi columns every GPU reading in the measured window needs.
@@ -369,6 +405,10 @@ function cost(runDir, player, recorderName) {
     // The desktop compositor, sampled in every run.
     put('dwmCpuCores', cores('dwm'));
     put('dwmGpu3dPct', meanOf('dwm', 'Gpu3dPct'));
+    put('dwmGpuDedicatedMiB', meanOf('dwm', 'GpuDedicatedMiB', 0));
+    // Every process's CPU, by name: not a metric, but what names the
+    // process behind added system CPU (analyze.cjs, `processesOverOff`).
+    put('processCores', processCores(`${runDir}/processes.csv`, player.utcMs(begin.time), player.utcMs(end.time)));
     // The recorder's columns: see PROCESS_COLUMNS.
     if (recorderName) {
         put('recorderCpuCores', cores(recorderName));
@@ -377,6 +417,7 @@ function cost(runDir, player, recorderName) {
         put('recorderGpu3dPct', meanOf(recorderName, 'Gpu3dPct'));
         put('recorderGpuEncodePct', meanOf(recorderName, 'GpuEncodePct'));
         put('recorderGpuCopyPct', meanOf(recorderName, 'GpuCopyPct'));
+        put('recorderGpuDedicatedMiB', meanOf(recorderName, 'GpuDedicatedMiB', 0));
     }
     return result;
 }
@@ -408,4 +449,4 @@ function sourceHealth(player, expectedFps, inFront = null) {
     return { problems, undelivered, missedSeconds, seconds: seconds.length };
 }
 
-module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, sourceRate, sourceHealth, readCsv, sampleHeader, CLICK_RATE, CLICK_SAMPLES };
+module.exports = { smoothness, bitrate, sync, findClicks, clickTemplate, recordingBounds, replayBounds, cost, processCores, sourceRate, sourceHealth, readCsv, sampleHeader, CLICK_RATE, CLICK_SAMPLES };
