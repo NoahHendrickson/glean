@@ -379,9 +379,9 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.equal(analyze.processesOverOff(off, { details: { cost: {} } }), null, 'a run from before processes.csv');
     const page = compare.markdown({
         label: 'x', target: { kind: 'reverie' }, profile: { codec: 'av1', fps: FPS, bitrateMbps: 150, replaySeconds: 20 },
-        env: { display: {} }, metrics: cleanMetrics, scenarios: { selftest: { processesOverOff: added } },
+        env: { display: {} }, metrics: cleanMetrics, scenarios: { selftest: { processesOverOff: { ...added, 360: -0.006 } } },
     }, compare.judge(cleanMetrics, null), null);
-    assert.match(page, /over recording off, in cores \(moves of 0.005 or more\): dwm \+0.03, .*odd,name \+0.02.*, audiodg -0.01\n/);
+    assert.match(page, /over recording off, in cores \(moves of 0.005 or more\): dwm \+0.03, .*odd,name \+0.02.*, 360 -0.006, audiodg -0.01\n/);
     const jitter = offset => Object.fromEntries(Object.entries(cleanMetrics).map(([key, value]) => [key, key.endsWith('quality.vmaf') ? value + offset : value]));
     const baseline = { metrics: compare.statistics([jitter(-0.1), jitter(0), jitter(0.1)]) };
     const same = compare.judge(cleanMetrics, baseline);
