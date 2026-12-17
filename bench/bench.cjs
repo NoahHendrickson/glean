@@ -174,6 +174,9 @@ async function commandRun(options) {
         log('this run uses its own settings, so it is measured and not compared with the baseline');
         options.noCompare = true;
     }
+    // Before anything else: the wait is 3 minutes, and by its end the PC may
+    // be in use again, or the recorder's exe replaced.
+    await run.settleOverlay(log);
     const ctx = begin(live);
     const dir = resultsDir(live.label);
     log(`measuring ${ctx.target.path || 'no recorder'}; results in ${dir}`);

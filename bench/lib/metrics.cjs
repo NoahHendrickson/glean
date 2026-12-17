@@ -117,6 +117,13 @@ const METRICS = {
     'cost.dwmCpuCoresOverOff': { unit: 'cores', better: 'lower', floor: 0.02, optional: true, label: 'Compositor (dwm) CPU over recording off' },
     'cost.dwmGpu3dPct': { unit: '%', better: null, optional: true, label: 'Compositor (dwm) GPU 3D engine' },
     'cost.dwmGpu3dPctOverOff': { unit: 'pp', better: 'lower', floor: 1.0, optional: true, label: 'Compositor (dwm) GPU 3D engine over recording off' },
+    // Added after the overhead investigation of 16 December 2026. The card's
+    // total moves with every other program; these are each process's own,
+    // from Windows' per-process counter. dwm's includes the capture buffers
+    // it shares with the recorder, which the recorder's counts as well.
+    'cost.recorderGpuDedicatedMiB': { unit: 'MiB', better: 'lower', floor: 32, optional: true, label: 'Recorder video memory (its own)' },
+    'cost.dwmGpuDedicatedMiB': { unit: 'MiB', better: null, optional: true, label: 'Compositor (dwm) video memory' },
+    'cost.dwmGpuDedicatedMiBOverOff': { unit: 'MiB', better: null, optional: true, label: 'Compositor (dwm) video memory over recording off' },
     'cost.systemCpuPctOverOff': { unit: 'pp', better: 'lower', floor: 1.0, label: 'System CPU over recording off' },
     'cost.sourceFps': { unit: 'fps', better: 'higher', floor: 1.0, label: 'Workload FPS' },
     'cost.sourceLow1Fps': { unit: 'fps', better: 'higher', floor: 2.0, label: 'Workload 1% low' },
@@ -139,10 +146,13 @@ const METRICS = {
     'off.availableMiB': { unit: 'MiB', better: null, optional: true, label: 'Recording off: RAM available to programs' },
     'off.dwmCpuCores': { unit: 'cores', better: null, optional: true, label: 'Recording off: compositor (dwm) CPU' },
     'off.dwmGpu3dPct': { unit: '%', better: null, optional: true, label: 'Recording off: compositor (dwm) GPU 3D engine' },
+    'off.dwmGpuDedicatedMiB': { unit: 'MiB', better: null, optional: true, label: 'Recording off: compositor (dwm) video memory' },
 
     // The recorder's own account, from its log. Reverie logs its counters once
-    // a minute, so a pass, which is shorter, has only the last two: a
-    // pipeline restart is an error in the log and a lost capture a warning.
+    // a minute, so a pass, which is shorter, has none of them, only
+    // logErrors and logWarnings (a pipeline restart is an error in the log and
+    // a lost capture a warning) and the saved replay's thrownPerSecond and
+    // twoBuffersPct.
     'health.pipelineRestarts': { unit: '', better: 'lower', floor: 0, gate: { max: 0 }, label: 'Video pipeline restarts' },
     'health.encoderStarts': { unit: '', better: null, label: 'Encoder starts' },
     'health.skips': { unit: '', better: 'lower', floor: 0, label: 'Tick skips' },
@@ -150,6 +160,11 @@ const METRICS = {
     'health.audioLost': { unit: '', better: 'lower', floor: 0, gate: { max: 0 }, label: 'Audio captures lost' },
     'health.logErrors': { unit: '', better: 'lower', floor: 0, gate: { max: 0 }, label: 'Errors in the log' },
     'health.logWarnings': { unit: '', better: 'lower', floor: 0, label: 'Warnings in the log' },
+    // How long Reverie had two capture buffers free in the saved replay
+    // (analyze.cjs, `buffers`). Not judged: it is how the pass went, and it
+    // explains moves in GPU use, power and the compositor's cost.
+    'health.thrownPerSecond': { unit: '/s', better: null, optional: true, label: 'Frames thrown away a second in the saved replay' },
+    'health.twoBuffersPct': { unit: '%', better: null, optional: true, label: 'Share of the saved replay with two capture buffers free (estimate)' },
 };
 
 // These scores are absent from older runs. Matched scores apply only

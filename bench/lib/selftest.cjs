@@ -27,8 +27,12 @@ const measure = require('./measure.cjs');
 const nvidia = require('./nvidia.cjs');
 const source = require('./source.cjs');
 const { run, write, threads } = require('./tools.cjs');
+const runner = require('./run.cjs');
 
 const FPS = 120;
+// Reverie 0.5.2's account of a saved replay on the owner's PC, 16 December
+// 2026: 765 frames thrown away over 21 seconds.
+const HELD_LINE = 'held frames in the saved clip (20.9 s): 2520 ticks with busy picture, 0 holds (0 held frames); 0 holds while the video loop itself was late (a tick ran a frame late, or read late and took the next tick\'s frame) and 0 with an unclear cause (a tick read late and took the next tick\'s frame, but its own was never captured), both not counted below; of the other holds, the frame each missed was composed 0 before the held tick last read the pool (delivered late), 0 0-1 ms after that read, 0 1-2 ms after, 0 2-4 ms after, 0 over 4 ms after; time between the frames either side of the hold: 0 under 1.5 frame intervals (frames kept coming, one just missed its tick), 0 1.5 or more (no frame captured in between: the screen did not update, or capture did not deliver one); 0 holds next to a thrown-away frame (routine when the monitor is faster than the recording); 765 frames thrown away (a newer one was in the pool); 0 ticks found no frame and waited for one (until about half a frame interval after the tick), 0 of them got it; age of the frame a busy tick took: 10% under 1.0 ms, half under 5.5 ms, 90% under 6.0 ms; 90 frames stamped after the tick that took them (clocks disagree?); busy ticks, frames thrown away, waits and ages are counted over the 21 whole seconds it touches; the saved file ends with its audio, so holds in the last part of this span (usually about 250 ms, at most 1 s) may fall after the file\'s end';
 const SOURCE_HZ = 240;
 
 // The click track as a clip hears it: clip time t is source time
@@ -95,19 +99,44 @@ function fakeRun(dir, { seconds, events, clips, mode = 'reverie', expect = clips
     }));
     const gpu = [nvidia.HEADER];
     const system = [measure.sampleHeader('reverie', 'dwm')];
-    // Recording takes 300 MiB of video memory, 200 MiB of RAM, 0.03 cores
-    // of the compositor's CPU and 1.5 points of its 3D engine over
-    // recording off.
+    // Recording takes 300 MiB of video memory (the recorder 320 of its own,
+    // the compositor 150 more), 200 MiB of RAM, 0.03 cores of the
+    // compositor's CPU and 1.5 points of its 3D engine over recording off.
     const off = mode === 'off';
     for (let ms = 0; ms <= seconds * 1000; ms += 250) {
         gpu.push([startUtcMs + ms, 40, off ? 0 : 20, off ? 0 : 1, 120, off ? 3000 : 3300, 150, 50, 2700].join(','));
-        system.push([startUtcMs + ms, 5, off ? 20000 : 19800, (ms / 1000) * 0.1, 200, 150, 4, 20, 0, (ms / 1000) * (off ? 0.05 : 0.08), 120, 400, off ? 2 : 3.5, 0, 0].join(','));
+        system.push([startUtcMs + ms, 5, off ? 20000 : 19800, (ms / 1000) * 0.1, 200, 150, 4, 20, 0, 320,
+            (ms / 1000) * (off ? 0.05 : 0.08), 120, 400, off ? 2 : 3.5, 0, 0, off ? 500 : 650].join(','));
     }
     fs.writeFileSync(path.join(dir, 'nvidia.csv'), gpu.join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'samples.csv'), system.join('\n') + '\n');
+    // Every process's CPU, read every 250 ms. Over the cost window (readings
+    // at 0.25 to 1.75 s), recording adds 0.03 cores in the compositor, 0.02
+    // of interrupts, 0.01 of DPCs, 0.02 in a process with a comma in its name
+    // and 0.01 in one called "constructor", and takes 0.01 from the audio
+    // engine. A worker that used 0.04 cores exits just after 1 s: 0.02 over the
+    // window. svchost's pid 22 is given to a new svchost at 1 s, which starts
+    // from zero: svchost moves by under 0.005, so it isn't listed.
+    const processes = ['utcMs,pid,started,cpuSec,name'];
+    for (let ms = 0; ms <= seconds * 1000; ms += 250) {
+        const t = ms / 1000;
+        const rows = [[10, 1, t * (off ? 0.05 : 0.08), 'dwm'], [20, 2, t * 0.5, 'BenchSource'], [21, 3, 3 + t * 0.01, 'svchost'],
+            [23, 4, t * (off ? 0.03 : 0.02), 'audiodg'], [-1, 0, 100 + t * (off ? 0.1 : 0.12), '(interrupts)'],
+            [-1, 0, 50 + t * (off ? 0.02 : 0.03), '(DPCs)']];
+        if (off || t < 1) rows.push([22, 5, t * 0.01, 'svchost']);
+        else rows.push([22, 6, (t - 1) * 0.01, 'svchost']);
+        if (!off) rows.push([30, 7, t * 0.02, 'odd,name'], [31, 8, t * 0.01, 'constructor']);
+        if (!off && t <= 1) rows.push([40, 9, 5 + t * 0.04, 'worker']);
+        // Busy until the window, then idle, and missing from the window's
+        // first reading in the recording run: nothing in the window.
+        if (off || ms !== 250) rows.push([50, 10, 360 + Math.min(t, 0.25), 'idle']);
+        processes.push(...rows.map(([pid, started, cpu, name]) => `${startUtcMs + ms},${pid},${started},${cpu.toFixed(4)},${name}`));
+    }
+    fs.writeFileSync(path.join(dir, 'processes.csv'), processes.join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'reverie.log'), [
         '2026-01-01 00:00:00 INFO  Reverie 9.9.9 starting',
         '2026-01-01 00:00:01 INFO  starting encoder 2560x1440 @ 120 fps, 150 Mbps, AV1',
+        `2026-01-01 00:00:30 INFO  ${HELD_LINE}`,
         '2026-01-01 00:01:00 INFO  health: video 7200 ticks (7200 new frames, 0 repeats, 0 late, 0 skips), 1 encoder starts, 0 pipeline restarts; audio 0 late buffers, 3 drift fixes, 0 captures lost; buffer on the SSD (1 MB file)',
     ].join('\n') + '\n');
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({
@@ -158,6 +187,20 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     const refused = "2026-01-01 00:00:01 ERROR settings: C:\\x\\reverie.toml doesn't load (unknown field `quality`); moving it to C:\\x\\reverie.toml.bad and using the defaults";
     assert.ok(reverielog.parse(refused + '\n').rejected, 'a settings file Reverie set aside must be noticed');
     assert.ok(reverielog.parse(`${stamp}not starting: glean is running\n`).failed, 'a Reverie that would not start next to glean must be noticed');
+    assert.deepEqual(reverielog.parse(`${stamp}${HELD_LINE}\n`).held, { clipSeconds: 20.9, thrown: 765, seconds: 21 }, 'frames thrown away in a saved replay');
+    const noBusy = `${stamp}held frames in the saved clip (20.9 s): no busy picture\n`;
+    assert.equal(reverielog.parse(noBusy).held, null, 'a replay with no busy picture');
+    assert.equal(reverielog.parse(`${stamp}${HELD_LINE}\n${noBusy}`).held, null, 'only the newest replay counts');
+    const incomplete = HELD_LINE.replace('; age of', '; INCOMPLETE: 3 ticks were not counted; age of');
+    assert.equal(reverielog.parse(`${stamp}${incomplete}\n`).held, null, 'incomplete counts');
+    // The two-buffer share needs a one-buffer mode (0.5.1 on) and is capped by
+    // one thrown away a tick: at 60 fps of a 240 fps source, 60 a second.
+    const held = { clipSeconds: 20, thrown: 640, seconds: 20 };
+    const scene240 = { expectFps: 240 };
+    assert.deepEqual(analyze.buffers({ held, version: '0.5.2', encoder: { fps: 120 } }, scene240), { thrownPerSecond: 32, twoBuffersPct: 24 });
+    assert.deepEqual(analyze.buffers({ held, version: '0.5.0', encoder: { fps: 120 } }, scene240), { thrownPerSecond: 32 }, 'no share before 0.5.1');
+    assert.equal(analyze.buffers({ held, version: '0.5.2', encoder: { fps: 60 } }, scene240).twoBuffersPct, 50, 'one thrown away a tick at most');
+    assert.deepEqual(analyze.buffers({ held, version: '0.5.2', encoder: { fps: 120 } }, { expectFps: 120 }), { thrownPerSecond: 32 }, 'a source no faster than the recording');
 
     // 2. The source builds with the compiler Windows ships, and draws the
     // same marker bits the analysis expects (the two are written twice,
@@ -308,6 +351,37 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     near(cleanMetrics['selftest.cost.availableMiBDropOverOff'], 200, 0.5, 'RAM taken from programs');
     near(cleanMetrics['selftest.cost.dwmCpuCoresOverOff'], 0.03, 0.001, 'compositor CPU over off');
     near(cleanMetrics['selftest.cost.dwmGpu3dPctOverOff'], 1.5, 0.01, 'compositor 3D engine over off');
+    // Each process's own video memory, the compositor's over off, and how
+    // long two capture buffers were free: 765 / 21 = 36.4 thrown away a
+    // second, (36.4 - 4) / (240 - 120 - 4) = 28%.
+    assert.equal(cleanMetrics['selftest.cost.recorderGpuDedicatedMiB'], 320, 'recorder video memory');
+    assert.equal(cleanMetrics['selftest.cost.dwmGpuDedicatedMiBOverOff'], 150, 'compositor video memory over off');
+    assert.equal(cleanMetrics['selftest.health.thrownPerSecond'], 36.4, 'frames thrown away a second');
+    assert.equal(cleanMetrics['selftest.health.twoBuffersPct'], 28, 'share with two buffers free');
+    // Every process's CPU over off, by name.
+    const added = analyze.processesOverOff(off, runs.clean);
+    assert.deepEqual(added, { dwm: 0.03, '(interrupts)': 0.02, 'odd,name': 0.02, worker: 0.02, constructor: 0.01, '(DPCs)': 0.01, audiodg: -0.01 },
+        'CPU each process added');
+    // Too few readings in the window to stand for it: none listed.
+    const start = 1800000000000; // fakeRun's startUtcMs
+    const processFile = path.join(workDir, 'clean', 'processes.csv');
+    assert.ok(measure.processCores(processFile, start + 200, start + 1800), 'the whole window');
+    assert.equal(measure.processCores(processFile, start + 200, start + 600), null, 'two readings 0.25 s apart for a 0.4 s window');
+    // Readings every 2 s that stop 6 s before the end of a 20 s window: they
+    // cover 70% of it, but leave a gap.
+    const stopped = path.join(workDir, 'stopped-processes.csv');
+    fs.writeFileSync(stopped, ['utcMs,pid,started,cpuSec,name', ...[0, 2, 4, 6, 8, 10, 12, 14].map(t => `${start + t * 1000},10,1,${t * 0.1},dwm`)].join('\n'));
+    assert.ok(measure.processCores(stopped, start, start + 18000), 'a window the readings cover');
+    assert.equal(measure.processCores(stopped, start, start + 20000), null, 'a gap at the end of the window');
+    // The cut at 0.005 cores holds to the moves themselves.
+    const cores = list => ({ details: { cost: { processCores: list } } });
+    assert.deepEqual(analyze.processesOverOff(cores({ a: 0.0004, b: 0.01 }), cores({ a: 0.0052, b: 0.015 })), { b: 0.005 }, 'the 0.005 cut');
+    assert.equal(analyze.processesOverOff(off, { details: { cost: {} } }), null, 'a run from before processes.csv');
+    const page = compare.markdown({
+        label: 'x', target: { kind: 'reverie' }, profile: { codec: 'av1', fps: FPS, bitrateMbps: 150, replaySeconds: 20 },
+        env: { display: {} }, metrics: cleanMetrics, scenarios: { selftest: { processesOverOff: { ...added, 360: -0.006 } } },
+    }, compare.judge(cleanMetrics, null), null);
+    assert.match(page, /over recording off, in cores \(moves of 0.005 or more\): dwm \+0.03, .*odd,name \+0.02.*, 360 -0.006, audiodg -0.01\n/);
     const jitter = offset => Object.fromEntries(Object.entries(cleanMetrics).map(([key, value]) => [key, key.endsWith('quality.vmaf') ? value + offset : value]));
     const baseline = { metrics: compare.statistics([jitter(-0.1), jitter(0), jitter(0.1)]) };
     const same = compare.judge(cleanMetrics, baseline);
@@ -375,6 +449,26 @@ async function selftest({ workDir, cacheDir, withPipeline, keep }) {
     assert.equal(compare.judge(withoutProcess, { metrics: compare.statistics([withProcess]) }, 'nvidia').verdict, 'pass');
     assert.equal(compare.judge(withoutProcess, { metrics: compare.statistics([withProcess]) }, 'reverie').verdict, 'fail');
     log('process readings with holes are kept apart, a short sampler is caught');
+
+    // 7c. A pass that finds NVIDIA's overlay switched since the last pass
+    // waits; one that finds it as it was, or can't ask, doesn't.
+    const overlayFile = path.join(workDir, 'overlay', '.nvidia-overlay.json');
+    const said = [];
+    const settle = on => runner.settleOverlay(message => said.push(message), overlayFile, 0, async () => on);
+    assert.equal(await settle(true), false);
+    assert.equal(await settle(true), false);
+    assert.equal(said.length, 0, 'no wait with no state kept, or the same state');
+    assert.equal(await settle(false), true, 'a wait');
+    assert.match(said.join(' '), /switched off since the last pass; waiting 0 s/);
+    // Switched back during the wait: another wait, and the new state kept.
+    const answers = [true, false, false];
+    said.length = 0;
+    await runner.settleOverlay(message => said.push(message), overlayFile, 0, async () => answers.shift());
+    assert.match(said.join(' '), /switched on since the last pass.*switched off during the wait/);
+    assert.equal(JSON.parse(fs.readFileSync(overlayFile, 'utf8')).on, false, 'the state after the waits');
+    await settle(null);
+    assert.equal(JSON.parse(fs.readFileSync(overlayFile, 'utf8')).on, false, 'a state that could not be read is not kept');
+    log("a pass after NVIDIA's overlay was switched waits");
 
     // 8. Reverie's replay ring and MP4 writers, fed the clean stream.
     if (withPipeline) {

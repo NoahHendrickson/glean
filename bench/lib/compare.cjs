@@ -252,6 +252,13 @@ function markdown(result, verdict, baseline) {
         lines.push('');
         const bitrate = bitrateOf(result, scenario);
         if (bitrate) lines.push(`Bit rate of the replay, second by second, in Mbps (e easy, h hard, m both): ${bySecond(bitrate)}`, '');
+        const added = result.scenarios && result.scenarios[scenario] && result.scenarios[scenario].processesOverOff;
+        if (added && Object.keys(added).length) {
+            // Sorted here: an object lists names made of digits first.
+            const moves = Object.entries(added).sort((x, y) => y[1] - x[1])
+                .map(([name, value]) => `${name} ${value > 0 ? '+' : ''}${value}`);
+            lines.push(`CPU each process used over recording off, in cores (moves of 0.005 or more): ${moves.join(', ')}`, '');
+        }
     }
     return lines.join('\n');
 }

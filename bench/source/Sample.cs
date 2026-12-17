@@ -39,6 +39,10 @@ static partial class Program
         public HashSet<string> ReadFailedTypes = new HashSet<string>();
         public PerformanceCounter Cpu;
         public bool Gone;
+        // Video memory: see SampleMore.cs.
+        public List<PerformanceCounter> Memory = new List<PerformanceCounter>();
+        public List<string> MemoryInstances = new List<string>();
+        public bool MemoryFailing;
     }
 
     // Seconds of CPU the process has used, or "" if it can't be read.
@@ -132,6 +136,7 @@ static partial class Program
         if (outFile == null) throw new BenchError("sample needs --out");
         List<Watched> watched = new List<Watched>();
         string[] firstListing = options.ContainsKey("pid") ? EngineInstanceNames() : null;
+        string[] firstMemory = options.ContainsKey("pid") ? MemoryInstanceNames() : null;
         if (options.ContainsKey("pid"))
         {
             foreach (string spec in options["pid"])
@@ -145,7 +150,7 @@ static partial class Program
                 // system's columns and the other processes are still sampled.
                 try { w.Process = Process.GetProcessById(w.Pid); }
                 catch (ArgumentException) { w.Gone = true; Console.Error.WriteLine("sample: process " + w.Pid + " (" + w.Name + ") has exited; its columns are left empty"); }
-                if (!w.Gone) FindEngines(w, firstListing);
+                if (!w.Gone) { FindEngines(w, firstListing); FindMemory(w, firstMemory); }
                 watched.Add(w);
             }
         }
@@ -154,8 +159,11 @@ static partial class Program
             StringBuilder header = new StringBuilder("utcMs,systemCpuPct,availableMiB");
             foreach (Watched w in watched)
                 header.Append(',').Append(w.Name).Append("CpuSec,").Append(w.Name).Append("WorkingMiB,").Append(w.Name).Append("PrivateMiB,")
-                    .Append(w.Name).Append("Gpu3dPct,").Append(w.Name).Append("GpuEncodePct,").Append(w.Name).Append("GpuCopyPct");
+                    .Append(w.Name).Append("Gpu3dPct,").Append(w.Name).Append("GpuEncodePct,").Append(w.Name).Append("GpuCopyPct,")
+                    .Append(w.Name).Append("GpuDedicatedMiB");
             file.WriteLine(header);
+            string processesFile = Text(options, "processes", null);
+            if (processesFile != null) StartProcessSampling(processesFile);
             Native.FILETIME idle, kernel, user;
             Native.GetSystemTimes(out idle, out kernel, out user);
             long lastIdle = FileTime(idle), lastTotal = FileTime(kernel) + FileTime(user);
@@ -179,16 +187,18 @@ static partial class Program
                 // Engines appear once a process first uses them, and may be
                 // replaced: one listing every 5 readings serves every process.
                 string[] listing = tick % 5 == 1 && watched.Count > 0 ? EngineInstanceNames() : null;
+                string[] memoryListing = tick % 5 == 1 && watched.Count > 0 ? MemoryInstanceNames() : null;
                 foreach (Watched w in watched)
                 {
                     // A process that has exited leaves its cells empty; the
                     // system's columns and the other processes go on.
-                    if (w.Gone || Exited(w)) { w.Gone = true; row.Append(",,,,,,"); continue; }
+                    if (w.Gone || Exited(w)) { w.Gone = true; row.Append(",,,,,,,"); continue; }
                     w.Process.Refresh();
                     w.FreshTypes.Clear();
                     w.FreshTypes.UnionWith(w.ReadFailedTypes);
                     w.ReadFailedTypes.Clear();
                     FindEngines(w, listing);
+                    FindMemory(w, memoryListing);
                     // An engine type whose counter could not be read is left
                     // empty, not written as zero.
                     double threeD = 0, encode = 0, copyEngine = 0;
@@ -219,7 +229,8 @@ static partial class Program
                         .Append(',').Append(Mebibytes(() => p.PrivateMemorySize64))
                         .Append(',').Append(none || threeDFailed ? "" : threeD.ToString("F2", Inv))
                         .Append(',').Append(none || encodeFailed ? "" : encode.ToString("F2", Inv))
-                        .Append(',').Append(none || copyFailed ? "" : copyEngine.ToString("F2", Inv));
+                        .Append(',').Append(none || copyFailed ? "" : copyEngine.ToString("F2", Inv))
+                        .Append(',').Append(DedicatedMiB(w));
                 }
                 file.WriteLine(row);
                 file.Flush();

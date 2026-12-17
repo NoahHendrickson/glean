@@ -8,7 +8,7 @@
 // this folder into one program:
 //
 //   BenchSource play     show the scene, log every present, post Reverie's tray commands on schedule  (Play.cs)
-//   BenchSource sample   log CPU, RAM and per-process GPU engine use                                (Sample.cs)
+//   BenchSource sample   log CPU, RAM and per-process GPU engine use and video memory (Sample.cs, SampleMore.cs)
 //   BenchSource tray     post one command to a running Reverie's tray window
 //   BenchSource info     print the display mode and what else holds the desktop
 //   BenchSource markers  print one frame's marker bits, for the self-test                           (Markers.cs)
