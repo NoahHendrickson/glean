@@ -85,17 +85,21 @@ pub struct Places {
 }
 
 impl Places {
-    pub fn real() -> Result<Self> {
+    /// The account's own. If Windows can't say where a folder is, its
+    /// usual place under `%LOCALAPPDATA%` or `%APPDATA%` is used.
+    pub fn real() -> Self {
         let programs = known_folder(&FOLDERID_UserProgramFiles, KF_FLAG_CREATE)
             .unwrap_or_else(|_| PathBuf::from(expand("%LOCALAPPDATA%")).join("Programs"));
-        Ok(Self {
+        let start_menu = known_folder(&FOLDERID_Programs, KF_FLAG_DEFAULT)
+            .unwrap_or_else(|_| PathBuf::from(expand("%APPDATA%")).join(r"Microsoft\Windows\Start Menu\Programs"));
+        Self {
             state_key: STATE_KEY.into(),
             uninstall_key: UNINSTALL_KEY.into(),
             run_key: RUN_KEY.into(),
             run_value: tray::RUN_VALUE.into(),
             install_exe: programs.join("Reverie").join("reverie.exe"),
-            start_menu: known_folder(&FOLDERID_Programs, KF_FLAG_DEFAULT).context("finding the Start menu")?.join(SHORTCUT_NAME),
-        })
+            start_menu: start_menu.join(SHORTCUT_NAME),
+        }
     }
 }
 
@@ -331,35 +335,34 @@ pub struct Setup {
     pub start: Start,
 }
 
-/// Looks at where this copy is and what's recorded, and decides. None if
-/// setup doesn't apply to this copy: one running under redirected settings
-/// folders (the benchmark does that, to keep its runs apart from the
-/// owner's Reverie) or a build in cargo's `target` folder.
+/// Looks at where this copy is and what's recorded, and decides. Call
+/// holding the single-instance lock, so no other copy is deciding or
+/// installing at the same time. None if setup doesn't apply (`exempt`).
 pub fn prepare(dirs: &Dirs, start: Start) -> Option<Setup> {
-    let me = match std::env::current_exe() {
-        Ok(p) => full_path(&p),
-        Err(e) => {
-            log::warn!("setup: skipped: can't find this exe: {e}");
-            return None;
-        }
-    };
-    if let Some(why) = redirected() {
-        log::info!("setup: skipped: {why}");
-        return None;
-    }
-    if is_cargo_build(&me) {
-        log::info!("setup: skipped: {} is a cargo build", me.display());
-        return None;
-    }
-    let places = match Places::real() {
-        Ok(p) => p,
-        Err(e) => {
-            log::error!("setup: skipped: {e:#}");
+    let me = match this_exe() {
+        Ok(me) => me,
+        Err(why) => {
+            log::info!("setup: skipped: {why}");
             return None;
         }
     };
     let glean = PathBuf::from(expand("%APPDATA%")).join("glean").join("glean.toml");
-    Some(decide(places, me, dirs.config_file.exists(), glean.exists(), start))
+    Some(decide(Places::real(), me, dirs.config_file.exists(), glean.exists(), start))
+}
+
+/// This process's exe, as a full path, or why setup leaves it alone: it
+/// runs under redirected settings folders (the benchmark does that, to keep
+/// its runs apart from the owner's Reverie) or is a build in cargo's
+/// `target` folder. Neither installs, settles or removes anything.
+fn this_exe() -> std::result::Result<PathBuf, String> {
+    let me = full_path(&std::env::current_exe().map_err(|e| format!("can't find this exe: {e}"))?);
+    if let Some(why) = redirected() {
+        return Err(why);
+    }
+    if is_cargo_build(&me) {
+        return Err(format!("{} is a cargo build", me.display()));
+    }
+    Ok(me)
 }
 
 /// `prepare` with the facts gathered.
@@ -373,6 +376,7 @@ fn decide(places: Places, me: PathBuf, has_settings: bool, glean_settings: bool,
         home: home.as_deref(),
         run_entry: run.as_deref(),
         install_exe: &install_exe,
+        installed: install_exe.is_file(),
         has_settings,
         glean_settings,
         start,
@@ -638,12 +642,28 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) -> bool {
 /// keeps clips and settings.
 pub fn uninstall() -> Result<()> {
     log::info!("uninstall: asked");
+    let me = match this_exe() {
+        Ok(me) => me,
+        Err(why) => {
+            log::info!("uninstall: refused: {why}");
+            message(&format!("This copy of Reverie doesn't remove anything: {why}."), MB_OK | MB_ICONWARNING);
+            return Ok(());
+        }
+    };
+    let places = Places::real();
+    if let Err(home) = removable(&places, &me) {
+        log::info!("uninstall: refused: {} isn't the installed copy, {}", me.display(), home.display());
+        message(
+            &format!("This isn't the Reverie that is installed: that one is in {}.\n\nTo remove Reverie, use Settings > Apps > Installed apps.", home.parent().unwrap_or(&home).display()),
+            MB_OK | MB_ICONWARNING,
+        );
+        return Ok(());
+    }
     let asked = "Remove Reverie from this PC?\n\nThis removes Reverie, its Start menu entry and its Start with Windows entry. Your clips and settings are kept.";
     if !message(asked, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) {
         log::info!("uninstall: cancelled");
         return Ok(());
     }
-    let places = Places::real()?;
     // A running Reverie is asked to exit, and given time to save a
     // recording.
     let _instance = match tray::single_instance(Duration::ZERO)? {
@@ -660,8 +680,8 @@ pub fn uninstall() -> Result<()> {
             }
         }
     };
-    let me = full_path(&std::env::current_exe()?);
-    let problems = remove(&places, &me);
+    let aside = std::env::temp_dir().join(format!("reverie-removed-{}.exe", std::process::id()));
+    let problems = remove(&places, &me, &aside);
     if problems.is_empty() {
         log::info!("uninstall: done");
         message(
@@ -675,14 +695,26 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
-/// Removes what setup added and the home's files; returns what couldn't
-/// be removed. Call holding the single-instance lock, with COM free to
-/// initialize on this thread.
-pub fn remove(places: &Places, me: &Path) -> Vec<String> {
+/// Whether `--uninstall` from `me` may remove Reverie: only the home may,
+/// or any copy if no home is recorded or its file is gone. Otherwise the
+/// home's exe, so the user is sent to the entry in Installed apps, which
+/// runs the home.
+fn removable(places: &Places, me: &Path) -> std::result::Result<(), PathBuf> {
+    match read_record(places).map(|r| full_path(&r)) {
+        Some(home) if home.is_file() && !same_path(&home, me) => Err(home),
+        _ => Ok(()),
+    }
+}
+
+/// Removes what setup added, and `me` (the home) with what the updater
+/// may have left beside it; returns what couldn't be removed. Entries that
+/// open another exe are left alone. `me` is running, so it is moved to
+/// `aside`. Call holding the single-instance lock, after `removable`, with
+/// COM free to initialize on this thread.
+pub fn remove(places: &Places, me: &Path, aside: &Path) -> Vec<String> {
     let _com = Com::init();
     let mut problems = Vec::new();
-    let home = read_record(places).map_or_else(|| me.to_path_buf(), |r| full_path(&r));
-    let ours = |p: &Path| same_path(p, &home) || same_path(p, me);
+    let ours = |p: &Path| same_path(p, me);
 
     if run_entry(places).is_some_and(|p| ours(&full_path(&p))) {
         match Key::open(&places.run_key).and_then(|k| k.map_or(Ok(()), |k| k.delete_value(&places.run_value))) {
@@ -702,30 +734,28 @@ pub fn remove(places: &Places, me: &Path) -> Vec<String> {
             problems.push(format!("{e:#}"));
         }
     }
-    problems.extend(remove_files(&home, me));
+    problems.extend(remove_files(me, aside));
     problems
 }
 
-/// Deletes the home's exe and what the updater may have left beside it,
-/// then its folder if that's empty. The running exe can't be deleted, but
-/// can be moved: it goes to the temp folder, which Windows clears.
-fn remove_files(home: &Path, me: &Path) -> Vec<String> {
+/// Moves the running exe out of its folder, deletes what the updater may
+/// have left beside it, then the folder if that's empty. A running exe
+/// can't be deleted, but can be moved: `aside` is in the temp folder,
+/// which Windows clears.
+fn remove_files(me: &Path, aside: &Path) -> Vec<String> {
     let mut problems = Vec::new();
-    let Some(dir) = home.parent() else { return problems };
-    let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(dir) = me.parent() else { return problems };
+    let name = me.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     for leftover in [dir.join(format!("{name}.new")), dir.join(format!("{name}.old"))] {
         let _ = fs::remove_file(leftover);
     }
-    if home.exists() {
-        let gone = if same_path(home, me) {
-            let aside = std::env::temp_dir().join(format!("reverie-removed-{}.exe", std::process::id()));
-            retry(|| fs::rename(home, &aside)).inspect(|()| log::info!("uninstall: moved {} to {}", home.display(), aside.display()))
-        } else {
-            retry(|| fs::remove_file(home)).inspect(|()| log::info!("uninstall: deleted {}", home.display()))
-        };
-        if let Err(e) = gone {
-            problems.push(format!("{} is still there ({e}); delete it to finish", home.display()));
-            return problems;
+    if me.exists() {
+        match retry(|| fs::rename(me, aside)) {
+            Ok(()) => log::info!("uninstall: moved {} to {}", me.display(), aside.display()),
+            Err(e) => {
+                problems.push(format!("{} is still there ({e}); delete it to finish", me.display()));
+                return problems;
+            }
         }
     }
     // Only an empty folder goes: one shared with other files keeps them.
@@ -827,9 +857,13 @@ mod tests {
         assert_eq!(entry.string("UninstallString"), Some(format!("{} --uninstall", quoted(&installed))));
         assert_eq!(entry.string("DisplayIcon"), Some(format!("{},0", installed.display())));
 
-        // Opening the download again starts the installed copy.
+        // Opening the download again starts the installed copy, and does
+        // even if the record is lost: it never writes over it.
         let again = s.decide(&download, true, Start::Opened);
         assert_eq!(again.plan, Plan::HandOff(installed.clone()));
+        delete_key(&s.places.state_key).unwrap();
+        assert_eq!(s.decide(&download, true, Start::Opened).plan, Plan::HandOff(installed.clone()));
+        write_record(&s.places, &installed).unwrap();
         // And the next start there only refreshes, quietly.
         let next = s.decide(&installed, true, Start::Opened);
         assert_eq!(next.plan, Plan::Refresh);
@@ -846,7 +880,8 @@ mod tests {
         assert!(fs::read(&mark).is_ok(), "the test's mark was written");
         let installed = install(&s.places, &download).unwrap();
         assert!(fs::read(format!("{}:Zone.Identifier", installed.display())).is_err());
-        // Over a copy already there.
+        // Over a copy already there, such as one left by an install that
+        // didn't finish (the plan starts a complete one instead).
         fs::write(&download, b"MZ a newer one").unwrap();
         install(&s.places, &download).unwrap();
         assert_eq!(fs::read(&installed).unwrap(), b"MZ a newer one");
@@ -941,14 +976,21 @@ mod tests {
         let installed = s.exe("Programs/Reverie/reverie.exe");
         s.settle(&s.decide(&installed, false, Start::AfterInstall));
         fs::write(installed.with_file_name("reverie.exe.old"), b"old").unwrap();
+        // Another copy doesn't remove the installed one.
         let elsewhere = s.exe("Downloads/reverie.exe");
-        assert_eq!(remove(&s.places, &elsewhere), Vec::<String>::new());
+        assert_eq!(removable(&s.places, &elsewhere), Err(installed.clone()));
+        assert_eq!(removable(&s.places, &installed), Ok(()));
+        let aside = s.root.join("removed.exe");
+        assert_eq!(remove(&s.places, &installed, &aside), Vec::<String>::new());
+        assert_eq!(fs::read(&aside).unwrap(), b"MZ not really an exe");
         assert!(!installed.exists() && !installed.parent().unwrap().exists());
         assert!(!s.places.start_menu.exists());
         assert_eq!(s.run_value(), None);
         assert!(read_record(&s.places).is_none());
         assert!(Key::open(&s.places.uninstall_key).unwrap().is_none());
         assert!(elsewhere.exists(), "only the home is removed");
+        // With nothing recorded, any copy may remove itself.
+        assert_eq!(removable(&s.places, &elsewhere), Ok(()));
     }
 
     #[test]
@@ -965,15 +1007,16 @@ mod tests {
             let _com = Com::init();
             make_shortcut(&s.places.start_menu, &other).unwrap();
         }
-        // Removed from the home itself: its exe goes to the temp folder.
-        assert_eq!(remove(&s.places, &tools), Vec::<String>::new());
-        assert!(!tools.exists());
+        let aside = s.root.join("removed.exe");
+        assert_eq!(remove(&s.places, &tools, &aside), Vec::<String>::new());
+        assert!(!tools.exists() && aside.exists());
         assert!(s.root.join("Tools").join("notes.txt").exists());
         assert_eq!(s.run_value(), Some(quoted(&other)));
         assert!(s.places.start_menu.exists());
-        let aside = std::env::temp_dir().join(format!("reverie-removed-{}.exe", std::process::id()));
-        assert!(aside.exists());
-        let _ = fs::remove_file(aside);
+        // A record whose file is gone doesn't stop a copy removing itself.
+        let moved = s.exe("Apps/reverie.exe");
+        write_record(&s.places, &tools).unwrap();
+        assert_eq!(removable(&s.places, &moved), Ok(()));
     }
 
     #[test]

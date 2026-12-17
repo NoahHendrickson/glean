@@ -98,10 +98,6 @@ fn start() -> Result<()> {
     } else {
         crate::setup::Start::Opened
     };
-    // Where Reverie lives: this copy, or another one to start instead
-    // (`crate::setup`). Decided before the settings folder exists, since a
-    // settings file there means Reverie ran on this account before.
-    let setup = setup::prepare(&dirs, start);
     let wait = if after_update || after_install {
         log::info!("started by {}; waiting for it to exit", if after_update { "an update" } else { "the copy that installed this one" });
         // Generous: the files are already in place, so giving up here would
@@ -132,15 +128,20 @@ fn start() -> Result<()> {
             return Ok(());
         }
     };
+    // Where Reverie lives: this copy, or another one to start instead
+    // (`crate::setup`). Decided holding the lock, so two copies opened at
+    // once don't both install, and before the settings folder exists, since
+    // a settings file there means Reverie ran on this account before.
+    let setup = setup::prepare(&dirs, start);
     // Another copy is Reverie's home, or this one goes into the install
-    // folder: start that copy and exit. If that fails, Reverie runs from
-    // here and says why.
+    // folder: start that copy and exit. If it doesn't start, Reverie runs
+    // from here and says why.
     let mut setup_problem = None;
     match setup.as_ref().map(|s| &s.plan) {
         Some(crate::setup::Plan::HandOff(home)) => {
             // It takes the lock itself, so let go first.
             drop(instance);
-            match setup::launch(home, None, false) {
+            match setup::launch(home, None, true) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     log::error!("setup: {e:#}");

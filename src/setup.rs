@@ -14,8 +14,10 @@
 //!   with Windows" as it was.
 //! - Opening any other copy later starts the home instead and exits
 //!   (`Plan::HandOff`), so there is never a second install and an older
-//!   download never replaces a newer one. The home offers the newer
-//!   version, if any, through its own signed update.
+//!   download never replaces a newer one. With nothing recorded, the copy
+//!   "Start with Windows" runs, or else one already in the install folder,
+//!   is the one started. The home offers a newer version, if there is
+//!   one, through its own signed update.
 //! - Each start of the home puts its Start menu entry back if it's gone,
 //!   and points it at the home if the home moved: there is one entry, and
 //!   it opens the copy that runs.
@@ -59,6 +61,8 @@ pub struct Facts<'a> {
     pub run_entry: Option<&'a Path>,
     /// Where a new install goes: `%LOCALAPPDATA%\Programs\Reverie\reverie.exe`.
     pub install_exe: &'a Path,
+    /// `install_exe` exists: a copy is installed there, recorded or not.
+    pub installed: bool,
     /// Reverie's settings file exists: Reverie ran on this account before.
     pub has_settings: bool,
     /// glean's settings file exists: its import brings "Start with
@@ -75,7 +79,8 @@ pub enum Plan {
     Install,
     /// This copy becomes Reverie's home, where it is. `autostart` turns on
     /// "Start with Windows": only for a new user who isn't coming from
-    /// glean.
+    /// glean, on a start they made (an update or a crash restart never
+    /// turns it on).
     Settle { autostart: bool },
     /// This copy is the home: keep its entries up to date.
     Refresh,
@@ -93,15 +98,19 @@ pub fn plan(f: &Facts) -> Plan {
         return if opened { Plan::HandOff(home.to_path_buf()) } else { Plan::Stay };
     }
     // No home recorded: "Start with Windows" names the copy a user of an
-    // earlier version runs, if it is on.
-    if opened
-        && let Some(run) = f.run_entry
-        && !same_path(run, f.me)
-    {
-        return Plan::HandOff(run.to_path_buf());
+    // earlier version runs, if it is on. Without it, a copy already in the
+    // install folder is the one to start: it is never written over, so an
+    // older download can't replace it.
+    if opened {
+        match f.run_entry {
+            Some(run) if !same_path(run, f.me) => return Plan::HandOff(run.to_path_buf()),
+            None if f.installed && !same_path(f.install_exe, f.me) => return Plan::HandOff(f.install_exe.to_path_buf()),
+            _ => {}
+        }
     }
     if !opened || f.has_settings || same_path(f.me, f.install_exe) {
-        return Plan::Settle { autostart: !f.has_settings && !f.glean_settings };
+        let asked = matches!(f.start, Start::Opened | Start::AfterInstall);
+        return Plan::Settle { autostart: asked && !f.has_settings && !f.glean_settings };
     }
     Plan::Install
 }
@@ -168,6 +177,7 @@ mod tests {
         me: &'static str,
         home: Option<&'static str>,
         run: Option<&'static str>,
+        installed: bool,
         settings: bool,
         glean: bool,
         start: Start,
@@ -175,7 +185,7 @@ mod tests {
 
     impl F {
         fn new(me: &'static str) -> Self {
-            Self { me, home: None, run: None, settings: false, glean: false, start: Start::Opened }
+            Self { me, home: None, run: None, installed: false, settings: false, glean: false, start: Start::Opened }
         }
 
         fn plan(&self) -> Plan {
@@ -187,6 +197,7 @@ mod tests {
                 home: home.as_deref(),
                 run_entry: run.as_deref(),
                 install_exe: &install,
+                installed: self.installed || self.me == INSTALL,
                 has_settings: self.settings,
                 glean_settings: self.glean,
                 start: self.start,
@@ -225,6 +236,33 @@ mod tests {
         assert_eq!(F { settings: true, ..F::new(DOWNLOAD) }.plan(), EXISTING);
         // Restarted after a crash before anything was recorded.
         assert_eq!(F { settings: true, start: Start::AfterCrash, ..F::new(TOOLS) }.plan(), EXISTING);
+    }
+
+    #[test]
+    fn only_a_start_the_user_made_turns_on_start_with_windows() {
+        // No settings yet, but an update or a crash restart started it: the
+        // user didn't just open Reverie, so it stays as it is.
+        for start in [Start::AfterUpdate, Start::AfterCrash] {
+            assert_eq!(F { start, ..F::new(TOOLS) }.plan(), EXISTING);
+            assert_eq!(F { start, ..F::new(INSTALL) }.plan(), EXISTING);
+        }
+        assert_eq!(F::new(INSTALL).plan(), NEW);
+    }
+
+    #[test]
+    fn an_unrecorded_install_is_started_not_written_over() {
+        // The record is gone, or another download is opened while the first
+        // one installs: the copy in the install folder is the one to start.
+        for settings in [false, true] {
+            let f = F { installed: true, settings, ..F::new(DOWNLOAD) };
+            assert_eq!(f.plan(), Plan::HandOff(PathBuf::from(INSTALL)));
+        }
+        // "Start with Windows" names the copy to start, when it is on.
+        let f = F { installed: true, run: Some(TOOLS), settings: true, ..F::new(DOWNLOAD) };
+        assert_eq!(f.plan(), Plan::HandOff(PathBuf::from(TOOLS)));
+        // The copy it names settles where it is.
+        let f = F { installed: true, run: Some(TOOLS), settings: true, ..F::new(TOOLS) };
+        assert_eq!(f.plan(), EXISTING);
     }
 
     #[test]
@@ -267,6 +305,10 @@ mod tests {
         let cases = [
             F { home: Some(INSTALL), ..F::new(DOWNLOAD) },
             F { run: Some(TOOLS), settings: true, ..F::new(DOWNLOAD) },
+            F { installed: true, ..F::new(DOWNLOAD) },
+            F { installed: true, ..F::new(TOOLS) },
+            F { installed: true, run: Some(TOOLS), settings: true, ..F::new(DOWNLOAD) },
+            F { installed: true, run: Some(TOOLS), settings: true, ..F::new(INSTALL) },
         ];
         for f in cases {
             let Plan::HandOff(to) = f.plan() else { panic!("{} hands off", f.me) };
