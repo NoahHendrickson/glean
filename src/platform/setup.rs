@@ -29,8 +29,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_EXPAND_SZ,
-    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
-    RegOpenKeyExW, RegSetValueExW,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_UserProgramFiles,
@@ -192,6 +192,15 @@ impl Key {
         Ok(())
     }
 
+    /// Whether the key has no values and no subkeys.
+    fn is_empty(&self) -> bool {
+        let (mut keys, mut values) = (0u32, 0u32);
+        let r = unsafe {
+            RegQueryInfoKeyW(self.0, None, None, None, Some(&mut keys), None, None, Some(&mut values), None, None, None, None)
+        };
+        r.is_ok() && keys == 0 && values == 0
+    }
+
     /// Fine if it's already gone.
     fn delete_value(&self, name: &str) -> Result<()> {
         let r = unsafe { RegDeleteValueW(self.0, &HSTRING::from(name)) };
@@ -218,6 +227,21 @@ fn delete_key(path: &str) -> Result<()> {
         return Ok(());
     }
     r.ok().with_context(|| format!("deleting HKCU\\{path}"))?;
+    Ok(())
+}
+
+/// Deletes the record: its `Exe`, then the key if nothing else is in it
+/// (another app may keep settings of its own under the same name).
+fn delete_record(places: &Places) -> Result<()> {
+    let Some(key) = Key::open(&places.state_key)? else { return Ok(()) };
+    key.delete_value("Exe")?;
+    if key.is_empty() {
+        drop(key);
+        let r = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(places.state_key.as_str())) };
+        if r != ERROR_FILE_NOT_FOUND {
+            r.ok().with_context(|| format!("deleting HKCU\\{}", places.state_key))?;
+        }
+    }
     Ok(())
 }
 
@@ -315,6 +339,11 @@ fn shortcut_target(lnk: &Path) -> Option<PathBuf> {
     }
 }
 
+fn is_reverie_exe(p: &Path) -> bool {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    name.starts_with("reverie") && name.ends_with(".exe")
+}
+
 /// What `tend_start_menu` found.
 #[derive(Debug, PartialEq, Eq)]
 enum Entry {
@@ -324,21 +353,24 @@ enum Entry {
     Added,
     /// It opened another `reverie.exe` (the home moved): pointed here.
     Repointed,
-    /// A shortcut of the same name opens something that isn't Reverie: left
-    /// alone, and Reverie has no entry.
-    Foreign(PathBuf),
+    /// A shortcut of the same name opens something that isn't Reverie, or
+    /// can't be read: left alone, and Reverie has no entry.
+    Foreign(Option<PathBuf>),
 }
 
-/// Makes sure the Start menu entry is there and opens `home`.
-fn tend_start_menu(lnk: &Path, home: &Path) -> Result<Entry> {
-    let exists = lnk.exists();
+/// Makes sure the Start menu entry is there and opens `home`. `prev` is
+/// the home recorded before, whose entry this one replaces.
+fn tend_start_menu(lnk: &Path, home: &Path, prev: Option<&Path>) -> Result<Entry> {
+    // Something that isn't a file there can't be a shortcut: writing fails.
+    let exists = lnk.is_file();
     if exists {
         match shortcut_target(lnk) {
             Some(t) if same_path(&t, home) => return Ok(Entry::Kept),
-            // Reverie's exe is always `reverie.exe`; a shortcut to anything
-            // else, or one that can't be read, is some other app's.
-            Some(t) if t.file_name().is_some_and(|n| n.eq_ignore_ascii_case("reverie.exe")) => {}
-            other => return Ok(Entry::Foreign(other.unwrap_or_default())),
+            // Reverie's own: the home before, or an exe called reverie,
+            // as a browser may name it (`reverie (1).exe`). A shortcut to
+            // anything else, or one that can't be read, is some other app's.
+            Some(t) if prev.is_some_and(|p| same_path(&t, p)) || is_reverie_exe(&t) => {}
+            other => return Ok(Entry::Foreign(other)),
         }
     }
     make_shortcut(lnk, home).with_context(|| format!("writing {}", lnk.display()))?;
@@ -545,20 +577,26 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
         log::error!("setup: the Installed apps entry failed: {e:#}");
         problems.push(format!("the Installed apps entry failed ({e})"));
     }
-    let added = match tend_start_menu(&places.start_menu, me) {
+    let mut notes = Vec::new();
+    let entry = match tend_start_menu(&places.start_menu, me, prev.as_deref()) {
         Ok(Entry::Foreign(target)) => {
-            log::warn!("setup: {} opens {}, not Reverie: left alone", places.start_menu.display(), target.display());
+            let opens = target.map_or("something that can't be read".into(), |t| t.display().to_string());
+            log::warn!("setup: {} opens {opens}, not Reverie: left alone", places.start_menu.display());
             // Said once, when this copy first settles.
             if prev.is_none() {
-                problems.push(format!("a Start menu entry called Reverie already opens {}, so Reverie didn't replace it", target.display()));
+                notes.push(Note {
+                    title: "Not in the Start menu".into(),
+                    text: format!("Another Start menu entry is called Reverie, so Reverie didn't add its own. It opens {opens}."),
+                    error: false,
+                });
             }
-            false
+            None
         }
-        Ok(entry) => entry == Entry::Added,
+        Ok(entry) => Some(entry),
         Err(e) => {
             log::error!("setup: the Start menu entry failed: {e:#}");
             problems.push(format!("adding it to the Start menu failed ({e})"));
-            false
+            None
         }
     };
 
@@ -574,7 +612,7 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
         log::info!("setup: glean starts with Windows, so Reverie doesn't");
     }
     let autostart = autostart == Some(true) && !glean_starts;
-    let broken = run.is_some() && !run_exe.as_ref().is_some_and(|p| p.is_file());
+    let broken = run.is_some() && !run_exe.as_ref().is_some_and(|p| p.is_file()) && !glean_starts;
     if autostart || broken {
         match set_run_entry(places, me) {
             Ok(()) if broken => log::info!("setup: Start with Windows pointed here (it named {})", run.unwrap_or_default()),
@@ -586,14 +624,14 @@ fn settle_here(places: &Places, me: &Path, prev: Option<PathBuf>, autostart: Opt
         }
     }
 
-    let mut notes = Vec::new();
     if start == Start::AfterInstall {
-        notes.push(Note {
-            title: "Reverie is installed".into(),
-            text: format!("Search for Reverie in Start to open it, or press {overlay_key}."),
-            error: false,
-        });
-    } else if prev.is_none() && added {
+        let text = if entry.is_some() {
+            format!("Search for Reverie in Start to open it, or press {overlay_key}.")
+        } else {
+            format!("Press {overlay_key} to open it.")
+        };
+        notes.insert(0, Note { title: "Reverie is installed".into(), text, error: false });
+    } else if prev.is_none() && entry == Some(Entry::Added) {
         notes.push(Note {
             title: "Reverie is in the Start menu".into(),
             text: "Search for Reverie to open it. It stays in its folder.".into(),
@@ -801,14 +839,23 @@ pub fn remove(places: &Places, me: &Path, aside: &Path) -> Vec<String> {
         }
     }
     // The record and the Installed apps entry go if they name this copy,
-    // or a file that's gone; never if they name another copy.
-    let mine_or_gone = |p: Option<PathBuf>| p.map(|p| full_path(&p)).is_none_or(|p| !p.is_file() || ours(&p));
-    for (key, exe) in [(&places.uninstall_key, uninstall_entry_exe(places)), (&places.state_key, read_record(places))] {
-        if !mine_or_gone(exe) {
-            log::info!("uninstall: kept HKCU\\{key}: it names another copy");
-        } else if let Err(e) = delete_key(key) {
+    // or a file that's gone; never if they name another copy or nothing.
+    let mine_or_gone = |p: &Option<PathBuf>| p.as_ref().map(|p| full_path(p)).is_some_and(|p| !p.is_file() || ours(&p));
+    let entry = uninstall_entry_exe(places);
+    if mine_or_gone(&entry) {
+        if let Err(e) = delete_key(&places.uninstall_key) {
             problems.push(format!("{e:#}"));
         }
+    } else if entry.is_some() || Key::open(&places.uninstall_key).ok().flatten().is_some() {
+        log::info!("uninstall: kept HKCU\\{}: it isn't this copy's", places.uninstall_key);
+    }
+    let record = read_record(places);
+    if mine_or_gone(&record) {
+        if let Err(e) = delete_record(places) {
+            problems.push(format!("{e:#}"));
+        }
+    } else if record.is_some() {
+        log::info!("uninstall: kept the record: it names another copy");
     }
     problems.extend(remove_files(me, aside));
     problems
@@ -1021,13 +1068,43 @@ mod tests {
         let installed = s.exe("Programs/Reverie/reverie.exe");
         let notes = s.settle(&s.decide(&installed, false, Start::AfterInstall));
         assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(notes[1].contains("already opens") && notes[1].contains("dreams.exe"), "{notes:?}");
+        assert_eq!(notes[0], "Reverie is installed: Press Alt+O to open it.");
+        assert!(notes[1].starts_with("Not in the Start menu: Another Start menu entry") && notes[1].contains("dreams.exe"), "{notes:?}");
         assert_eq!(s.target(&s.places.start_menu), Some(other.clone()));
         // Said once.
         assert!(s.settle(&s.decide(&installed, true, Start::Opened)).is_empty());
         // And removing Reverie keeps it.
         assert_eq!(remove(&s.places, &installed, &s.root.join("removed.exe")), Vec::<String>::new());
         assert_eq!(s.target(&s.places.start_menu), Some(other));
+    }
+
+    #[test]
+    fn a_renamed_download_s_entry_follows_it_when_moved() {
+        let s = Sandbox::new("renamed");
+        let first = s.exe("Downloads/reverie (1).exe");
+        s.settle(&s.decide(&first, true, Start::Opened));
+        assert_eq!(s.target(&s.places.start_menu), Some(first.clone()));
+        let moved = s.exe("Apps/rv.exe");
+        fs::remove_file(&first).unwrap();
+        assert!(s.settle(&s.decide(&moved, true, Start::Opened)).is_empty());
+        assert_eq!(s.target(&s.places.start_menu), Some(moved));
+    }
+
+    #[test]
+    fn removing_keeps_another_app_s_values_in_the_record_key() {
+        let s = Sandbox::new("sharedkey");
+        let tools = s.exe("Tools/reverie.exe");
+        Key::create(&s.places.state_key).unwrap().set_string("Theme", "dark").unwrap();
+        s.settle(&s.decide(&tools, true, Start::Opened));
+        // An Installed apps key of the same name with no Reverie in it.
+        delete_key(&s.places.uninstall_key).unwrap();
+        Key::create(&s.places.uninstall_key).unwrap().set_string("DisplayName", "Other").unwrap();
+        assert_eq!(remove(&s.places, &tools, &s.root.join("removed.exe")), Vec::<String>::new());
+        let key = Key::open(&s.places.state_key).unwrap().unwrap();
+        assert_eq!(key.string("Theme").as_deref(), Some("dark"));
+        assert_eq!(key.string("Exe"), None);
+        let other = Key::open(&s.places.uninstall_key).unwrap().unwrap();
+        assert_eq!(other.string("DisplayName").as_deref(), Some("Other"));
     }
 
     #[test]
@@ -1040,6 +1117,12 @@ mod tests {
         assert_eq!(setup.plan, Plan::Settle { autostart: true });
         s.settle(&setup);
         assert_eq!(s.run_value(), None);
+        // Nor is a Reverie entry whose exe is gone pointed here: both would
+        // start at sign-in.
+        let gone = s.root.join("Old").join("reverie.exe");
+        set_run_entry(&s.places, &gone).unwrap();
+        s.settle(&s.decide(&installed, true, Start::Opened));
+        assert_eq!(s.run_value(), Some(quoted(&gone)));
     }
 
     #[test]
